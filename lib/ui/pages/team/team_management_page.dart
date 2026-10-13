@@ -14,15 +14,35 @@ import '../../design_system/widgets/app_panel.dart';
 import '../../design_system/widgets/app_section_header.dart';
 
 /// Owner-facing screen that lists members of the current business and
-/// lets the owner approve, reject, or remove staff. The page reads
-/// /shops/{shopId}/members directly via the signed-in member's
-/// Firestore instance — the security rules restrict the staff approval
-/// writes to the approved owner.
-class TeamManagementPage extends ConsumerWidget {
+/// lets the owner approve, reject, or remove staff. Listens to
+/// /shops/{shopId}/members while open — the security rules restrict the
+/// staff approval writes to the approved owner.
+class TeamManagementPage extends ConsumerStatefulWidget {
   const TeamManagementPage({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<TeamManagementPage> createState() => _TeamManagementPageState();
+}
+
+class _TeamManagementPageState extends ConsumerState<TeamManagementPage> {
+  String? _streamShopId;
+  Stream<QuerySnapshot<Map<String, dynamic>>>? _members;
+
+  /// One listener per shop for the life of the page (not per build).
+  Stream<QuerySnapshot<Map<String, dynamic>>> _membersFor(String shopId) {
+    if (_members == null || _streamShopId != shopId) {
+      _streamShopId = shopId;
+      _members = FirebaseFirestore.instance
+          .collection(FirestorePaths.shopsCollection)
+          .doc(shopId)
+          .collection(FirestorePaths.membersSubcollection)
+          .snapshots();
+    }
+    return _members!;
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final account = ref.watch(currentAccountStateProvider);
     final extras = context.appExtras;
 
@@ -73,29 +93,30 @@ class TeamManagementPage extends ConsumerWidget {
     }
 
     final shopId = account.shopId!;
-    final stream = FirebaseFirestore.instance
-        .collection(FirestorePaths.shopsCollection)
-        .doc(shopId)
-        .collection(FirestorePaths.membersSubcollection)
-        .snapshots();
+    final selfUid = account.uid;
 
     return _wrap(
       body: StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-        stream: stream,
+        stream: _membersFor(shopId),
         builder: (context, snap) {
-          if (snap.connectionState == ConnectionState.waiting) {
-            return const Center(child: CircularProgressIndicator());
-          }
           if (snap.hasError) {
-            return Center(child: Text('Error: ${snap.error}'));
+            return Center(
+              child: Text(
+                'Could not load the team. Check your connection and '
+                'reopen this page.',
+                style: TextStyle(color: extras.muted),
+              ),
+            );
+          }
+          if (!snap.hasData) {
+            return const Center(child: CircularProgressIndicator());
           }
           final docs = snap.data?.docs ?? const [];
           final pending = <QueryDocumentSnapshot<Map<String, dynamic>>>[];
           final approved = <QueryDocumentSnapshot<Map<String, dynamic>>>[];
           final rejected = <QueryDocumentSnapshot<Map<String, dynamic>>>[];
           for (final d in docs) {
-            final status = (d.data()[AccountApproval.fieldStatus]
-                    as String?) ??
+            final status = (d.data()[AccountApproval.fieldStatus] as String?) ??
                 AccountApproval.statusApproved;
             switch (status) {
               case AccountApproval.statusPendingOwner:
@@ -120,6 +141,7 @@ class TeamManagementPage extends ConsumerWidget {
                 approved: approved.length,
                 rejected: rejected.length,
                 businessName: account.shopName,
+                shopCode: account.shopCode,
               ),
               const SizedBox(height: AppTokens.space3),
               if (pending.isEmpty)
@@ -141,7 +163,7 @@ class TeamManagementPage extends ConsumerWidget {
                       shopId: shopId,
                       docId: d.id,
                       data: d.data(),
-                      isOwnerSelf: false,
+                      isSelf: d.id == selfUid,
                     )),
               const SizedBox(height: AppTokens.space3),
               const AppSectionHeader(title: 'Approved members'),
@@ -158,8 +180,7 @@ class TeamManagementPage extends ConsumerWidget {
                       shopId: shopId,
                       docId: d.id,
                       data: d.data(),
-                      isOwnerSelf:
-                          d.data()['role'] == AccountApproval.roleOwner,
+                      isSelf: d.id == selfUid,
                     )),
               if (rejected.isNotEmpty) ...[
                 const SizedBox(height: AppTokens.space3),
@@ -170,7 +191,7 @@ class TeamManagementPage extends ConsumerWidget {
                       shopId: shopId,
                       docId: d.id,
                       data: d.data(),
-                      isOwnerSelf: false,
+                      isSelf: d.id == selfUid,
                     )),
               ],
               const SizedBox(height: AppTokens.space4),
@@ -209,12 +230,14 @@ class _SummaryCard extends StatelessWidget {
   final int approved;
   final int rejected;
   final String? businessName;
+  final String? shopCode;
 
   const _SummaryCard({
     required this.pending,
     required this.approved,
     required this.rejected,
     required this.businessName,
+    required this.shopCode,
   });
 
   @override
@@ -234,6 +257,13 @@ class _SummaryCard extends StatelessWidget {
               fontWeight: FontWeight.w800,
             ),
           ),
+          if ((shopCode ?? '').isNotEmpty) ...[
+            const SizedBox(height: 4),
+            SelectableText(
+              'Shop code: $shopCode — staff enter it to join',
+              style: TextStyle(color: extras.muted, fontFamily: 'IBMPlexMono'),
+            ),
+          ],
           const SizedBox(height: AppTokens.space2),
           Row(
             children: [
@@ -275,13 +305,15 @@ class _MemberTile extends ConsumerStatefulWidget {
   final String shopId;
   final String docId;
   final Map<String, dynamic> data;
-  final bool isOwnerSelf;
+
+  /// The signed-in user's own member doc (never removable here).
+  final bool isSelf;
 
   const _MemberTile({
     required this.shopId,
     required this.docId,
     required this.data,
-    required this.isOwnerSelf,
+    required this.isSelf,
   });
 
   @override
@@ -300,9 +332,7 @@ class _MemberTileState extends ConsumerState<_MemberTile> {
   Future<void> _approve() async {
     setState(() => _busy = true);
     try {
-      final result = await ref
-          .read(accountServiceProvider)
-          .ownerApproveMember(
+      final result = await ref.read(accountServiceProvider).ownerApproveMember(
             shopId: widget.shopId,
             memberUid: widget.docId,
           );
@@ -356,9 +386,7 @@ class _MemberTileState extends ConsumerState<_MemberTile> {
     if (confirmed != true || !mounted) return;
     setState(() => _busy = true);
     try {
-      final result = await ref
-          .read(accountServiceProvider)
-          .ownerRejectMember(
+      final result = await ref.read(accountServiceProvider).ownerRejectMember(
             shopId: widget.shopId,
             memberUid: widget.docId,
             reason: controller.text,
@@ -399,9 +427,7 @@ class _MemberTileState extends ConsumerState<_MemberTile> {
     if (confirmed != true || !mounted) return;
     setState(() => _busy = true);
     try {
-      final result = await ref
-          .read(accountServiceProvider)
-          .ownerRemoveMember(
+      final result = await ref.read(accountServiceProvider).ownerRemoveMember(
             shopId: widget.shopId,
             memberUid: widget.docId,
           );
@@ -470,7 +496,7 @@ class _MemberTileState extends ConsumerState<_MemberTile> {
               style: theme.textTheme.bodySmall?.copyWith(color: extras.muted),
             ),
           ],
-          if (isPending) ...[
+          if (isPending && !widget.isSelf) ...[
             const SizedBox(height: AppTokens.space2),
             Row(
               children: [
@@ -491,13 +517,14 @@ class _MemberTileState extends ConsumerState<_MemberTile> {
                 ),
               ],
             ),
-          ] else if (!widget.isOwnerSelf) ...[
+          ] else if (!widget.isSelf) ...[
             const SizedBox(height: AppTokens.space2),
             Align(
               alignment: Alignment.centerRight,
               child: TextButton.icon(
                 onPressed: _busy ? null : _remove,
-                icon: Icon(Icons.delete_outline, size: 16, color: extras.danger),
+                icon:
+                    Icon(Icons.delete_outline, size: 16, color: extras.danger),
                 label: Text(
                   'Remove',
                   style: TextStyle(color: extras.danger),

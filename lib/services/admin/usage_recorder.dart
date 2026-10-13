@@ -1,32 +1,39 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../cloud/account_service.dart';
 import '../cloud/firebase_init.dart';
 import '../cloud/firestore_paths.dart';
-import '../cloud/shop_service.dart';
-import 'install_id_service.dart';
+import 'usage_counters.dart';
 
-/// Records per-day usage counters for the super admin dashboard.
+/// Per-day usage counters for the super admin, written ONLY to
+/// `/shops/{shopId}/usageDaily/{yyyy-MM-dd}` with `FieldValue.increment`.
 ///
-/// Events are first accumulated in SharedPreferences (so a brief offline
-/// burst doesn't lose data) and flushed to Firestore periodically. Flush
-/// failures are silent — the local buffer is kept and retried on the
-/// next flush tick.
+/// Events accumulate in memory (mirrored to SharedPreferences so a kill
+/// loses nothing) and are flushed in one batch:
+///   - at most every [_flushInterval] (30 min) while the app runs,
+///   - when the app is hidden/paused (at most every [_pauseMinGap]),
+///   - only when the account is approved for its shop.
 ///
-/// Each flush increments two documents:
-///   /devices/{installId}/usageDaily/{YYYY-MM-DD}
-///   /shops/{shopId}/usageDaily/{YYYY-MM-DD}   (if the device joined a shop)
+/// A flush subtracts exactly what it sent the moment the batch is handed
+/// to Firestore (which queues it offline), so events recorded meanwhile are
+/// kept and a later kill cannot double count. The commit future is never
+/// awaited; a server rejection puts the counts back (except
+/// `permission-denied`, which would only be rejected again).
 class UsageRecorder {
   UsageRecorder._internal();
   static final UsageRecorder _instance = UsageRecorder._internal();
   factory UsageRecorder() => _instance;
 
-  static const Duration _flushInterval = Duration(seconds: 30);
+  static const Duration _flushInterval = Duration(minutes: 30);
+  static const Duration _pauseMinGap = Duration(minutes: 10);
   static const String _pendingPrefsKey = 'usage_pending_events';
+  static const String _lastFlushPrefsKey = 'usage_last_flush_ms';
 
   // Counter keys also written into Firestore.
   static const String kAppOpens = 'appOpens';
@@ -35,175 +42,166 @@ class UsageRecorder {
   static const String kReceiptsPrinted = 'receiptsPrinted';
   static const String kProductsEdited = 'productsEdited';
 
-  final ShopService _shopService = ShopService();
+  final UsageBuckets _pending = <String, Map<String, int>>{};
+  Future<SharedPreferences>? _loaded;
+  DateTime? _lastFlushAt;
+  bool _started = false;
 
-  Timer? _timer;
-  bool _flushing = false;
-
+  /// Idempotent. Starts the periodic and on-pause flushes.
   Future<void> start() async {
-    _timer?.cancel();
-    _timer = Timer.periodic(_flushInterval, (_) {
-      unawaited(_flush());
+    if (_started) {
+      return;
+    }
+    _started = true;
+    await _ensureLoaded();
+    Timer.periodic(_flushInterval, (_) {
+      _flush(minGap: _flushInterval - const Duration(minutes: 1));
     });
-    unawaited(_flush());
-  }
-
-  Future<void> stop() async {
-    _timer?.cancel();
-    _timer = null;
+    AppLifecycleListener(onHide: () => _flush(minGap: _pauseMinGap));
+    // Send what an earlier session left behind once the account settled.
+    Timer(const Duration(minutes: 1), () => _flush(minGap: _flushInterval));
   }
 
   // ---------- public event API ----------
 
-  Future<void> recordAppOpen() =>
-      _bump(counters: {kAppOpens: 1});
+  Future<void> recordAppOpen() => _bump({kAppOpens: 1});
 
   Future<void> recordSale({required double amount}) {
     final cents = (amount * 100).round();
-    return _bump(counters: {
+    return _bump({
       kSalesCount: 1,
-      kSalesAmountCents: cents < 0 ? 0 : cents,
+      if (cents > 0) kSalesAmountCents: cents,
     });
   }
 
-  Future<void> recordReceiptPrinted() =>
-      _bump(counters: {kReceiptsPrinted: 1});
+  Future<void> recordReceiptPrinted() => _bump({kReceiptsPrinted: 1});
 
-  Future<void> recordProductEdited() =>
-      _bump(counters: {kProductsEdited: 1});
+  Future<void> recordProductEdited() => _bump({kProductsEdited: 1});
 
   // ---------- internals ----------
 
-  Future<void> _bump({required Map<String, int> counters}) async {
-    if (counters.isEmpty) return;
-    final prefs = await SharedPreferences.getInstance();
-    final pending = _readPending(prefs);
-    final key = _dayKey(DateTime.now());
-    final bucket = Map<String, int>.from(pending[key] ?? const {});
-    counters.forEach((k, v) {
-      bucket[k] = (bucket[k] ?? 0) + v;
-    });
-    pending[key] = bucket;
-    await _writePending(prefs, pending);
-
-    // Best-effort eager flush so live updates reach admins quickly.
-    unawaited(_flush());
+  Future<SharedPreferences> _ensureLoaded() {
+    return _loaded ??= () async {
+      final prefs = await SharedPreferences.getInstance();
+      final stored = UsageCounters.decode(prefs.getString(_pendingPrefsKey));
+      UsageCounters.addAll(_pending, stored);
+      UsageCounters.prune(_pending, now: DateTime.now());
+      final lastMs = prefs.getInt(_lastFlushPrefsKey);
+      if (lastMs != null) {
+        _lastFlushAt = DateTime.fromMillisecondsSinceEpoch(lastMs);
+      }
+      return prefs;
+    }();
   }
 
-  Future<void> _flush() async {
-    if (_flushing) return;
-    if (!FirebaseInit.available) return;
+  Future<void> _bump(Map<String, int> counters) async {
+    if (counters.isEmpty) return;
+    final prefs = await _ensureLoaded();
+    UsageCounters.add(
+      _pending,
+      UsageCounters.dayKey(DateTime.now()),
+      counters,
+    );
+    await _persist(prefs);
+  }
 
-    _flushing = true;
+  Future<void> _persist(SharedPreferences prefs) async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final pending = _readPending(prefs);
-      if (pending.isEmpty) {
-        return;
+      if (_pending.isEmpty) {
+        await prefs.remove(_pendingPrefsKey);
+      } else {
+        await prefs.setString(
+          _pendingPrefsKey,
+          UsageCounters.encode(_pending),
+        );
       }
-      final installId = await InstallIdService.ensure();
-      final uid = await _shopService.ensureAuth();
-      if (uid == null) {
-        return;
+      final last = _lastFlushAt;
+      if (last != null) {
+        await prefs.setInt(_lastFlushPrefsKey, last.millisecondsSinceEpoch);
       }
-      final shopId = _shopService.cachedShopId;
+    } catch (e) {
+      if (kDebugMode) {
+        debugPrint('UsageRecorder persist failed: $e');
+      }
+    }
+  }
 
+  /// Synchronous and non-blocking: hands one batch to Firestore and
+  /// returns. Skips when nothing is pending, the account is not approved
+  /// for a shop, or the previous flush was less than [minGap] ago.
+  void _flush({required Duration minGap}) {
+    final loaded = _loaded;
+    if (loaded == null || _pending.isEmpty || !FirebaseInit.available) {
+      return;
+    }
+    final account = AccountService().current;
+    final shopId = account.linkedShopId;
+    if (account.firebaseUnavailable ||
+        !account.hasShopApproval ||
+        shopId == null) {
+      return;
+    }
+    if (FirebaseAuth.instance.currentUser == null) {
+      return;
+    }
+    final now = DateTime.now();
+    final last = _lastFlushAt;
+    if (last != null && !now.isBefore(last) && now.difference(last) < minGap) {
+      return;
+    }
+
+    UsageCounters.prune(_pending, now: now);
+    final snapshot = UsageCounters.copy(_pending);
+    if (snapshot.isEmpty) {
+      return;
+    }
+
+    final Future<void> commit;
+    try {
       final db = FirebaseFirestore.instance;
       final batch = db.batch();
-
-      for (final entry in pending.entries) {
-        final day = entry.key;
-        final counters = entry.value;
-        if (counters.isEmpty) continue;
-        final deviceRef = db
-            .collection(FirestorePaths.devicesCollection)
-            .doc(installId)
+      snapshot.forEach((day, counters) {
+        final ref = db
+            .collection(FirestorePaths.shopsCollection)
+            .doc(shopId)
             .collection(FirestorePaths.usageDailySubcollection)
             .doc(day);
-
-        final deviceUpdate = <String, dynamic>{
-          'day': day,
-          'installId': installId,
-          'ownerUid': uid,
-          'shopId': shopId,
-          'lastUpdatedAt': FieldValue.serverTimestamp(),
-        };
-        counters.forEach((k, v) {
-          deviceUpdate[k] = FieldValue.increment(v);
-        });
-        batch.set(deviceRef, deviceUpdate, SetOptions(merge: true));
-
-        if (shopId != null && shopId.isNotEmpty) {
-          final shopRef = db
-              .collection(FirestorePaths.shopsCollection)
-              .doc(shopId)
-              .collection(FirestorePaths.usageDailySubcollection)
-              .doc(day);
-          final shopUpdate = <String, dynamic>{
+        batch.set(
+          ref,
+          <String, dynamic>{
             'day': day,
             'shopId': shopId,
             'lastUpdatedAt': FieldValue.serverTimestamp(),
-          };
-          counters.forEach((k, v) {
-            shopUpdate[k] = FieldValue.increment(v);
-          });
-          batch.set(shopRef, shopUpdate, SetOptions(merge: true));
-        }
-      }
-
-      await batch.commit();
-      // Only clear after a successful commit.
-      await _writePending(prefs, const {});
-    } catch (e, st) {
-      if (kDebugMode) {
-        debugPrint('UsageRecorder flush failed: $e\n$st');
-      }
-    } finally {
-      _flushing = false;
-    }
-  }
-
-  Map<String, Map<String, int>> _readPending(SharedPreferences prefs) {
-    final raw = prefs.getString(_pendingPrefsKey);
-    if (raw == null || raw.isEmpty) return <String, Map<String, int>>{};
-    try {
-      final decoded = jsonDecode(raw);
-      if (decoded is! Map) return <String, Map<String, int>>{};
-      final result = <String, Map<String, int>>{};
-      decoded.forEach((k, v) {
-        if (k is String && v is Map) {
-          final counters = <String, int>{};
-          v.forEach((ck, cv) {
-            if (ck is String && cv is num) {
-              counters[ck] = cv.toInt();
-            }
-          });
-          if (counters.isNotEmpty) {
-            result[k] = counters;
-          }
-        }
+            for (final c in counters.entries)
+              c.key: FieldValue.increment(c.value),
+          },
+          SetOptions(merge: true),
+        );
       });
-      return result;
-    } catch (_) {
-      return <String, Map<String, int>>{};
-    }
-  }
-
-  Future<void> _writePending(
-    SharedPreferences prefs,
-    Map<String, Map<String, int>> value,
-  ) async {
-    if (value.isEmpty) {
-      await prefs.remove(_pendingPrefsKey);
+      commit = batch.commit();
+    } catch (e) {
+      if (kDebugMode) {
+        debugPrint('UsageRecorder flush failed to start: $e');
+      }
       return;
     }
-    await prefs.setString(_pendingPrefsKey, jsonEncode(value));
-  }
 
-  static String _dayKey(DateTime at) {
-    final y = at.year.toString().padLeft(4, '0');
-    final m = at.month.toString().padLeft(2, '0');
-    final d = at.day.toString().padLeft(2, '0');
-    return '$y-$m-$d';
+    UsageCounters.subtract(_pending, snapshot);
+    _lastFlushAt = now;
+    unawaited(loaded.then(_persist));
+
+    commit.catchError((Object e) {
+      if (kDebugMode) {
+        debugPrint('UsageRecorder flush rejected: $e');
+      }
+      // Rules said no: retrying would only be rejected again, so these
+      // counts are dropped. Any other rejection applied nothing, so the
+      // counts go back for the next flush.
+      if (e is FirebaseException && e.code == 'permission-denied') {
+        return;
+      }
+      UsageCounters.addAll(_pending, snapshot);
+      unawaited(loaded.then(_persist));
+    });
   }
 }

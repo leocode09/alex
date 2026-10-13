@@ -22,21 +22,27 @@ class PinProtection {
     return result ?? false;
   }
 
+  /// Asks for the PIN when [isRequired] says so.
+  ///
+  /// A device without any PIN (e.g. staff whose join request the owner
+  /// has not approved yet — they may use the POS before the shop PIN is
+  /// imported) has nothing to verify, so the action is allowed.
   static Future<bool> requirePinIfNeeded(
     BuildContext context, {
     required Future<bool> Function() isRequired,
     String title = 'Authentication Required',
     String subtitle = 'Enter your PIN to continue',
   }) async {
-    final pinService = PinService();
-    final isPinSet = await pinService.isPinSet();
-    if (!isPinSet) {
+    if (!await PinService().isPinSet()) {
       return true;
     }
 
     final required = await isRequired();
     if (!required) {
       return true;
+    }
+    if (!context.mounted) {
+      return false;
     }
 
     return requirePin(

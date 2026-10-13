@@ -1,20 +1,18 @@
-import 'dart:async';
-
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
-import '../../../models/account_state.dart';
 import '../../../providers/account_provider.dart';
+import '../../../services/cloud/account_service.dart';
 import '../../design_system/app_theme_extensions.dart';
 import '../../design_system/app_tokens.dart';
 import '../../design_system/widgets/app_page_scaffold.dart';
 import '../../design_system/widgets/app_panel.dart';
-import '../../design_system/widgets/app_search_field.dart';
 
-/// Staff onboarding screen: search the directory of approved
-/// businesses, pick one, enter the staff member's display name, and
-/// submit the join request to the owner.
+/// Staff onboarding: enter the shop code the owner shared, confirm the
+/// business name, and send the join request. There is no directory of
+/// businesses — the exact code is required.
 class JoinBusinessPage extends ConsumerStatefulWidget {
   const JoinBusinessPage({super.key});
 
@@ -23,117 +21,72 @@ class JoinBusinessPage extends ConsumerStatefulWidget {
 }
 
 class _JoinBusinessPageState extends ConsumerState<JoinBusinessPage> {
-  final _searchController = TextEditingController();
-  final _nameController = TextEditingController();
-  final _phoneController = TextEditingController();
-
-  Timer? _debounce;
-  String _query = '';
-  bool _searching = false;
-  bool _submitting = false;
-  List<BusinessSummary> _results = const [];
-  String? _searchError;
-  BusinessSummary? _selected;
-
-  @override
-  void initState() {
-    super.initState();
-    final account = ref.read(accountServiceProvider).current;
-    final name = account.displayName?.trim();
-    final phone = account.phone?.trim();
-    if (name != null && name.isNotEmpty) {
-      _nameController.text = name;
-    }
-    if (phone != null && phone.isNotEmpty) {
-      _phoneController.text = phone;
-    }
-  }
+  final _codeController = TextEditingController();
+  bool _busy = false;
+  String? _error;
+  ShopCodeLookup? _found;
 
   @override
   void dispose() {
-    _searchController.dispose();
-    _nameController.dispose();
-    _phoneController.dispose();
-    _debounce?.cancel();
+    _codeController.dispose();
     super.dispose();
   }
 
-  void _onQueryChanged(String v) {
-    final next = v.trim();
-    if (next == _query) return;
-    _query = next;
-    _debounce?.cancel();
-    if (next.isEmpty) {
+  void _onCodeChanged(String _) {
+    if (_found != null || _error != null) {
       setState(() {
-        _results = const [];
-        _searchError = null;
-        _searching = false;
+        _found = null;
+        _error = null;
       });
-      return;
     }
-    setState(() {
-      _searching = true;
-      _searchError = null;
-    });
-    _debounce = Timer(const Duration(milliseconds: 350), () async {
-      final service = ref.read(accountServiceProvider);
-      final result = await service.searchApprovedBusinesses(next);
-      if (!mounted || _query != next) return;
-      setState(() {
-        _results = result.businesses;
-        _searchError = result.error;
-        _searching = false;
-      });
-    });
   }
 
-  void _selectBusiness(BusinessSummary b) {
+  Future<void> _find() async {
+    if (_busy) return;
+    FocusScope.of(context).unfocus();
     setState(() {
-      _selected = b;
-      _searchController.text = b.name;
-      _query = b.name;
-      _results = const [];
+      _busy = true;
+      _error = null;
+      _found = null;
     });
-  }
-
-  void _clearSelection() {
-    setState(() {
-      _selected = null;
-    });
-  }
-
-  Future<void> _submit() async {
-    final selected = _selected;
-    if (selected == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Please pick a business from the list.')),
-      );
-      return;
-    }
-    final name = _nameController.text.trim();
-    if (name.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Enter your name first.')),
-      );
-      return;
-    }
-    setState(() => _submitting = true);
     try {
-      final service = ref.read(accountServiceProvider);
-      final result = await service.submitStaffJoinRequest(
-        shopId: selected.id,
-        displayName: name,
-        phoneNumber: _phoneController.text,
-      );
+      final lookup = await ref
+          .read(accountServiceProvider)
+          .lookupShopByCode(_codeController.text);
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(result.message)),
-      );
+      setState(() {
+        _found = lookup.found ? lookup : null;
+        _error = lookup.found ? null : lookup.error;
+      });
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _send() async {
+    final found = _found;
+    if (_busy || found == null) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      final result = await ref
+          .read(accountServiceProvider)
+          .submitStaffJoinRequest(code: found.code);
+      if (!mounted) return;
       if (result.success) {
-        context.go('/pending-approval');
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(result.message)),
+        );
+        // Staff awaiting approval may use the POS; the router takes it
+        // from here.
+        context.go('/sales');
+      } else {
+        setState(() => _error = result.message);
       }
     } finally {
-      if (mounted) setState(() => _submitting = false);
+      if (mounted) setState(() => _busy = false);
     }
   }
 
@@ -141,6 +94,10 @@ class _JoinBusinessPageState extends ConsumerState<JoinBusinessPage> {
   Widget build(BuildContext context) {
     final extras = context.appExtras;
     final theme = Theme.of(context);
+    final found = _found;
+    final codeReady =
+        AccountService.normalizeShopCode(_codeController.text).length ==
+            AccountService.codeLength;
 
     return AppPageScaffold(
       appBar: AppBar(
@@ -158,15 +115,17 @@ class _JoinBusinessPageState extends ConsumerState<JoinBusinessPage> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  'Find your business',
+                  'Enter the shop code',
                   style: theme.textTheme.titleMedium?.copyWith(
                     fontWeight: FontWeight.w800,
                   ),
                 ),
                 const SizedBox(height: 4),
                 Text(
-                  'Search by business name. The owner will see your '
-                  'request and approve or reject it.',
+                  'Ask the business owner for their '
+                  '${AccountService.codeLength}-character shop code (shown '
+                  'on the owner\'s Team page). The owner then approves '
+                  'your request.',
                   style: theme.textTheme.bodyMedium?.copyWith(
                     color: extras.muted,
                   ),
@@ -175,189 +134,113 @@ class _JoinBusinessPageState extends ConsumerState<JoinBusinessPage> {
             ),
           ),
           const SizedBox(height: AppTokens.space3),
-          AppSearchField(
-            controller: _searchController,
-            hintText: 'Search businesses by name',
-            onChanged: _onQueryChanged,
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _codeController,
+                  enabled: !_busy,
+                  autofocus: true,
+                  textCapitalization: TextCapitalization.characters,
+                  textInputAction: TextInputAction.search,
+                  maxLength: AccountService.codeLength,
+                  inputFormatters: [
+                    FilteringTextInputFormatter.allow(RegExp('[A-Za-z0-9]')),
+                    _UpperCaseFormatter(),
+                  ],
+                  style: const TextStyle(
+                    fontFamily: 'IBMPlexMono',
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 4,
+                  ),
+                  decoration: const InputDecoration(
+                    labelText: 'Shop code',
+                    hintText: 'ABC234',
+                    counterText: '',
+                  ),
+                  onChanged: (v) {
+                    _onCodeChanged(v);
+                    setState(() {});
+                  },
+                  onSubmitted: (_) => codeReady ? _find() : null,
+                ),
+              ),
+              const SizedBox(width: AppTokens.space2),
+              Padding(
+                padding: const EdgeInsets.only(top: AppTokens.space1),
+                child: OutlinedButton(
+                  onPressed: _busy || !codeReady ? null : _find,
+                  child: const Text('Find'),
+                ),
+              ),
+            ],
           ),
-          const SizedBox(height: AppTokens.space2),
-          if (_selected != null) _buildSelectedCard(theme, extras),
-          if (_selected == null && _searching)
+          if (_busy && found == null)
             const Padding(
               padding: EdgeInsets.all(AppTokens.space3),
               child: Center(child: CircularProgressIndicator()),
             ),
-          if (_selected == null &&
-              !_searching &&
-              _query.isNotEmpty &&
-              _results.isEmpty)
+          if (_error != null) ...[
+            const SizedBox(height: AppTokens.space2),
+            Text(_error!, style: TextStyle(color: extras.danger)),
+          ],
+          if (found != null) ...[
+            const SizedBox(height: AppTokens.space3),
             AppPanel(
+              emphasized: true,
               padding: const EdgeInsets.all(AppTokens.space3),
-              child: Text(
-                _searchError ??
-                    'No approved businesses match "$_query". Check the '
-                        'spelling, or ask the owner for the exact name '
-                        '(or shop code).',
-                style: TextStyle(
-                  color: _searchError != null ? extras.danger : extras.muted,
-                ),
+              child: Row(
+                children: [
+                  Icon(Icons.storefront_outlined,
+                      size: 24, color: extras.success),
+                  const SizedBox(width: AppTokens.space2),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          found.name ?? 'Business',
+                          style: theme.textTheme.titleMedium?.copyWith(
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                        Text(
+                          'Code ${found.code}',
+                          style: TextStyle(
+                            color: extras.muted,
+                            fontFamily: 'IBMPlexMono',
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
               ),
             ),
-          if (_selected == null && _results.isNotEmpty)
-            ..._results.map((b) => _ResultTile(
-                  business: b,
-                  onSelect: () => _selectBusiness(b),
-                )),
-          const SizedBox(height: AppTokens.space3),
-          if (_selected != null) _buildStaffForm(theme),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildSelectedCard(ThemeData theme, AppThemeExtras extras) {
-    final b = _selected!;
-    return AppPanel(
-      emphasized: true,
-      padding: const EdgeInsets.all(AppTokens.space3),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Icon(Icons.check_circle_outline,
-                  size: 20, color: extras.success),
-              const SizedBox(width: 8),
-              Text(
-                'Selected business',
-                style: theme.textTheme.labelLarge?.copyWith(
-                  fontWeight: FontWeight.w800,
-                  color: extras.muted,
-                ),
-              ),
-              const Spacer(),
-              TextButton(
-                onPressed: _clearSelection,
-                child: const Text('Change'),
-              ),
-            ],
-          ),
-          const SizedBox(height: AppTokens.space1),
-          Text(
-            b.name,
-            style: theme.textTheme.titleMedium?.copyWith(
-              fontWeight: FontWeight.w800,
-            ),
-          ),
-          if (b.code.isNotEmpty) ...[
-            const SizedBox(height: 2),
-            Text(
-              'Code ${b.code}',
-              style: TextStyle(
-                color: extras.muted,
-                fontFamily: 'IBMPlexMono',
-              ),
-            ),
-          ],
-          if (b.ownerName != null && b.ownerName!.trim().isNotEmpty) ...[
-            const SizedBox(height: 2),
-            Text(
-              'Owner ${b.ownerName!.trim()}',
-              style: TextStyle(color: extras.muted),
+            const SizedBox(height: AppTokens.space3),
+            FilledButton(
+              onPressed: _busy ? null : _send,
+              child: _busy
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Text('Send join request'),
             ),
           ],
         ],
       ),
-    );
-  }
-
-  Widget _buildStaffForm(ThemeData theme) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Text(
-          'Your details',
-          style: theme.textTheme.titleSmall?.copyWith(
-            fontWeight: FontWeight.w800,
-          ),
-        ),
-        const SizedBox(height: AppTokens.space2),
-        TextField(
-          controller: _nameController,
-          textInputAction: TextInputAction.next,
-          decoration: const InputDecoration(
-            labelText: 'Your name',
-            hintText: 'How the owner will recognize you',
-          ),
-        ),
-        const SizedBox(height: AppTokens.space2),
-        TextField(
-          controller: _phoneController,
-          keyboardType: TextInputType.phone,
-          textInputAction: TextInputAction.done,
-          decoration: const InputDecoration(
-            labelText: 'Phone (optional)',
-          ),
-          onSubmitted: (_) => _submitting ? null : _submit(),
-        ),
-        const SizedBox(height: AppTokens.space3),
-        FilledButton(
-          onPressed: _submitting ? null : _submit,
-          child: _submitting
-              ? const SizedBox(
-                  width: 18,
-                  height: 18,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                )
-              : const Text('Send join request'),
-        ),
-      ],
     );
   }
 }
 
-class _ResultTile extends StatelessWidget {
-  final BusinessSummary business;
-  final VoidCallback onSelect;
-
-  const _ResultTile({required this.business, required this.onSelect});
-
+class _UpperCaseFormatter extends TextInputFormatter {
   @override
-  Widget build(BuildContext context) {
-    final extras = context.appExtras;
-    return AppPanel(
-      onTap: onSelect,
-      margin: const EdgeInsets.only(bottom: AppTokens.space1),
-      padding: const EdgeInsets.symmetric(
-        horizontal: AppTokens.space2,
-        vertical: AppTokens.space2,
-      ),
-      child: Row(
-        children: [
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  business.name,
-                  style: const TextStyle(fontWeight: FontWeight.w700),
-                  overflow: TextOverflow.ellipsis,
-                ),
-                if (business.code.isNotEmpty)
-                  Text(
-                    'Code ${business.code}',
-                    style: TextStyle(
-                      color: extras.muted,
-                      fontFamily: 'IBMPlexMono',
-                      fontSize: 12,
-                    ),
-                  ),
-              ],
-            ),
-          ),
-          const Icon(Icons.chevron_right),
-        ],
-      ),
-    );
-  }
+  TextEditingValue formatEditUpdate(
+    TextEditingValue oldValue,
+    TextEditingValue newValue,
+  ) =>
+      newValue.copyWith(text: newValue.text.toUpperCase());
 }

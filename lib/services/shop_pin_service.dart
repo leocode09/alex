@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -7,7 +8,62 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'cloud/firebase_init.dart';
 import 'cloud/firestore_paths.dart';
 
+/// The owner-published shop PIN: the 4-digit PIN plus its preference map.
+typedef ShopPinConfig = ({String pin, Map<String, bool> preferences});
+
+/// Outcome of reading the shop PIN doc.
+enum ShopPinLookup {
+  /// The owner published a valid PIN.
+  found,
+
+  /// The server confirmed there is no (valid) PIN yet.
+  missing,
+
+  /// The answer is unknown (offline, quota, permission, timeout…).
+  /// Callers keep their last-known state.
+  error,
+}
+
+class ShopPinFetchResult {
+  const ShopPinFetchResult._(
+    this.status, {
+    this.config,
+    this.errorCode,
+    this.fromCache = false,
+  });
+
+  const ShopPinFetchResult.found(ShopPinConfig config, {bool fromCache = false})
+      : this._(ShopPinLookup.found, config: config, fromCache: fromCache);
+
+  const ShopPinFetchResult.missing({bool fromCache = false})
+      : this._(ShopPinLookup.missing, fromCache: fromCache);
+
+  const ShopPinFetchResult.error(String code)
+      : this._(ShopPinLookup.error, errorCode: code);
+
+  final ShopPinLookup status;
+
+  /// Set when [status] is [ShopPinLookup.found].
+  final ShopPinConfig? config;
+
+  /// `FirebaseException.code`, or `timeout` / `unavailable` /
+  /// `firebase-unavailable` / `unknown`. Set when [status] is error.
+  final String? errorCode;
+
+  /// The answer came from the local Firestore cache, not the server.
+  final bool fromCache;
+
+  @override
+  String toString() => 'ShopPinFetchResult(${status.name}'
+      '${errorCode != null ? ', $errorCode' : ''}'
+      '${fromCache ? ', cache' : ''})';
+}
+
 /// Firestore-backed shop PIN config shared from owner to staff devices.
+///
+/// Doc: `/shops/{shopId}/settings/pin` = `{pin, preferences, updatedAt}`.
+/// Reads are one-shot [fetch]es or a [watch] that only the shop-PIN
+/// waiting page holds; the write ([publish]) is fire-and-forget.
 class ShopPinService {
   ShopPinService._internal();
   static final ShopPinService _instance = ShopPinService._internal();
@@ -15,10 +71,10 @@ class ShopPinService {
 
   static const String settingsDocId = 'pin';
   static const String _cachePrefsPrefix = 'shop_pin_config_';
+  static const Duration _fetchTimeout = Duration(seconds: 12);
 
-  /// Last fetched config per shop, so router redirects never need a
-  /// blocking network round-trip. Backed by SharedPreferences so it
-  /// survives restarts; refreshed in the background after each fetch.
+  /// Last known config per shop (memory, backed by SharedPreferences so
+  /// it survives restarts). Lets the PIN gate work offline.
   final Map<String, Map<String, dynamic>> _memCache = {};
 
   DocumentReference<Map<String, dynamic>> _doc(String shopId) {
@@ -29,32 +85,134 @@ class ShopPinService {
         .doc(settingsDocId);
   }
 
-  Future<Map<String, dynamic>?> fetchConfig(String shopId) async {
+  /// One-shot read of the shop PIN doc. Never throws; never hangs longer
+  /// than the fetch timeout. A cache-only "doc missing" answer is reported
+  /// as an error (unknown), not as [ShopPinLookup.missing].
+  Future<ShopPinFetchResult> fetch(String shopId) async {
     if (!FirebaseInit.available) {
-      return null;
+      return const ShopPinFetchResult.error('firebase-unavailable');
     }
     try {
-      final snap = await _doc(shopId).get();
-      if (!snap.exists) {
-        return null;
-      }
-      final data = snap.data();
-      if (data != null) {
-        await _storeCachedConfig(shopId, data);
-      }
-      return data;
+      final snap = await _doc(shopId).get().timeout(_fetchTimeout);
+      return _resultFor(shopId, snap);
+    } on TimeoutException {
+      return const ShopPinFetchResult.error('timeout');
+    } on FirebaseException catch (e) {
+      _log('fetch', e);
+      return ShopPinFetchResult.error(e.code);
     } catch (e) {
-      if (kDebugMode) {
-        debugPrint('ShopPinService.fetchConfig error: $e');
-      }
-      return null;
+      _log('fetch', e);
+      return const ShopPinFetchResult.error('unknown');
     }
   }
 
-  /// Returns the cached copy of the last fetched config for [shopId]
-  /// (memory first, then SharedPreferences) without touching the
-  /// network. Returns null when nothing was ever fetched.
-  Future<Map<String, dynamic>?> cachedConfig(String shopId) async {
+  /// Live view of the shop PIN doc, for the staff waiting page only.
+  ///
+  /// Listener errors are delivered as [ShopPinLookup.error] events and the
+  /// stream then ends (Firestore closes errored listeners) — re-listen with
+  /// backoff. Cache-only "missing" events are emitted with `fromCache`
+  /// set so callers can keep showing "checking".
+  Stream<ShopPinFetchResult> watch(String shopId) {
+    if (!FirebaseInit.available) {
+      return Stream.value(
+        const ShopPinFetchResult.error('firebase-unavailable'),
+      );
+    }
+    return _doc(shopId).snapshots(includeMetadataChanges: true).transform(
+          StreamTransformer<DocumentSnapshot<Map<String, dynamic>>,
+              ShopPinFetchResult>.fromHandlers(
+            handleData: (snap, sink) {
+              final result = _resultFor(shopId, snap, cacheMissIsError: false);
+              sink.add(result);
+            },
+            handleError: (Object e, StackTrace st, sink) {
+              _log('watch', e);
+              sink.add(ShopPinFetchResult.error(
+                e is FirebaseException ? e.code : 'unknown',
+              ));
+              sink.close();
+            },
+          ),
+        );
+  }
+
+  ShopPinFetchResult _resultFor(
+    String shopId,
+    DocumentSnapshot<Map<String, dynamic>> snap, {
+    bool cacheMissIsError = true,
+  }) {
+    final fromCache = snap.metadata.isFromCache;
+    final config = snap.exists ? parseConfig(snap.data()) : null;
+    if (config != null) {
+      unawaited(_storeCachedConfig(shopId, config));
+      return ShopPinFetchResult.found(config, fromCache: fromCache);
+    }
+    if (fromCache && cacheMissIsError) {
+      // The cache does not know: treat as "can't tell" (offline).
+      return const ShopPinFetchResult.error('unavailable');
+    }
+    return ShopPinFetchResult.missing(fromCache: fromCache);
+  }
+
+  /// Compatibility helper: the owner's PIN when the server (or cache)
+  /// has one, otherwise null. Prefer [fetch] to tell errors apart.
+  Future<ShopPinConfig?> loadForStaff(String shopId) async {
+    final result = await fetch(shopId);
+    return result.config;
+  }
+
+  /// The last known config for [shopId] from the local cache only —
+  /// never touches the network. Null when nothing was ever cached.
+  Future<ShopPinConfig?> loadCachedForStaff(String shopId) async {
+    return parseConfig(await _cachedConfig(shopId));
+  }
+
+  /// Publishes the owner's PIN. Updates the local cache immediately and
+  /// starts the Firestore write; the returned future completes with the
+  /// server ack (true) or failure (false). It may take arbitrarily long
+  /// offline, so callers on user-facing paths must not await it.
+  Future<bool> publish({
+    required String shopId,
+    required String pin,
+    required Map<String, bool> preferences,
+  }) {
+    if (!FirebaseInit.available || pin.length != 4) {
+      return Future.value(false);
+    }
+    final config = (pin: pin, preferences: Map<String, bool>.from(preferences));
+    unawaited(_storeCachedConfig(shopId, config));
+    try {
+      return _doc(shopId)
+          .set(<String, dynamic>{
+            'pin': pin,
+            'preferences': preferences,
+            'updatedAt': FieldValue.serverTimestamp(),
+          }, SetOptions(merge: true))
+          .then((_) => true)
+          .catchError((Object e) {
+            _log('publish', e);
+            return false;
+          });
+    } catch (e) {
+      _log('publish', e);
+      return Future.value(false);
+    }
+  }
+
+  /// Parses a raw PIN doc (or cached copy). Null when there is no valid
+  /// 4-digit PIN.
+  static ShopPinConfig? parseConfig(Map<String, dynamic>? config) {
+    if (config == null) {
+      return null;
+    }
+    final pin = config['pin'];
+    if (pin is! String || pin.length != 4) {
+      return null;
+    }
+    return (pin: pin, preferences: _decodePreferences(config['preferences']));
+  }
+
+  Future<Map<String, dynamic>?> _cachedConfig(String shopId) async {
     final mem = _memCache[shopId];
     if (mem != null) {
       return mem;
@@ -71,92 +229,36 @@ class ShopPinService {
         return decoded;
       }
     } catch (e) {
-      if (kDebugMode) {
-        debugPrint('ShopPinService.cachedConfig error: $e');
-      }
+      _log('cache read', e);
     }
     return null;
   }
 
-  Future<void> _storeCachedConfig(
-    String shopId,
-    Map<String, dynamic> config,
-  ) async {
-    _memCache[shopId] = config;
+  Future<void> _storeCachedConfig(String shopId, ShopPinConfig config) async {
+    final encoded = <String, dynamic>{
+      'pin': config.pin,
+      'preferences': config.preferences,
+    };
+    final previous = _memCache[shopId];
+    if (previous != null &&
+        previous['pin'] == config.pin &&
+        mapEquals(
+          _decodePreferences(previous['preferences']),
+          config.preferences,
+        )) {
+      return;
+    }
+    _memCache[shopId] = encoded;
     try {
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setString('$_cachePrefsPrefix$shopId', jsonEncode(config));
+      await prefs.setString('$_cachePrefsPrefix$shopId', jsonEncode(encoded));
     } catch (e) {
-      // Best-effort: a non-JSON-encodable field or prefs failure only
-      // costs the restart-survival of the cache, never correctness.
-      if (kDebugMode) {
-        debugPrint('ShopPinService cache persist error: $e');
-      }
+      // Best-effort: only costs restart-survival of the cache.
+      _log('cache persist', e);
     }
   }
 
-  /// Returns the owner's PIN + preference map when configured.
-  /// Performs a blocking Firestore read; prefer [loadCachedForStaff]
-  /// on latency-sensitive paths.
-  Future<({String pin, Map<String, bool> preferences})?> loadForStaff(
-    String shopId,
-  ) async {
-    return _parseStaffConfig(await fetchConfig(shopId));
-  }
-
-  /// Same as [loadForStaff] but served purely from the local cache —
-  /// never hits the network. Returns null when no config was cached.
-  Future<({String pin, Map<String, bool> preferences})?> loadCachedForStaff(
-    String shopId,
-  ) async {
-    return _parseStaffConfig(await cachedConfig(shopId));
-  }
-
-  ({String pin, Map<String, bool> preferences})? _parseStaffConfig(
-    Map<String, dynamic>? config,
-  ) {
-    if (config == null) {
-      return null;
-    }
-    final pin = config['pin'];
-    if (pin is! String || pin.length != 4) {
-      return null;
-    }
-    return (
-      pin: pin,
-      preferences: _decodePreferences(config['preferences']),
-    );
-  }
-
-  Future<bool> publish({
-    required String shopId,
-    required String pin,
-    required Map<String, bool> preferences,
-  }) async {
-    if (!FirebaseInit.available) {
-      return false;
-    }
-    if (pin.length != 4) {
-      return false;
-    }
-    try {
-      final config = <String, dynamic>{
-        'pin': pin,
-        'preferences': preferences,
-        'updatedAt': DateTime.now().toIso8601String(),
-      };
-      await _doc(shopId).set(config, SetOptions(merge: true));
-      await _storeCachedConfig(shopId, config);
-      return true;
-    } catch (e) {
-      if (kDebugMode) {
-        debugPrint('ShopPinService.publish error: $e');
-      }
-      return false;
-    }
-  }
-
-  Map<String, bool> _decodePreferences(Object? raw) {
+  static Map<String, bool> _decodePreferences(Object? raw) {
     if (raw is Map) {
       final out = <String, bool>{};
       for (final entry in raw.entries) {
@@ -168,12 +270,21 @@ class ShopPinService {
     }
     if (raw is String) {
       try {
-        final decoded = jsonDecode(raw) as Map<String, dynamic>;
-        return _decodePreferences(decoded);
+        return _decodePreferences(jsonDecode(raw));
       } catch (_) {
         return const {};
       }
     }
     return const {};
+  }
+
+  /// Test hook: drop the in-memory cache.
+  @visibleForTesting
+  void resetForTest() => _memCache.clear();
+
+  static void _log(String op, Object e) {
+    if (kDebugMode) {
+      debugPrint('ShopPinService.$op error: $e');
+    }
   }
 }

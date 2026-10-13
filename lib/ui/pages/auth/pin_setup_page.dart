@@ -1,7 +1,10 @@
 import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
+import '../../../services/cloud/account_service.dart';
 import '../../../services/pin_service.dart';
+import '../../../services/pin_state.dart';
+import '../../../services/shop_pin_service.dart';
 
 class PinSetupPage extends StatefulWidget {
   final bool isChangingPin;
@@ -21,6 +24,12 @@ class _PinSetupPageState extends State<PinSetupPage> {
   String _confirmPin = '';
   bool _isConfirming = false;
   bool _showPreferences = false;
+  bool _checkingShopPin = false;
+
+  /// Set when the shop's existing PIN could not be checked (offline / over
+  /// quota). Creating a PIN stays blocked so a new device never replaces
+  /// the PIN staff already use.
+  bool _shopPinCheckFailed = false;
   List<String> _shuffledNumbers = [];
 
   // PIN requirement preferences - Auth & General
@@ -92,8 +101,42 @@ class _PinSetupPageState extends State<PinSetupPage> {
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       if (!await _pinService.canManagePinSettings() && mounted) {
         context.go('/');
+        return;
+      }
+      if (!widget.isChangingPin) {
+        await _adoptExistingShopPin();
       }
     });
+  }
+
+  /// An owner on a new device: the shop may already have a PIN. Fetch it
+  /// first (the router moves on once it is imported) instead of letting
+  /// a new PIN silently replace the one staff already use.
+  Future<void> _adoptExistingShopPin() async {
+    final account = AccountService().current;
+    final shopId = account.linkedShopId;
+    if (!account.isOwner || !isShopPinGated(account) || shopId == null) {
+      return;
+    }
+    if (mounted) {
+      setState(() {
+        _checkingShopPin = true;
+        _shopPinCheckFailed = false;
+      });
+    }
+    final result = await ShopPinService().fetch(shopId);
+    // Found: imported, and the router moves on. Missing on the server:
+    // this owner creates the shop's first PIN.
+    await _pinService.applyRemoteShopPin(account, result);
+    final confirmedMissing =
+        result.status == ShopPinLookup.missing && !result.fromCache;
+    if (mounted) {
+      setState(() {
+        _checkingShopPin = result.status != ShopPinLookup.found &&
+            !confirmedMissing;
+        _shopPinCheckFailed = _checkingShopPin;
+      });
+    }
   }
 
   void _shuffleNumbers() {
@@ -102,6 +145,9 @@ class _PinSetupPageState extends State<PinSetupPage> {
   }
 
   void _onNumberPressed(String number) {
+    if (_checkingShopPin) {
+      return;
+    }
     setState(() {
       if (!_isConfirming) {
         if (_pin.length < 4) {
@@ -175,10 +221,7 @@ class _PinSetupPageState extends State<PinSetupPage> {
     if (!saved) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text(
-            'Could not publish the shop PIN. Check your connection and '
-            'try again.',
-          ),
+          content: Text('Only the shop owner can change the PIN.'),
         ),
       );
       return;
@@ -263,10 +306,7 @@ class _PinSetupPageState extends State<PinSetupPage> {
     if (!saved) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text(
-            'Could not publish the shop PIN. Check your connection and '
-            'try again.',
-          ),
+          content: Text('Only the shop owner can set the PIN.'),
         ),
       );
       return;
@@ -319,13 +359,26 @@ class _PinSetupPageState extends State<PinSetupPage> {
                         : 'Enter your PIN again to confirm')
                     : (widget.isChangingPin
                         ? 'Create a new 4-digit PIN'
-                        : 'Create a 4-digit PIN to secure your app'),
+                        : _shopPinCheckFailed
+                            ? 'Could not check for an existing shop PIN. '
+                                'Connect to the internet and try again.'
+                            : _checkingShopPin
+                                ? 'Checking for an existing shop PIN…'
+                                : 'Create a 4-digit PIN to secure your app'),
                 style: TextStyle(
                   fontSize: 14,
                   color: Colors.grey[600],
                 ),
                 textAlign: TextAlign.center,
               ),
+              if (_shopPinCheckFailed) ...[
+                const SizedBox(height: 12),
+                OutlinedButton.icon(
+                  onPressed: _adoptExistingShopPin,
+                  icon: const Icon(Icons.refresh),
+                  label: const Text('Try again'),
+                ),
+              ],
               const SizedBox(height: 48),
               Row(
                 mainAxisAlignment: MainAxisAlignment.center,

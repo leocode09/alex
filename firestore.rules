@@ -2,26 +2,25 @@ rules_version = '2';
 
 // Security rules for the ALEX POS app.
 //
-// Two parallel trust levels live here:
-//   1. Shop members — stable phone/password Firebase auth users. Each app
-//      install is permanently bound to that uid under /devices/{installId}.
-//   2. "Super admins"  — listed explicitly in /admins/{uid}. They have
-//      full read/write across /shops, /devices, and /admins so they
-//      can manage the whole fleet from the in-app admin panel.
+// Identity: phone + password Firebase Auth users. The Auth email is the
+// synthetic `<phoneKey>@phone.alex-pos.app`, so the phone key in the token is
+// the only trusted phone value (never the client-written /users.phoneKey).
+// Super admins are listed in /admins/{uid} (created by hand in the console).
 //
-// Business-approval workflow:
-//   - A device user can create a new business via /shops/{newId} with
-//     `approvalStatus: pendingSystemAdmin`. Only super admins can
-//     change that field, so the new business is locked out of POS
-//     features until approved.
-//   - A device user can submit a staff join request by writing
-//     /shops/{shopId}/members/{auth.uid} with role `staff` and
-//     `approvalStatus: pendingOwner`. Only the approved owner of the
-//     shop (or a super admin) can change that doc's approval.
+// Data model (see docs/admin_setup.md):
+//   /users/{uid}                 profile + `shopId` pointer (self only)
+//   /shopCodes/{CODE}            {shopId, name}  join-by-code lookup (get only)
+//   /shops/{shopId}              business doc (members, owner, admins)
+//     /members/{uid}             role + approval state
+//     /private/lan               LAN pairing key (approved + pending members)
+//     /settings/{id}             shop PIN + app settings (owner writes)
+//     /usageDaily/{day}          usage counters (approved members)
+//     /<entity>/{id}             synced POS data (approved members)
+//   /devices/{installId}         device report + admin block/overrides
+//   /admins/{uid}                admin allowlist
 //
-// IMPORTANT: the first admin must be created manually in the Firebase
-// console (Authentication → add email/password user, then Firestore →
-// create doc /admins/<that-uid> with any payload).
+// Rule checks are ordered member-first so the common path costs the fewest
+// dependent document reads (each get()/exists() is a billed read).
 
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -36,98 +35,64 @@ service cloud.firestore {
           && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
     }
 
+    // Phone key proven by the Auth token (`<phoneKey>@phone.alex-pos.app`).
+    function tokenPhoneKey() {
+      return request.auth.token.get('email', '').split('@')[0];
+    }
+
+    function shopPath(shopId) {
+      return /databases/$(database)/documents/shops/$(shopId);
+    }
+
+    function memberPath(shopId, uid) {
+      return /databases/$(database)/documents/shops/$(shopId)/members/$(uid);
+    }
+
+    function isLiveShop(data) {
+      return data.get('deleted', false) != true;
+    }
+
+    // Legacy docs without approvalStatus count as approved.
+    function isApprovedShopData(data) {
+      return data.get('approvalStatus', 'approved') == 'approved'
+          && isLiveShop(data);
+    }
+
     function isShopMember(shopId) {
-      return isSignedIn()
-          && exists(
-              /databases/$(database)/documents/shops/$(shopId)/members/$(request.auth.uid)
-          );
+      return isSignedIn() && exists(memberPath(shopId, request.auth.uid));
     }
 
-    // Returns the shop doc's approval status, defaulting to "approved"
-    // for legacy docs that predate the approval workflow.
-    function shopApprovalStatus(shopId) {
-      let shopData = get(/databases/$(database)/documents/shops/$(shopId)).data;
-      let status = shopData.get('approvalStatus', 'approved');
-      return status == null ? 'approved' : status;
-    }
-
-    // Returns the member doc's approval status, defaulting to "approved"
-    // so legacy member docs keep working.
-    function memberApprovalStatus(shopId, uid) {
-      return get(
-              /databases/$(database)/documents/shops/$(shopId)/members/$(uid)
-          ).data.get('approvalStatus', 'approved');
-    }
-
-    function memberRole(shopId, uid) {
-      return get(
-              /databases/$(database)/documents/shops/$(shopId)/members/$(uid)
-          ).data.get('role', 'staff');
-    }
-
-    // The normalized phone key recorded on the caller's /users doc, used
-    // to let a returning owner re-bind a shop they own to a new uid.
-    function userPhoneKey(uid) {
-      return exists(/databases/$(database)/documents/users/$(uid))
-          ? get(/databases/$(database)/documents/users/$(uid)).data.get('phoneKey', '')
-          : '';
-    }
-
-    // Ownership claim / migration: a signed-in user whose phone matches
-    // the shop's ownerPhoneKey may re-point ownerUid to themselves
-    // (changing only ownerUid / ownerName). This recovers ownership when
-    // the previous anonymous uid was lost, without exposing any of the
-    // admin-controlled approval fields.
-    function isOwnershipClaim(shopId) {
-      return isSignedIn()
-          && request.resource.data.ownerUid == request.auth.uid
-          && userPhoneKey(request.auth.uid) != ''
-          && resource.data.get('ownerPhoneKey', '') == userPhoneKey(request.auth.uid)
-          && request.resource.data.diff(resource.data).affectedKeys()
-              .hasOnly(['ownerUid', 'ownerName']);
+    function myMember(shopId) {
+      return get(memberPath(shopId, request.auth.uid)).data;
     }
 
     function isApprovedShopMember(shopId) {
       return isShopMember(shopId)
-          && memberApprovalStatus(shopId, request.auth.uid) == 'approved'
-          && shopApprovalStatus(shopId) == 'approved';
+          && myMember(shopId).get('approvalStatus', 'approved') == 'approved'
+          && isApprovedShopData(get(shopPath(shopId)).data);
     }
 
     function isApprovedShopOwner(shopId) {
       return isShopMember(shopId)
-          && memberRole(shopId, request.auth.uid) == 'owner'
-          && memberApprovalStatus(shopId, request.auth.uid) == 'approved';
+          && myMember(shopId).get('role', 'staff') == 'owner'
+          && myMember(shopId).get('approvalStatus', 'approved') == 'approved';
     }
 
-    // Staff onboarding: submit or re-submit a join request to an
-    // already system-approved shop.
-    function isStaffJoinRequest(shopId, memberUid) {
-      return isSignedIn()
-          && request.auth.uid == memberUid
-          && request.resource.data.role == 'staff'
-          && request.resource.data.approvalStatus == 'pendingOwner'
-          && shopApprovalStatus(shopId) == 'approved';
+    // Approved or pending (not rejected) member of a live shop.
+    function isActiveShopMember(shopId) {
+      return isShopMember(shopId)
+          && myMember(shopId).get('approvalStatus', 'approved')
+              in ['approved', 'pendingOwner']
+          && isLiveShop(get(shopPath(shopId)).data);
     }
 
-    // Staff may re-open a rejected request without owner intervention.
-    function isStaffResubmitAfterRejection(shopId, memberUid) {
-      return isSignedIn()
-          && request.auth.uid == memberUid
-          && resource.data.get('approvalStatus', '') == 'rejected'
-          && request.resource.data.role == 'staff'
-          && request.resource.data.approvalStatus == 'pendingOwner'
-          && shopApprovalStatus(shopId) == 'approved';
-    }
-
-    // Fields on /shops/{shopId} that only admins may change.
-    function shopReservedFields() {
+    // Fields on /shops/{shopId} that only admins may set or change.
+    function shopAdminFields() {
       return [
         'enabled',
         'licenseExpiresAt',
         'featureFlags',
         'pinForcedFlags',
-        'maxProducts',
-        'maxSalesPerDay',
         'notice',
         'approvalStatus',
         'approvedAt',
@@ -135,16 +100,16 @@ service cloud.firestore {
         'rejectedAt',
         'rejectedBy',
         'rejectionReason',
-        'ownerUid',
-        'ownerPhone',
-        'ownerPhoneKey',
-        'businessPhone',
-        'code',
+        'deleted',
       ];
     }
 
-    // Fields on /shops/{shopId}/members/{uid} that a member cannot
-    // change about themselves (they are set by the approver).
+    // Fields the owner may not change after creation (identity of the shop).
+    function shopIdentityFields() {
+      return ['ownerUid', 'ownerPhone', 'ownerPhoneKey', 'code'];
+    }
+
+    // Fields a member cannot change about themselves.
     function memberReservedFields() {
       return [
         'role',
@@ -157,225 +122,214 @@ service cloud.firestore {
       ];
     }
 
+    // Fields on /devices/{installId} only admins may set or change.
+    function deviceAdminFields() {
+      return ['blocked', 'expiresAt', 'featureOverrides', 'notice'];
+    }
+
+    // Device owner uid; `ownerUid` is the pre-1.0.12 field name.
+    function deviceUid(data) {
+      return data.get('uid', data.get('ownerUid', ''));
+    }
+
     // ---------- /admins ----------
-    // Full read/write only for other admins. Non-admins cannot even
-    // discover whether an admin allowlist exists.
     match /admins/{uid} {
       allow read, write: if isAdmin();
     }
 
     // ---------- /users ----------
-    // Stable per-user profile (phone + password identity). A user owns
-    // exactly their own doc; admins can read/write any for support.
+    // A user owns their profile. The phone key, when written, must be the
+    // one proven by the Auth token.
     match /users/{uid} {
-      allow read: if isAdmin()
-          || (isSignedIn() && request.auth.uid == uid);
-      allow write: if isAdmin()
-          || (isSignedIn() && request.auth.uid == uid);
+      allow read: if (isSignedIn() && request.auth.uid == uid) || isAdmin();
+      allow create, update: if (isSignedIn()
+              && request.auth.uid == uid
+              && request.resource.data.get('phoneKey', tokenPhoneKey())
+                  == tokenPhoneKey())
+          || isAdmin();
+      allow delete: if isAdmin();
     }
 
     // ---------- /devices ----------
-    // A registered install may read & upsert its own doc. An admin-unbound
-    // doc is readable/claimable by the next explicitly authenticated login.
-    // Admins can read / write every device doc.
+    // Each install reports itself with set(merge) and never touches the
+    // admin fields, so an admin block survives account switches and
+    // reinstalls of the same install id.
     match /devices/{installId} {
-      allow read: if isAdmin()
-          || (isSignedIn()
-              && (
-                resource.data.get('ownerUid', '') == request.auth.uid
-                || (
-                  resource.data.get('ownerUid', '') == ''
-                  && resource.data.get('boundUid', '') == ''
-                )
-              ));
-      allow create: if isAdmin()
-          || (
-            isSignedIn()
-            && request.resource.data.ownerUid == request.auth.uid
-            && request.resource.data.boundUid == request.auth.uid
-          );
-      allow update: if isAdmin()
-          || (
-            isSignedIn()
-            && resource.data.ownerUid == request.auth.uid
-            && request.resource.data.ownerUid == resource.data.ownerUid
-            && request.resource.data.ownerUid == request.auth.uid
-            && request.resource.data.get('boundUid', request.auth.uid)
-                == request.auth.uid
-            && resource.data.get('boundUid', request.auth.uid)
-                == request.auth.uid
-            && (
-              !('boundAt' in resource.data)
-              || request.resource.data.boundAt == resource.data.boundAt
-            )
-            // A device cannot raise its own expiry or clear its block.
-            && !("blocked" in request.resource.data.diff(resource.data).affectedKeys())
-            && !("expiresAt" in request.resource.data.diff(resource.data).affectedKeys())
-            && !("featureOverrides" in request.resource.data.diff(resource.data).affectedKeys())
-          )
-          || (
-            // Explicit login may claim a doc that an admin unbound.
-            isSignedIn()
-            && resource.data.get('ownerUid', '') == ''
-            && resource.data.get('boundUid', '') == ''
-            && request.resource.data.ownerUid == request.auth.uid
-            && request.resource.data.boundUid == request.auth.uid
-            && request.resource.data.diff(resource.data).affectedKeys()
-                .hasOnly([
-                  'installId',
-                  'ownerUid',
-                  'boundUid',
-                  'boundAt',
-                  'unboundAt'
-                ])
-          );
+      allow read: if (isSignedIn()
+              && (resource == null || deviceUid(resource.data) == request.auth.uid))
+          || isAdmin();
+      allow create: if (isSignedIn()
+              && deviceUid(request.resource.data) == request.auth.uid
+              && !request.resource.data.keys().hasAny(deviceAdminFields()))
+          || isAdmin();
+      allow update: if (isSignedIn()
+              && deviceUid(request.resource.data) == request.auth.uid
+              && !request.resource.data.diff(resource.data).affectedKeys()
+                  .hasAny(deviceAdminFields()))
+          || isAdmin();
       allow delete: if isAdmin();
 
+      // Legacy (pre-1.0.12) per-device usage counters. Kept writable so old
+      // installs don't retry-loop until they take the OTA update.
       match /usageDaily/{day} {
-        allow read: if isAdmin()
-            || (isSignedIn()
-                && get(/databases/$(database)/documents/devices/$(installId)).data.ownerUid
-                    == request.auth.uid);
-        allow write: if isAdmin()
-            || (isSignedIn()
-                && get(/databases/$(database)/documents/devices/$(installId)).data.ownerUid
-                    == request.auth.uid);
+        allow read: if isAdmin();
+        allow write: if isSignedIn()
+            && deviceUid(get(/databases/$(database)/documents/devices/$(installId)).data)
+                == request.auth.uid;
       }
+    }
 
-      // Admin-only audit trail of every change made to this device doc
-      // via the admin panel. Writes are create-only (no updates, no
-      // deletes) so the history is immutable.
-      match /auditLog/{entryId} {
-        allow read, create: if isAdmin();
-        allow update, delete: if false;
-      }
+    // ---------- /shopCodes ----------
+    // Join-by-code lookup. Direct get only — nobody but admins can list,
+    // so owners' details are never exposed through a directory.
+    match /shopCodes/{code} {
+      allow get: if isSignedIn();
+      allow list: if isAdmin();
+      // Written by the shop owner, in the same batch as the shop (getAfter)
+      // or as a backfill for an existing shop.
+      allow create: if isSignedIn()
+          && getAfter(shopPath(request.resource.data.shopId)).data.ownerUid
+              == request.auth.uid
+          && getAfter(shopPath(request.resource.data.shopId)).data.code == code
+          || isAdmin();
+      allow update: if isAdmin();
+      allow delete: if (isSignedIn()
+              && exists(shopPath(resource.data.shopId))
+              && get(shopPath(resource.data.shopId)).data.ownerUid == request.auth.uid)
+          || isAdmin();
     }
 
     // ---------- /shops ----------
     match /shops/{shopId} {
-      // Any signed-in user can read the shop doc so the staff onboarding
-      // flow can search/browse businesses by name. Subcollections (sales,
-      // members, etc.) stay tightly scoped below.
-      allow read: if isSignedIn();
-
-      // A new business is always created as `pendingSystemAdmin` by the
-      // owner themselves. The system admin flips the status later.
-      allow create: if isSignedIn()
-          && request.resource.data.ownerUid == request.auth.uid
-          && request.resource.data.approvalStatus == 'pendingSystemAdmin';
-
-      // Admins may change anything. A returning owner may claim/re-bind
-      // ownership by phone. Members may only update non-reserved fields
-      // (display name, settings, etc.).
-      allow update: if isAdmin()
-          || isOwnershipClaim(shopId)
-          || (isShopMember(shopId)
-              && !(
-                  request.resource.data.diff(resource.data).affectedKeys()
-                      .hasAny(shopReservedFields())
-              ));
-
-      // Admins can always delete. The owner of a still-pending or
-      // rejected shop can delete it themselves so they can resubmit.
-      allow delete: if isAdmin()
+      // Members (any state) read their shop; the owner reads it before
+      // the member doc exists; owner lookups by uid / token phone key
+      // (`where ownerUid == uid`, `where ownerPhoneKey == key`) are allowed.
+      // A missing doc is readable so clients can tell "deleted" apart from
+      // "no access" (ids are random, so this leaks nothing useful).
+      allow get: if isShopMember(shopId)
           || (isSignedIn()
+              && (resource == null
+                  || resource.data.ownerUid == request.auth.uid
+                  || (tokenPhoneKey() != ''
+                      && resource.data.get('ownerPhoneKey', '') == tokenPhoneKey())))
+          || isAdmin();
+      allow list: if (isSignedIn() && resource.data.ownerUid == request.auth.uid)
+          || (isSignedIn()
+              && tokenPhoneKey() != ''
+              && resource.data.get('ownerPhoneKey', '') == tokenPhoneKey())
+          || isAdmin();
+
+      // A new business is created by its owner as `pendingSystemAdmin`
+      // with the owner's proven phone key and no admin fields.
+      allow create: if (isSignedIn()
+              && request.resource.data.ownerUid == request.auth.uid
+              && request.resource.data.approvalStatus == 'pendingSystemAdmin'
+              && request.resource.data.get('ownerPhoneKey', '') == tokenPhoneKey()
+              && !request.resource.data.keys().hasAny([
+                  'enabled', 'licenseExpiresAt', 'featureFlags', 'pinForcedFlags',
+                  'notice', 'approvedAt', 'approvedBy', 'rejectedAt',
+                  'rejectedBy', 'rejectionReason', 'deleted'
+                ]))
+          || isAdmin();
+
+      // The approved owner edits non-admin, non-identity fields. A returning
+      // owner (new uid, same phone) may re-bind ownership: only ownerUid /
+      // ownerName change and the token's phone key must match the shop's.
+      allow update: if (isApprovedShopOwner(shopId)
+              && !request.resource.data.diff(resource.data).affectedKeys()
+                  .hasAny(shopAdminFields().concat(shopIdentityFields())))
+          || (isSignedIn()
+              && tokenPhoneKey() != ''
+              && resource.data.get('ownerPhoneKey', '') == tokenPhoneKey()
+              && request.resource.data.ownerUid == request.auth.uid
+              && request.resource.data.diff(resource.data).affectedKeys()
+                  .hasOnly(['ownerUid', 'ownerName']))
+          || isAdmin();
+
+      // The owner of a still-pending or rejected shop may delete it to
+      // start over.
+      allow delete: if (isSignedIn()
               && resource.data.ownerUid == request.auth.uid
-              && resource.data.get('approvalStatus', 'approved') != 'approved');
+              && resource.data.get('approvalStatus', 'approved') != 'approved')
+          || isAdmin();
 
-      // ----- members subcollection (approval-aware) -----
+      // ----- members -----
       match /members/{memberUid} {
-        // Read: admin, the member themselves (to learn their own
-        // approval state), or any approved member of the shop (so the
-        // owner can see staff requests).
-        allow read: if isAdmin()
-            || (isSignedIn() && request.auth.uid == memberUid)
-            || isApprovedShopMember(shopId);
+        allow read: if (isSignedIn() && request.auth.uid == memberUid)
+            || isApprovedShopMember(shopId)
+            || isAdmin();
 
-        // Create:
-        //   * admin can create any member;
-        //   * the shop owner (ownerUid on the shop doc) can create
-        //     themselves as the approved `owner` member;
-        //   * any signed-in user can submit themselves as a staff
-        //     request (pendingOwner) for an existing shop.
-        allow create: if isAdmin()
-            || (isSignedIn()
+        allow create: if
+            // The shop owner adds themselves as the approved owner (also in
+            // the same batch that creates the shop).
+            (isSignedIn()
                 && request.auth.uid == memberUid
                 && request.resource.data.role == 'owner'
                 && request.resource.data.approvalStatus == 'approved'
-                && get(/databases/$(database)/documents/shops/$(shopId)).data.ownerUid
-                    == request.auth.uid)
-            || isStaffJoinRequest(shopId, memberUid);
-
-        // Update:
-        //   * admin can change anything;
-        //   * an approved shop owner can change role/approvalStatus of
-        //     other members in their shop;
-        //   * a member can update their own non-reserved fields (e.g.
-        //     change their displayName/phone) but not their role or
-        //     approval state.
-        allow update: if isAdmin()
-            || isApprovedShopOwner(shopId)
-            || isStaffResubmitAfterRejection(shopId, memberUid)
+                && getAfter(shopPath(shopId)).data.ownerUid == request.auth.uid)
+            // Anyone with the code asks to join an approved shop as staff.
             || (isSignedIn()
                 && request.auth.uid == memberUid
-                && !(
-                    request.resource.data.diff(resource.data).affectedKeys()
-                        .hasAny(memberReservedFields())
-                ));
+                && request.resource.data.role == 'staff'
+                && request.resource.data.approvalStatus == 'pendingOwner'
+                && !request.resource.data.keys().hasAny([
+                    'approvedAt', 'approvedBy', 'rejectedAt', 'rejectedBy',
+                    'rejectionReason'
+                  ])
+                && isApprovedShopData(get(shopPath(shopId)).data))
+            || isAdmin();
 
-        // Delete: admin, the user themselves (leave the shop), or an
-        // approved owner (remove a staff member).
-        allow delete: if isAdmin()
-            || (isSignedIn() && request.auth.uid == memberUid)
-            || isApprovedShopOwner(shopId);
+        allow update: if isApprovedShopOwner(shopId)
+            // A rejected staff member may re-open their request.
+            || (isSignedIn()
+                && request.auth.uid == memberUid
+                && resource.data.get('approvalStatus', '') == 'rejected'
+                && request.resource.data.role == 'staff'
+                && request.resource.data.approvalStatus == 'pendingOwner'
+                && isApprovedShopData(get(shopPath(shopId)).data))
+            // Members edit their own display name / phone.
+            || (isSignedIn()
+                && request.auth.uid == memberUid
+                && !request.resource.data.diff(resource.data).affectedKeys()
+                    .hasAny(memberReservedFields()))
+            || isAdmin();
+
+        // Leave (self) or remove (approved owner).
+        allow delete: if (isSignedIn() && request.auth.uid == memberUid)
+            || isApprovedShopOwner(shopId)
+            || isAdmin();
       }
 
-      // Admin-only audit trail. The wildcard subcollection rule below
-      // explicitly excludes `auditLog` so members cannot read/write it.
-      match /auditLog/{entryId} {
-        allow read, create: if isAdmin();
-        allow update, delete: if false;
+      // ----- LAN pairing key -----
+      match /private/{docId} {
+        allow read: if isActiveShopMember(shopId)
+            || (isSignedIn() && get(shopPath(shopId)).data.ownerUid == request.auth.uid)
+            || isAdmin();
+        allow create: if isApprovedShopOwner(shopId) || isAdmin();
+        allow update, delete: if isAdmin();
       }
 
-      // A shop has exactly one PIN document. Every approved member can read
-      // it, but only the approved owner (or an admin) may create/change it.
+      // ----- settings: shop PIN + app settings are owner-written -----
       match /settings/{settingId} {
-        allow read: if isAdmin() || isApprovedShopMember(shopId);
-        allow write: if isAdmin()
-            || (
-              settingId == 'pin'
-              && isApprovedShopOwner(shopId)
-            )
-            || (
-              settingId != 'pin'
-              && isApprovedShopMember(shopId)
-            );
+        allow read: if isApprovedShopMember(shopId) || isAdmin();
+        allow write: if (settingId in ['pin', 'app'] && isApprovedShopOwner(shopId))
+            || (!(settingId in ['pin', 'app']) && isApprovedShopMember(shopId))
+            || isAdmin();
       }
 
-      // Subcollections (entities) — existing pattern: an APPROVED shop
-      // member (or admin) reads / writes shop data. The wildcard
-      // excludes the two collections handled by their own blocks
-      // above (members, auditLog).
-      match /{subcollection}/{docId} {
-        allow read, write: if subcollection != 'members'
-            && subcollection != 'auditLog'
-            && subcollection != 'settings'
-            && (isAdmin() || isApprovedShopMember(shopId));
-      }
-
-      match /{subcollection}/{docId}/{rest=**} {
-        allow read, write: if subcollection != 'members'
-            && subcollection != 'auditLog'
-            && subcollection != 'settings'
-            && (isAdmin() || isApprovedShopMember(shopId));
+      // ----- synced POS data + usage counters -----
+      // Deletes are soft (`deleted: true`), so clients never hard-delete.
+      match /{subcollection}/{docId=**} {
+        allow read, create, update: if !(subcollection in ['members', 'private', 'settings'])
+            && (isApprovedShopMember(shopId) || isAdmin());
+        allow delete: if !(subcollection in ['members', 'private', 'settings'])
+            && isAdmin();
       }
     }
 
-    // Collection-group reads so a signed-in user can find their own
-    // member docs across shops after a missing /users/{uid}.shopId
-    // pointer. Document id is the member uid.
-    match /{path=**}/members/{memberUid} {
-      allow read: if isSignedIn() && request.auth.uid == memberUid;
+    // Admin dashboards read usage across shops.
+    match /{path=**}/usageDaily/{day} {
+      allow read: if isAdmin();
     }
 
     // Fallback: deny anything not covered above.

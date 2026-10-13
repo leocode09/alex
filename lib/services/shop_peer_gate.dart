@@ -1,6 +1,6 @@
 import '../models/account_state.dart';
 
-/// Outcome of the LAN / Wi-Fi Direct shop membership gate.
+/// Outcome of the LAN shop membership gate.
 class ShopPeerGateResult {
   final String? shopId;
   final String? statusCode;
@@ -21,83 +21,57 @@ class ShopPeerGateResult {
   }) =>
       ShopPeerGateResult._(statusCode: statusCode, message: message);
 
-  bool get isAllowed {
-    final id = shopId?.trim();
-    return id != null && id.isNotEmpty && statusCode == null;
-  }
+  bool get isAllowed => shopId != null && statusCode == null;
 }
 
-/// Decides whether this device may start shop-scoped peer sync.
+/// Decides whether this device may share with LAN peers of its shop.
 ///
-/// Team management can show a staff member as approved in Firestore while
-/// this device still has [AccountStage.unknown] (Firebase down, cache not
-/// yet applied, or attach still in flight). Callers should pass the local
-/// shop cache so an approved teammate is not blocked with "Account not
-/// approved".
+/// There is exactly one rule: [AccountState.canShareWithShopPeers] (a
+/// linked shop and either shop approval or a pending staff join request),
+/// and the shop is always [AccountState.linkedShopId]. Everything else only
+/// picks the status text shown when sharing is not allowed.
 class ShopPeerGate {
   const ShopPeerGate._();
 
-  static ShopPeerGateResult evaluate({
-    required AccountState account,
-    String? cachedShopId,
-  }) {
-    final shopId = _firstShopId(account.linkedShopId, cachedShopId);
-    if (shopId != null) {
-      if (account.stage == AccountStage.approved ||
-          account.firebaseUnavailable) {
-        return ShopPeerGateResult.allow(shopId);
-      }
+  static const String statusSignInRequired = 'sign_in_required';
+  static const String statusAccountLoading = 'account_loading';
+  static const String statusNotApproved = 'account_not_approved';
+  static const String statusNoShop = 'no_shop';
+
+  static ShopPeerGateResult evaluate(AccountState account) {
+    final shopId = account.linkedShopId;
+    if (shopId != null && account.canShareWithShopPeers) {
+      return ShopPeerGateResult.allow(shopId);
     }
 
     switch (account.stage) {
       case AccountStage.signedOut:
         return ShopPeerGateResult.deny(
-          statusCode: 'sign_in_required',
-          message: 'Your session expired. Please log in again.',
+          statusCode: statusSignInRequired,
+          message: 'Log in to share with your shop.',
         );
-      case AccountStage.staffPending:
+      case AccountStage.unknown when !account.firebaseUnavailable:
+        return ShopPeerGateResult.deny(
+          statusCode: statusAccountLoading,
+          message: 'Loading your shop account…',
+        );
       case AccountStage.businessPending:
         return ShopPeerGateResult.deny(
-          statusCode: 'account_not_approved',
-          message: 'Waiting for approval before LAN sharing can start.',
+          statusCode: statusNotApproved,
+          message: 'LAN sharing starts once the administrator approves '
+              'your business.',
         );
-      case AccountStage.staffRejected:
       case AccountStage.businessRejected:
+      case AccountStage.staffRejected:
         return ShopPeerGateResult.deny(
-          statusCode: 'account_not_approved',
-          message: 'This account was not approved for LAN sharing.',
+          statusCode: statusNotApproved,
+          message: 'This account was not approved for this shop.',
         );
-      case AccountStage.noAccount:
+      default:
         return ShopPeerGateResult.deny(
-          statusCode: 'account_not_approved',
-          message: 'Join this shop on this device before starting LAN sharing.',
-        );
-      case AccountStage.unknown:
-        if (account.firebaseUnavailable) {
-          return ShopPeerGateResult.deny(
-            statusCode: 'account_not_approved',
-            message: 'This device has no linked shop yet. Connect to the '
-                'internet once so your approved account can be restored.',
-          );
-        }
-        return ShopPeerGateResult.deny(
-          statusCode: 'account_not_approved',
-          message: 'Still loading your shop account. Tap Start Sharing again.',
-        );
-      case AccountStage.approved:
-        return ShopPeerGateResult.deny(
-          statusCode: 'account_not_approved',
-          message: 'Your account is approved, but this device has no shop '
-              'linked for LAN sharing.',
+          statusCode: statusNoShop,
+          message: 'Create or join a shop on this phone to share over LAN.',
         );
     }
-  }
-
-  static String? _firstShopId(String? primary, String? fallback) {
-    final first = primary?.trim();
-    if (first != null && first.isNotEmpty) return first;
-    final second = fallback?.trim();
-    if (second != null && second.isNotEmpty) return second;
-    return null;
   }
 }

@@ -13,17 +13,21 @@ import 'services/identity_label.dart';
 import 'services/update_service.dart';
 import 'ui/design_system/glass/glass_background.dart';
 import 'ui/themes/app_theme.dart';
-import 'ui/widgets/account_watcher.dart';
-import 'ui/widgets/cloud_sync_watcher.dart';
-import 'ui/widgets/shop_team_watcher.dart';
-import 'ui/widgets/license_watcher.dart';
+import 'ui/widgets/sync_coordinator_scope.dart';
 import 'ui/widgets/time_tamper_watcher.dart';
-import 'ui/widgets/lan_sync_watcher.dart';
 import 'ui/widgets/update_banner.dart';
-import 'ui/widgets/wifi_direct_sync_watcher.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+
+  FlutterError.onError = (details) {
+    FlutterError.presentError(details);
+    debugPrint('Uncaught Flutter error: ${details.exceptionAsString()}');
+  };
+  WidgetsBinding.instance.platformDispatcher.onError = (error, stack) {
+    debugPrint('Uncaught async error: $error\n$stack');
+    return true;
+  };
 
   // Firebase init is best-effort and never blocks boot. If it fails
   // (misconfigured, offline, unsupported platform) the cloud sync UI
@@ -46,6 +50,8 @@ void main() async {
 /// Ordering inside this function mirrors the previous blocking boot
 /// sequence: Firebase first, then the stable install id, then the
 /// best-effort heartbeat / usage / update tasks that rely on them.
+/// Sync transports are not started here: [SyncCoordinatorScope] starts
+/// and stops them from the account / license state.
 Future<void> _bootstrapBackgroundServices() async {
   await IdentityLabel.initialize();
   await FirebaseInit.ensureInitialized();
@@ -74,44 +80,36 @@ class POSApp extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    // The router listens to the account and license providers (redirect
+    // refresh), which keeps both streams alive for the app's lifetime.
     final router = ref.watch(routerProvider);
     final themeMode = ref.watch(themeModeProvider);
 
-    return AccountWatcher(
-      child: ShopTeamWatcher(
-        child: LicenseWatcher(
-          child: TimeTamperWatcher(
-            child: CloudSyncWatcher(
-              child: WifiDirectSyncWatcher(
-                child: MaterialApp.router(
-                title: 'ALEX',
-                debugShowCheckedModeBanner: false,
-                theme: AppTheme.lightTheme,
-                darkTheme: AppTheme.darkTheme,
-                themeMode: themeMode,
-                routerConfig: router,
-                builder: (context, child) {
-                  return Stack(
-                    children: [
-                      const Positioned.fill(child: GlassBackground()),
-                      LanSyncWatcher(
-                        child: child ?? const SizedBox.shrink(),
-                      ),
-                      const Positioned(
-                        top: 0,
-                        left: 0,
-                        right: 0,
-                        child: UpdateBanner(),
-                      ),
-                    ],
-                  );
-                },
-              ),
+    return TimeTamperWatcher(
+      child: MaterialApp.router(
+        title: 'ALEX',
+        debugShowCheckedModeBanner: false,
+        theme: AppTheme.lightTheme,
+        darkTheme: AppTheme.darkTheme,
+        themeMode: themeMode,
+        routerConfig: router,
+        builder: (context, child) {
+          return SyncCoordinatorScope(
+            child: Stack(
+              children: [
+                const Positioned.fill(child: GlassBackground()),
+                child ?? const SizedBox.shrink(),
+                const Positioned(
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  child: UpdateBanner(),
+                ),
+              ],
             ),
-          ),
-        ),
+          );
+        },
       ),
-    ),
-  );
+    );
   }
 }

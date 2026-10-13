@@ -84,7 +84,7 @@ class SettingsPage extends ConsumerWidget {
                 _buildSettingTile(
                   context,
                   'LAN Manager',
-                  'Manage Wi-Fi Direct peers and sync',
+                  'Share data with nearby devices on the same Wi-Fi',
                   Icons.wifi_tethering,
                   onTap: () async {
                     if (await PinProtection.requirePinIfNeeded(
@@ -208,6 +208,15 @@ class SettingsPage extends ConsumerWidget {
               ),
               const SizedBox(height: 24),
               _buildSectionHeader(context, 'Account & Security'),
+              if (account.isAwaitingOwnerApproval)
+                _buildSettingTile(
+                  context,
+                  'Join request pending',
+                  'Waiting for the owner of ${account.shopName ?? 'this business'}'
+                      ' to approve you',
+                  Icons.hourglass_top,
+                  onTap: () => context.go('/pending-approval'),
+                ),
               _buildSettingTile(
                 context,
                 'Team',
@@ -915,24 +924,43 @@ class SettingsPage extends ConsumerWidget {
 /// Small live counter that tells a business owner how many staff join
 /// requests are waiting for them, shown on the Settings → Team tile so
 /// they don't have to open the page to discover there is work to do.
-class _PendingStaffBadge extends StatelessWidget {
+class _PendingStaffBadge extends StatefulWidget {
   final String shopId;
   const _PendingStaffBadge({required this.shopId});
 
   @override
-  Widget build(BuildContext context) {
-    return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-      stream: FirebaseFirestore.instance
+  State<_PendingStaffBadge> createState() => _PendingStaffBadgeState();
+}
+
+class _PendingStaffBadgeState extends State<_PendingStaffBadge> {
+  // Created once per shop (not in build) so Settings rebuilds don't
+  // re-subscribe; only pending requests are read.
+  late Stream<QuerySnapshot<Map<String, dynamic>>> _pending =
+      _query(widget.shopId);
+
+  static Stream<QuerySnapshot<Map<String, dynamic>>> _query(String shopId) =>
+      FirebaseFirestore.instance
           .collection(FirestorePaths.shopsCollection)
           .doc(shopId)
           .collection(FirestorePaths.membersSubcollection)
-          .snapshots(),
+          .where(AccountApproval.fieldStatus,
+              isEqualTo: AccountApproval.statusPendingOwner)
+          .snapshots();
+
+  @override
+  void didUpdateWidget(covariant _PendingStaffBadge oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.shopId != widget.shopId) {
+      _pending = _query(widget.shopId);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+      stream: _pending,
       builder: (context, snap) {
-        final pending = (snap.data?.docs ?? const []).where((d) {
-          final status = (d.data()[AccountApproval.fieldStatus] as String?) ??
-              AccountApproval.statusApproved;
-          return status == AccountApproval.statusPendingOwner;
-        }).length;
+        final pending = snap.data?.docs.length ?? 0;
         if (pending == 0) return const SizedBox.shrink();
 
         final scheme = Theme.of(context).colorScheme;

@@ -1,1449 +1,1126 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../models/account_state.dart';
-import '../admin/device_heartbeat_service.dart';
-import '../admin/device_registration_service.dart';
-import '../admin/license_service.dart';
 import '../identity_label.dart';
+import '../pin_service.dart';
 import 'auth_support.dart';
-import 'business_search.dart';
 import 'firebase_init.dart';
 import 'firestore_paths.dart';
+import 'shop_lan_key_service.dart';
 import 'shop_service.dart';
-import 'staff_join_request_writer.dart';
 import 'user_auth_service.dart';
 
-/// Drives the phone + password account / business-approval workflow.
+typedef _Doc = DocumentReference<Map<String, dynamic>>;
+typedef _Snap = DocumentSnapshot<Map<String, dynamic>>;
+
+/// One watched doc as the reducer sees it. [fromCache]: not confirmed by
+/// the server (offline, or a dead listener's last value) — absence is only
+/// acted on when it is false. [denied]: the listener got permission-denied.
+@immutable
+class AccountDocView {
+  final bool exists;
+  final Map<String, dynamic>? data;
+  final bool fromCache;
+  final bool denied;
+
+  const AccountDocView({
+    this.exists = false,
+    this.data,
+    this.fromCache = false,
+    this.denied = false,
+  });
+
+  static const AccountDocView deniedView = AccountDocView(denied: true);
+
+  factory AccountDocView.of(DocumentSnapshot<Map<String, dynamic>> snap) =>
+      AccountDocView(
+          exists: snap.exists,
+          data: snap.data(),
+          fromCache: snap.metadata.isFromCache);
+
+  AccountDocView stale() => AccountDocView(
+      exists: exists, data: data, fromCache: true, denied: denied);
+
+  bool get confirmedMissing => !exists && !fromCache && !denied;
+}
+
+/// [state] null: keep the last state. [gone]: server-confirmed that the
+/// shop is gone or this user is no longer in it. [repairOwner]: owner of
+/// an approved shop whose owner member doc is missing or wrong.
+typedef AccountReduction = ({AccountState? state, bool gone, bool repairOwner});
+
+/// Pure mapping (shop doc, own member doc, `/users` profile) → state.
+class AccountReducer {
+  const AccountReducer._();
+
+  static AccountReduction reduce({
+    required String uid,
+    required String shopId,
+    required AccountDocView shop,
+    required AccountDocView member,
+    Map<String, dynamic>? profile,
+    String? phoneKey,
+    String? authName,
+  }) {
+    const keep = (state: null, gone: false, repairOwner: false);
+    final m = member.exists ? member.data ?? const <String, dynamic>{} : null;
+    final s = shop.exists && shop.data?['deleted'] != true ? shop.data : null;
+    final isOwner = s != null && str(s['ownerUid']) == uid;
+    final name = str(profile?['displayName']) ??
+        str(m?['displayName']) ??
+        (isOwner ? str(s['ownerName']) : null) ??
+        authName;
+    final phone = str(profile?['phone']) ??
+        str(m?['phone']) ??
+        (phoneKey == null ? null : '+$phoneKey');
+    final fromCache = shop.fromCache || member.fromCache;
+    final gone = (
+      state: AccountState(
+          stage: AccountStage.noAccount,
+          uid: uid,
+          displayName: name,
+          phone: phone),
+      gone: true,
+      repairOwner: false,
+    );
+
+    // Owners and members can always read their shop: no access plus no
+    // member doc means this user was removed.
+    if (shop.denied) return member.confirmedMissing ? gone : keep;
+    if (s == null) return shop.fromCache ? keep : gone;
+
+    final shopStatus =
+        str(s[AccountApproval.fieldStatus]) ?? AccountApproval.statusApproved;
+    final memberStatus =
+        str(m?[AccountApproval.fieldStatus]) ?? AccountApproval.statusApproved;
+    final role = isOwner || m?['role'] == AccountApproval.roleOwner
+        ? AccountRole.owner
+        : AccountRole.staff;
+    var repair = false;
+    AccountStage stage;
+    String? reason;
+    if (isOwner) {
+      if (shopStatus == AccountApproval.statusRejected) {
+        stage = AccountStage.businessRejected;
+        reason = str(s[AccountApproval.fieldRejectionReason]);
+      } else if (shopStatus == AccountApproval.statusPendingSystemAdmin) {
+        stage = AccountStage.businessPending;
+      } else {
+        stage = AccountStage.approved;
+        final ownerDocOk = m?['role'] == AccountApproval.roleOwner &&
+            memberStatus == AccountApproval.statusApproved;
+        repair = !ownerDocOk && (m != null || member.confirmedMissing);
+      }
+    } else if (m == null) {
+      // Removed staff are NOT pending.
+      return member.confirmedMissing ? gone : keep;
+    } else if (shopStatus != AccountApproval.statusApproved) {
+      final shopName = str(s['name']) ?? 'This business';
+      return (
+        state: AccountState(
+          stage: AccountStage.noAccount,
+          uid: uid,
+          displayName: name,
+          phone: phone,
+          shopName: shopName,
+          rejectionReason:
+              '$shopName is not approved by the system administrator yet.',
+          fromCache: fromCache,
+        ),
+        gone: false,
+        repairOwner: false,
+      );
+    } else if (memberStatus == AccountApproval.statusPendingOwner) {
+      stage = AccountStage.staffPending;
+    } else if (memberStatus == AccountApproval.statusRejected) {
+      stage = AccountStage.staffRejected;
+      reason = str(m[AccountApproval.fieldRejectionReason]);
+    } else {
+      stage = AccountStage.approved;
+    }
+    return (
+      state: AccountState(
+        stage: stage,
+        shopId: shopId,
+        shopName: str(s['name']),
+        shopCode: str(s['code']),
+        role: role,
+        displayName: name,
+        phone: phone,
+        rejectionReason: reason,
+        uid: uid,
+        fromCache: fromCache,
+      ),
+      gone: false,
+      repairOwner: repair,
+    );
+  }
+
+  static String? str(Object? v) {
+    final t = v is String ? v.trim() : '';
+    return t.isEmpty ? null : t;
+  }
+}
+
+/// Result of [AccountService.lookupShopByCode].
+class ShopCodeLookup {
+  final String code;
+  final String? shopId;
+  final String? name;
+  final String? error;
+
+  const ShopCodeLookup(this.code, {this.shopId, this.name, this.error});
+
+  bool get found => shopId != null;
+}
+
+/// Phone + password account and business-approval workflow.
 ///
-/// Identity is a stable Firebase uid keyed by phone (see
-/// [UserAuthService]), so this service is a straightforward reducer:
-///
-///   - watches `/shops/{shopId}` and `/shops/{shopId}/members/{uid}` and
-///     reduces them into an [AccountState];
-///   - on (re)attach, claims any shop whose `ownerPhoneKey` matches the
-///     logged-in user (migration / new-device recovery) by re-binding
-///     `ownerUid`;
-///   - lets a business owner register a new business
-///     (`approvalStatus: pendingSystemAdmin`);
-///   - lets a staff member submit a join request (`pendingOwner`);
-///   - lets an approved owner approve / reject / remove staff.
-///
-/// All writes degrade gracefully when Firebase is unavailable.
+/// Per signed-in user: emit the state last saved on this device (the app
+/// opens offline / over quota), resolve the shop from the
+/// `/users/{uid}.shopId` pointer (else a shop this uid owns, else ONE
+/// claim of a shop whose `ownerPhoneKey` is this phone), then keep exactly
+/// three listeners (users doc, shop doc, own member doc) reduced by
+/// [AccountReducer]. Errors never sign out or demote: the last state is
+/// kept and dead listeners re-attach with exponential backoff.
 class AccountService {
   AccountService._internal();
   static final AccountService _instance = AccountService._internal();
   factory AccountService() => _instance;
 
-  final ShopService _shopService = ShopService();
-  final UserAuthService _userAuth = UserAuthService();
+  static const String _prefsPrefix = 'account_state_v2_';
+  static const Duration _readTimeout = Duration(seconds: 12);
+  static const Duration _ackTimeout = Duration(seconds: 6);
+  static const GetOptions _server = GetOptions(source: Source.server);
+  static const String codeAlphabet = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+  static const int codeLength = 6;
+  static const String _offline =
+      'Could not reach the server. Check your connection and try again.';
 
-  StreamController<AccountState>? _controller;
+  final ShopService _shopCache = ShopService();
+  final UserAuthService _auth = UserAuthService();
+  final StreamController<AccountState> _changes =
+      StreamController<AccountState>.broadcast();
   AccountState _current = AccountState.unknown;
+  Future<void>? _boot;
 
-  StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _shopSub;
-  StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _memberSub;
-  StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _userSub;
-  StreamSubscription<User?>? _authSub;
-
-  String? _attachedShopId;
-  String? _attachedUid;
-  Map<String, dynamic>? _lastShop;
-  Map<String, dynamic>? _lastMember;
-  Map<String, dynamic>? _lastUser;
-  Future<void> _attachTail = Future.value();
+  // Session state for one signed-in uid; reset on login / logout.
+  int _gen = 0;
+  String? _uid;
+  String? _shopId; // shop the listeners are attached to
+  String? _adoptedShopId; // attached before the users pointer caught up
+  Map<String, dynamic>? _profile;
+  AccountDocView? _shopView;
+  AccountDocView? _memberView;
+  StreamSubscription<_Snap>? _userSub;
+  StreamSubscription<_Snap>? _shopSub;
+  StreamSubscription<_Snap>? _memberSub;
+  bool _fallbackDone = false;
+  bool _fallbackRunning = false;
+  bool _fallbackPending = false;
+  Timer? _retryTimer;
+  int _attempt = 0;
+  final Set<String> _goneShops = {};
+  final Set<String> _repaired = {};
+  final Set<String> _lanRefreshed = {};
+  final Set<String> _codeChecked = {};
 
   AccountState get current => _current;
 
-  // ---------- stream ----------
+  FirebaseFirestore get _db => FirebaseFirestore.instance;
 
+  /// Current state first, then every distinct change.
   Stream<AccountState> watch() {
-    _controller ??= StreamController<AccountState>.broadcast(
-      onListen: _kickstart,
-    );
-    scheduleMicrotask(() {
-      final c = _controller;
-      if (c != null && !c.isClosed) {
-        c.add(_current);
-      }
+    unawaited(_ensureStarted());
+    return Stream<AccountState>.multi((out) {
+      out.add(_current);
+      final sub = _changes.stream.listen(out.add);
+      out.onCancel = sub.cancel;
     });
-    return _controller!.stream;
   }
 
-  void _kickstart() {
-    // The auth listener is attached inside [_performAttach] once Firebase
-    // init (which now runs in the background at boot) has completed, so
-    // a kickstart that races app boot doesn't misread "unavailable".
-    unawaited(_enqueueAttach());
+  /// Re-attaches dead listeners now (skipping backoff) and re-fetches the
+  /// shop LAN key.
+  Future<void> refresh() async {
+    await _ensureStarted();
+    if (_uid == null) return;
+    _lanRefreshed.clear();
+    _refreshLanKey(_current);
+    _retryTimer?.cancel();
+    _retryTimer = null;
+    _attempt = 0;
+    _reattach();
   }
 
-  /// Call after the user creates / joins / leaves a shop so the
-  /// listeners reattach to the new shop id.
-  Future<void> refresh() => _enqueueAttach();
+  /// Retry backoff: 5 s doubling, capped at 10 minutes.
+  static Duration retryDelay(int attempt) =>
+      Duration(seconds: min(600, 5 * (1 << min(attempt, 8))));
 
-  /// Waits until every attach already queued has finished. Does not
-  /// start a new attach by itself — used by LAN start so a cold boot
-  /// does not read [current] while it is still [AccountStage.unknown].
-  Future<void> waitForAttachIfInFlight() async {
-    Future<void> current;
-    do {
-      current = _attachTail;
-      await current;
-    } while (!identical(current, _attachTail));
+  static String normalizeShopCode(String raw) =>
+      raw.toUpperCase().replaceAll(RegExp(r'[^A-Z0-9]'), '');
+
+  static String generateShopCode([Random? random]) {
+    final rng = random ?? Random.secure();
+    return List.generate(
+            codeLength, (_) => codeAlphabet[rng.nextInt(codeAlphabet.length)])
+        .join();
   }
 
-  Future<void> _enqueueAttach() {
-    final run = _attachTail.then((_) => _performAttach());
-    _attachTail = run.onError((Object e, StackTrace st) {
-      if (kDebugMode) {
-        debugPrint('AccountService attach error: $e\n$st');
-      }
-    });
-    return run;
-  }
+  // ------------------------------------------------------- session / boot
 
-  Future<void> _performAttach() async {
-    // Firebase init runs in the background at boot; wait for it to
-    // settle (a fast no-op once completed) so we only report
-    // "firebase down" when init actually failed, not merely because
-    // it has not finished yet. This does not block the first frame —
-    // the router reads [current] synchronously.
+  Future<void> _ensureStarted() => _boot ??= _start();
+
+  Future<void> _start() async {
     await FirebaseInit.ensureInitialized();
-    if (!FirebaseInit.available) {
-      await _shopService.loadCache();
-      final cachedId = _shopService.cachedShopId?.trim();
-      _emit(AccountState(
-        stage: AccountStage.unknown,
-        firebaseUnavailable: true,
-        shopId: (cachedId != null && cachedId.isNotEmpty) ? cachedId : null,
-        shopName: _shopService.cachedShopName,
-        shopCode: _shopService.cachedShopCode,
-      ));
+    await _shopCache.loadCache();
+    if (FirebaseInit.available) {
+      _auth.authStateChanges().listen(_onAuthUser);
       return;
     }
+    _emit(AccountState(
+      stage: AccountStage.unknown,
+      firebaseUnavailable: true,
+      shopId: _shopCache.cachedShopId,
+      shopName: _shopCache.cachedShopName,
+      shopCode: _shopCache.cachedShopCode,
+    ));
+  }
 
-    try {
-      // React to login / logout so the gate updates immediately.
-      _authSub ??= _userAuth.authStateChanges().listen((_) {
-        unawaited(_enqueueAttach());
+  void _onAuthUser(User? user) {
+    final uid = user?.uid;
+    if (uid != null && uid == _uid) return;
+    _resetSession();
+    _uid = uid;
+    if (uid == null) {
+      unawaited(_shopCache.clearCache());
+      _emit(AccountState.signedOut);
+      return;
+    }
+    final gen = _gen;
+    unawaited(_loadSavedState(uid).then((saved) {
+      if (gen != _gen) return;
+      _emit(saved?.copyWithFromCache(true) ??
+          AccountState(stage: AccountStage.unknown, uid: uid));
+      _listenAll();
+    }));
+  }
+
+  void _resetSession() {
+    _gen++;
+    _detachShop();
+    unawaited(_userSub?.cancel());
+    _userSub = null;
+    _retryTimer?.cancel();
+    _retryTimer = null;
+    _attempt = 0;
+    _uid = _profile = _adoptedShopId = null;
+    _fallbackDone = _fallbackRunning = _fallbackPending = false;
+    for (final set in [_goneShops, _repaired, _lanRefreshed, _codeChecked]) {
+      set.clear();
+    }
+  }
+
+  // ------------------------------------------------------------ listeners
+
+  StreamSubscription<_Snap> _listen(_Doc ref, void Function(_Snap) onSnap,
+          void Function(Object) onDead) =>
+      ref.snapshots(includeMetadataChanges: true).listen((snap) {
+        if (!snap.metadata.isFromCache) _attempt = 0;
+        onSnap(snap);
+      }, onError: (Object e) {
+        if (kDebugMode) debugPrint('AccountService ${ref.path}: $e');
+        onDead(e);
+        if (!_reduce()) _markStale();
+        _scheduleRetry();
       });
 
-      final uid = _userAuth.currentUid;
-      if (uid == null) {
-        await _detach();
-        _emit(AccountState.signedOut);
-        return;
-      }
+  /// Attaches whichever of the three listeners is not running.
+  void _listenAll() {
+    final uid = _uid;
+    final shopId = _shopId;
+    if (uid == null) return;
+    _userSub ??=
+        _listen(_auth.userDoc(uid), _onUserSnap, (_) => _userSub = null);
+    if (shopId == null) return;
+    _shopSub ??= _listen(_shopRef(shopId), (snap) {
+      _shopView = AccountDocView.of(snap);
+      _reduce();
+    }, (e) {
+      _shopSub = null;
+      _shopView = _isDenied(e) ? AccountDocView.deniedView : _shopView?.stale();
+    });
+    _memberSub ??= _listen(_memberRef(shopId, uid), (snap) {
+      _memberView = AccountDocView.of(snap);
+      _reduce();
+    }, (e) {
+      _memberSub = null;
+      _memberView =
+          _isDenied(e) ? AccountDocView.deniedView : _memberView?.stale();
+    });
+  }
 
-      // Migration / new-device recovery: re-bind any shop this phone
-      // owns to the current uid before resolving membership.
-      await _claimOwnedShops(uid);
+  void _attachShop(String shopId) {
+    _detachShop();
+    _shopId = shopId;
+    _listenAll();
+  }
 
-      await _shopService.loadCache();
-      // Prefer cloud membership (user pointer / owned shops) over a stale
-      // local cache so support reassignment and multi-shop members land on
-      // the correct business after login.
-      var shopId = await _resolveShopIdForUser(uid);
-      if (shopId == null || shopId.isEmpty) {
-        shopId = _shopService.cachedShopId;
-      }
-      if (shopId != null &&
-          shopId.isNotEmpty &&
-          shopId != _shopService.cachedShopId) {
-        await _cacheShopFromDoc(shopId);
-      }
+  void _detachShop() {
+    unawaited(_shopSub?.cancel());
+    unawaited(_memberSub?.cancel());
+    _shopSub = _memberSub = null;
+    _shopId = null;
+    _shopView = _memberView = null;
+  }
 
-      if (shopId == null || shopId.isEmpty) {
-        await _detach();
-        final profile = await _userAuth.currentProfile();
-        _lastUser = profile;
-        _emit(AccountState(
-          stage: AccountStage.noAccount,
-          uid: uid,
-          displayName: profile?['displayName'] as String?,
-          phone: profile?['phone'] as String?,
-        ));
-        return;
+  void _onUserSnap(_Snap snap) {
+    _profile = snap.data();
+    var pointer = AccountReducer.str(_profile?['shopId']);
+    if (_goneShops.contains(pointer)) pointer = null;
+    if (pointer != null) {
+      if (pointer == _shopId) {
+        _reduce();
+      } else {
+        _attachShop(pointer);
       }
-
-      if (_attachedShopId != shopId || _attachedUid != uid) {
-        await _detach();
-        _attachedShopId = shopId;
-        _attachedUid = uid;
-        _shopSub = FirebaseFirestore.instance
-            .collection(FirestorePaths.shopsCollection)
-            .doc(shopId)
-            .snapshots()
-            .listen(
-          (doc) {
-            _lastShop = doc.exists ? doc.data() : null;
-            _emitMerged();
-          },
-          onError: (e) {
-            if (kDebugMode) {
-              debugPrint('AccountService shop listener error: $e');
-            }
-          },
-        );
-        _memberSub = FirebaseFirestore.instance
-            .collection(FirestorePaths.shopsCollection)
-            .doc(shopId)
-            .collection(FirestorePaths.membersSubcollection)
-            .doc(uid)
-            .snapshots()
-            .listen(
-          (doc) {
-            _lastMember = doc.exists ? doc.data() : null;
-            _emitMerged();
-          },
-          onError: (e) {
-            if (kDebugMode) {
-              debugPrint('AccountService member listener error: $e');
-            }
-          },
-        );
-        _userSub = FirebaseFirestore.instance
-            .collection(FirestorePaths.usersCollection)
-            .doc(uid)
-            .snapshots()
-            .listen(
-          (doc) {
-            _lastUser = doc.exists ? doc.data() : null;
-            _emitMerged();
-          },
-          onError: (e) {
-            if (kDebugMode) {
-              debugPrint('AccountService user listener error: $e');
-            }
-          },
-        );
-      }
-
-      await _fetchLatestDocs(shopId, uid);
-      _emitMerged();
-    } catch (e, st) {
-      if (kDebugMode) {
-        debugPrint('AccountService._performAttach error: $e\n$st');
+    } else if (_shopId != null && _shopId == _adoptedShopId) {
+      _reduce();
+    } else {
+      _detachShop();
+      if (snap.metadata.isFromCache) return; // wait for the server
+      if (_fallbackDone) {
+        _emitNoAccount();
+      } else {
+        unawaited(_runFallback());
       }
     }
   }
 
-  Future<void> _detach() async {
-    await _shopSub?.cancel();
-    _shopSub = null;
-    await _memberSub?.cancel();
-    _memberSub = null;
-    await _userSub?.cancel();
-    _userSub = null;
-    _attachedShopId = null;
-    _attachedUid = null;
-    _lastShop = null;
-    _lastMember = null;
-    _lastUser = null;
+  /// Applies the reducer. Returns whether a state was determined.
+  bool _reduce() {
+    final uid = _uid;
+    final shopId = _shopId;
+    final shop = _shopView;
+    final member = _memberView;
+    if (uid == null || shopId == null || shop == null || member == null) {
+      return false;
+    }
+    final r = AccountReducer.reduce(
+      uid: uid,
+      shopId: shopId,
+      shop: shop,
+      member: member,
+      profile: _profile,
+      phoneKey: _auth.currentPhoneKey,
+      authName: _auth.currentAuthDisplayName,
+    );
+    if (r.gone) {
+      _forgetShop(shopId);
+      return true;
+    }
+    if (r.repairOwner && _repaired.add(shopId)) {
+      _repairOwnerMember(shopId, member);
+    }
+    var state = r.state;
+    // Until the repaired owner member doc is confirmed, shop-scoped access
+    // (cloud sync, PIN publish) can still be denied. Mark the state
+    // unconfirmed so the confirmed snapshot emits again and the sync
+    // coordinator retries.
+    if (state != null && r.repairOwner) state = state.copyWithFromCache(true);
+    if (state != null) _emit(state);
+    return state != null;
   }
 
-  Future<void> _fetchLatestDocs(String shopId, String uid) async {
-    final db = FirebaseFirestore.instance;
-    await Future.wait([
-      _readDocInto(
-        db.collection(FirestorePaths.shopsCollection).doc(shopId).get(),
-        (data) => _lastShop = data,
-        'shop',
-      ),
-      _readDocInto(
-        db
-            .collection(FirestorePaths.shopsCollection)
-            .doc(shopId)
-            .collection(FirestorePaths.membersSubcollection)
-            .doc(uid)
-            .get(),
-        (data) => _lastMember = data,
-        'member',
-      ),
-      _readDocInto(
-        db.collection(FirestorePaths.usersCollection).doc(uid).get(),
-        (data) => _lastUser = data,
-        'user',
-      ),
-    ]);
+  void _markStale() {
+    final c = _current;
+    if (c.fromCache || c.uid == null || c.stage == AccountStage.unknown) return;
+    _emit(c.copyWithFromCache(true));
   }
 
-  Future<void> _readDocInto(
-    Future<DocumentSnapshot<Map<String, dynamic>>> future,
-    void Function(Map<String, dynamic>? data) assign,
-    String label,
-  ) async {
+  void _scheduleRetry() {
+    if (_retryTimer != null || _uid == null) return;
+    _retryTimer = Timer(retryDelay(_attempt++), () {
+      _retryTimer = null;
+      _reattach();
+    });
+  }
+
+  void _reattach() {
+    _listenAll();
+    if (_uid != null && _shopId == null && _fallbackPending) {
+      unawaited(_runFallback());
+    }
+  }
+
+  // ----------------------------------------------------------- resolution
+
+  /// No pointer (server-confirmed): a shop this uid owns, else ONE claim
+  /// of a shop registered to this phone, else noAccount.
+  Future<void> _runFallback() async {
+    final uid = _uid;
+    if (uid == null || _fallbackRunning) return;
+    _fallbackRunning = true;
+    _fallbackPending = false;
+    final gen = _gen;
     try {
-      final snap = await future;
-      assign(snap.exists ? snap.data() : null);
+      var pick = await _findLiveShop('ownerUid', uid);
+      final key = _auth.currentPhoneKey;
+      var claim = false;
+      if (pick == null && key != null) {
+        pick = await _findLiveShop('ownerPhoneKey', key);
+        claim = pick != null;
+      }
+      if (gen != _gen) return;
+      _fallbackDone = true;
+      if (pick == null) {
+        if (_shopId == null) _emitNoAccount();
+        return;
+      }
+      if (claim) {
+        _fireAndForget(
+            pick.reference.update({
+              'ownerUid': uid,
+              if (AccountReducer.str(pick.data()['ownerName']) == null)
+                'ownerName': _profileName ?? 'Owner',
+            }),
+            'claim');
+      }
+      _writePointer(uid, pick.id, AccountApproval.roleOwner);
+      _adopt(pick.id);
     } catch (e) {
-      if (kDebugMode) {
-        debugPrint('AccountService._fetchLatestDocs $label error: $e');
-      }
-      // Keep the previous snapshot so a single failed read cannot demote
-      // an approved member to pending / unknown.
+      if (gen != _gen) return;
+      if (kDebugMode) debugPrint('AccountService resolve error: $e');
+      _fallbackPending = true;
+      _markStale();
+      _scheduleRetry();
+    } finally {
+      if (gen == _gen) _fallbackRunning = false;
     }
   }
 
-  /// Finds the shop this user belongs to without relying on local cache:
-  /// first the pointer on `/users/{uid}`, then a shop they own, then an
-  /// approved membership (cached shop or collection-group lookup).
-  Future<String?> _resolveShopIdForUser(String uid) async {
-    final stored = await _userAuth.storedShopId();
-    if (stored != null && stored.isNotEmpty) {
-      final look = await _memberLook(shopId: stored, uid: uid);
-      // Keep the pointer whenever this uid still has a member doc there
-      // (approved, pending, or rejected) or the read failed (offline).
-      // Only search further when the pointer is proven stale.
-      if (look != _MemberLook.missing) {
-        return stored;
-      }
-    }
-
+  /// Best non-deleted shop with [field] == [value] (approved first).
+  Future<QueryDocumentSnapshot<Map<String, dynamic>>?> _findLiveShop(
+      String field, String value) async {
+    int rank(QueryDocumentSnapshot<Map<String, dynamic>> d) =>
+        const {
+          AccountApproval.statusApproved: 0,
+          AccountApproval.statusPendingSystemAdmin: 1,
+          AccountApproval.statusRejected: 3,
+        }[d.data()[AccountApproval.fieldStatus] ??
+            AccountApproval.statusApproved] ??
+        2;
     try {
-      final owned = await FirebaseFirestore.instance
+      final snap = await _db
           .collection(FirestorePaths.shopsCollection)
-          .where('ownerUid', isEqualTo: uid)
-          .limit(5)
-          .get();
-      if (owned.docs.isNotEmpty) {
-        // A returning owner (cache cleared / reinstall) can own more than
-        // one shop doc — e.g. a rejected attempt plus a live one. Prefer
-        // the most useful: approved first, then one still awaiting review,
-        // and only fall back to a rejected doc when nothing better exists.
-        // A blind `.limit(1)` could otherwise bind them to a stale or
-        // rejected shop and leave the app stuck "pending" against the
-        // wrong document — exactly the state an admin approval can't fix.
-        int rank(Map<String, dynamic> data) {
-          final status = (data[AccountApproval.fieldStatus] as String?) ??
-              AccountApproval.statusApproved;
-          switch (status) {
-            case AccountApproval.statusApproved:
-              return 0;
-            case AccountApproval.statusPendingSystemAdmin:
-              return 1;
-            case AccountApproval.statusRejected:
-              return 3;
-            default:
-              return 2;
-          }
+          .where(field, isEqualTo: value)
+          .limit(10)
+          .get(_server)
+          .timeout(_readTimeout);
+      final live = snap.docs
+          .where(
+              (d) => d.data()['deleted'] != true && !_goneShops.contains(d.id))
+          .toList()
+        ..sort((a, b) => rank(a).compareTo(rank(b)));
+      return live.firstOrNull;
+    } on FirebaseException catch (e) {
+      if (e.code == 'permission-denied') return null;
+      rethrow;
+    }
+  }
+
+  /// Attaches to [shopId] ahead of the users pointer (create / join /
+  /// fallback) so a lagging pointer snapshot does not detach it.
+  void _adopt(String shopId) {
+    _goneShops.remove(shopId);
+    _fallbackDone = true;
+    _fallbackPending = false;
+    _adoptedShopId = shopId;
+    if (_shopId != shopId) _attachShop(shopId);
+  }
+
+  /// Server-confirmed: the shop is gone or this user is no longer in it.
+  void _forgetShop(String shopId) {
+    _goneShops.add(shopId);
+    if (_adoptedShopId == shopId) _adoptedShopId = null;
+    _detachShop();
+    final uid = _uid;
+    if (uid != null) {
+      // Clear the pointer only if it still names this shop, so a removal
+      // seen late here never wipes a pointer set on another device.
+      final ref = _auth.userDoc(uid);
+      _fireAndForget(_db.runTransaction<void>((tx) async {
+        final snap = await tx.get(ref);
+        if (snap.data()?['shopId'] == shopId) {
+          tx.update(ref, _pointer(null, null));
         }
-
-        final docs = [...owned.docs]
-          ..sort((a, b) => rank(a.data()).compareTo(rank(b.data())));
-        return docs.first.id;
-      }
-    } catch (e) {
-      if (kDebugMode) {
-        debugPrint('AccountService._resolveShopIdForUser owned error: $e');
-      }
+      }), 'pointer clear');
     }
-
-    final cached = _shopService.cachedShopId?.trim();
-    if (cached != null &&
-        cached.isNotEmpty &&
-        cached != stored &&
-        await _isApprovedMemberOf(shopId: cached, uid: uid)) {
-      return cached;
-    }
-
-    final fromMembership = await _findShopIdFromMembership(uid);
-    if (fromMembership != null && fromMembership.isNotEmpty) {
-      return fromMembership;
-    }
-
-    if (stored != null && stored.isNotEmpty) {
-      return stored;
-    }
-    return null;
+    unawaited(_forgetLocalShop());
+    _emitNoAccount();
   }
 
-  Future<bool> _isApprovedMemberOf({
-    required String shopId,
-    required String uid,
-  }) async {
-    return await _memberLook(shopId: shopId, uid: uid) == _MemberLook.approved;
+  void _emitNoAccount() {
+    unawaited(_shopCache.clearCache());
+    _emit(AccountState(
+      stage: AccountStage.noAccount,
+      uid: _uid,
+      displayName: _profileName,
+      phone: _profilePhone,
+    ));
   }
 
-  Future<_MemberLook> _memberLook({
-    required String shopId,
-    required String uid,
-  }) async {
+  String? get _profileName =>
+      AccountReducer.str(_profile?['displayName']) ??
+      _auth.currentAuthDisplayName;
+
+  String? get _profilePhone {
+    final key = _auth.currentPhoneKey;
+    return AccountReducer.str(_profile?['phone']) ??
+        (key == null ? null : '+$key');
+  }
+
+  // -------------------------------------------------------------- effects
+
+  void _emit(AccountState state) {
+    if (state == _current) return;
+    _current = state;
+    _changes.add(state);
+    unawaited(IdentityLabel.updateFromAccount(state));
+    final uid = state.uid;
+    if (uid == null || state.firebaseUnavailable) return;
+    final confirmed = !state.fromCache && state.stage != AccountStage.unknown;
+    if (confirmed) {
+      unawaited(SharedPreferences.getInstance()
+          .then((p) =>
+              p.setString('$_prefsPrefix$uid', jsonEncode(state.toJson())))
+          .catchError((Object _) => false));
+    }
+    final shopId = state.linkedShopId;
+    if (shopId == null) return;
+    final code = state.shopCode ?? '';
+    final name = state.shopName ?? '';
+    if (shopId != _shopCache.cachedShopId ||
+        name != (_shopCache.cachedShopName ?? '') ||
+        code != (_shopCache.cachedShopCode ?? '')) {
+      unawaited(_shopCache.persistShopCache(
+          id: shopId, code: code, name: name, uid: uid));
+    }
+    _refreshLanKey(state);
+    if (confirmed &&
+        state.isOwner &&
+        state.stage == AccountStage.approved &&
+        code.isNotEmpty &&
+        _codeChecked.add(shopId)) {
+      unawaited(_backfillShopCode(shopId, code, name));
+    }
+  }
+
+  /// Fetches (owner: creates) the shop LAN key once per session and shop.
+  void _refreshLanKey(AccountState state) {
+    final shopId = state.linkedShopId;
+    if (shopId == null ||
+        !state.canShareWithShopPeers ||
+        !_lanRefreshed.add(shopId)) {
+      return;
+    }
+    unawaited(
+        ShopLanKeyService.instance.refresh(shopId, isOwner: state.isOwner));
+  }
+
+  Future<AccountState?> _loadSavedState(String uid) async {
     try {
-      final snap = await FirebaseFirestore.instance
-          .collection(FirestorePaths.shopsCollection)
-          .doc(shopId)
-          .collection(FirestorePaths.membersSubcollection)
-          .doc(uid)
-          .get();
-      if (!snap.exists) return _MemberLook.missing;
-      final status = (snap.data()?[AccountApproval.fieldStatus] as String?) ??
-          AccountApproval.statusApproved;
-      if (status == AccountApproval.statusRejected) {
-        return _MemberLook.rejected;
-      }
-      if (status == AccountApproval.statusPendingOwner) {
-        return _MemberLook.pending;
-      }
-      return _MemberLook.approved;
-    } catch (e) {
-      if (kDebugMode) {
-        debugPrint('AccountService._memberLook error: $e');
-      }
-      return _MemberLook.unknown;
-    }
-  }
-
-  Future<String?> _findShopIdFromMembership(String uid) async {
-    try {
-      final snap = await FirebaseFirestore.instance
-          .collectionGroup(FirestorePaths.membersSubcollection)
-          .where('uid', isEqualTo: uid)
-          .limit(5)
-          .get();
-      String? pendingId;
-      for (final doc in snap.docs) {
-        final status =
-            (doc.data()[AccountApproval.fieldStatus] as String?) ??
-                AccountApproval.statusApproved;
-        if (status == AccountApproval.statusRejected) continue;
-        final shopId = doc.reference.parent.parent?.id;
-        if (shopId == null || shopId.isEmpty) continue;
-        if (status == AccountApproval.statusApproved) return shopId;
-        pendingId ??= shopId;
-      }
-      return pendingId;
-    } catch (e) {
-      if (kDebugMode) {
-        debugPrint(
-          'AccountService._findShopIdFromMembership error: $e',
-        );
-      }
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString('$_prefsPrefix$uid');
+      final state = raw == null
+          ? null
+          : AccountState.fromJson(jsonDecode(raw) as Map<String, dynamic>);
+      return state?.uid == uid ? state : null;
+    } catch (_) {
       return null;
     }
   }
 
-  Future<void> _cacheShopFromDoc(String shopId) async {
+  Future<void> _forgetLocalShop() async {
+    await _shopCache.clearCache();
+    await ShopLanKeyService.instance.clear();
+    await PinService().clearShopOwnerPinMode();
+  }
+
+  /// Recreates the owner's member doc (delete + create, so the rules only
+  /// need "owner creates own approved owner doc"). Once per session.
+  void _repairOwnerMember(String shopId, AccountDocView member) {
+    final uid = _uid;
+    if (uid == null) return;
+    final ref = _memberRef(shopId, uid);
+    if (member.exists) _fireAndForget(ref.delete(), 'owner member reset');
+    _fireAndForget(
+        ref.set(_memberDoc(uid, AccountApproval.roleOwner,
+            joinedAt: member.data?['joinedAt'])),
+        'owner member repair');
+  }
+
+  Future<void> _backfillShopCode(
+      String shopId, String code, String name) async {
     try {
-      final snap = await FirebaseFirestore.instance
-          .collection(FirestorePaths.shopsCollection)
-          .doc(shopId)
-          .get();
-      final data = snap.data() ?? <String, dynamic>{};
-      await _shopService.persistShopCache(
-        id: shopId,
-        code: (data['code'] as String?) ?? '',
-        name: (data['name'] as String?) ?? 'Business',
-      );
+      final ref = _codeRef(code);
+      if ((await ref.get(_server).timeout(_readTimeout)).exists) return;
+      _fireAndForget(
+          ref.set({'shopId': shopId, 'name': name}), 'shopCodes backfill');
     } catch (e) {
-      if (kDebugMode) {
-        debugPrint('AccountService._cacheShopFromDoc error: $e');
-      }
+      if (kDebugMode) debugPrint('AccountService shopCodes backfill: $e');
     }
   }
 
-  /// Re-binds any shop whose `ownerPhoneKey` matches this user's phone to
-  /// the current uid, and ensures an approved owner member doc exists.
-  /// This is the migration path (old anonymous-uid owners) and the
-  /// new-device recovery path. Best-effort and never throws.
-  Future<void> _claimOwnedShops(String uid) async {
-    try {
-      final phone = await _userAuth.currentPhone();
-      if (phone == null || phone.trim().isEmpty) return;
-      final phoneKey = _userAuth.normalizePhone(phone);
-      if (phoneKey.length < 9) return;
+  /// `/users/{uid}` pointer fields (null clears). Always carries the
+  /// trusted phoneKey so a pointer write can never create a doc without it.
+  Map<String, dynamic> _pointer(String? shopId, String? role) => {
+        'shopId': shopId ?? FieldValue.delete(),
+        'role': role ?? FieldValue.delete(),
+        if (_auth.currentPhoneKey != null) 'phoneKey': _auth.currentPhoneKey,
+        'updatedAt': FieldValue.serverTimestamp(),
+      };
 
-      final matches = await FirebaseFirestore.instance
-          .collection(FirestorePaths.shopsCollection)
-          .where('ownerPhoneKey', isEqualTo: phoneKey)
-          .limit(5)
-          .get();
-      if (matches.docs.isEmpty) return;
-      final profileName = await _userAuth.currentDisplayName();
+  void _writePointer(String uid, String? shopId, String? role) =>
+      _fireAndForget(
+          _auth
+              .userDoc(uid)
+              .set(_pointer(shopId, role), SetOptions(merge: true)),
+          'pointer');
 
-      for (final doc in matches.docs) {
-        final data = doc.data();
-        final currentOwner = data['ownerUid'] as String?;
-        if (currentOwner == uid) {
-          await _ensureOwnerMemberDoc(shopId: doc.id, shopData: data, uid: uid);
-          continue;
-        }
-        try {
-          await doc.reference.update({
-            'ownerUid': uid,
-            if ((data['ownerName'] as String?)?.trim().isNotEmpty != true)
-              'ownerName': profileName ?? 'Owner',
-          });
-          await _ensureOwnerMemberDoc(
-            shopId: doc.id,
-            shopData: {...data, 'ownerUid': uid},
-            uid: uid,
-          );
-        } on FirebaseException catch (e) {
-          if (kDebugMode) {
-            debugPrint('AccountService claim update denied: ${e.code}');
-          }
-        }
-      }
-    } catch (e) {
-      if (kDebugMode) {
-        debugPrint('AccountService._claimOwnedShops error: $e');
-      }
-    }
+  /// Owner (approved) or staff (pendingOwner) member doc payload.
+  Map<String, dynamic> _memberDoc(String uid, String role, {Object? joinedAt}) {
+    final now = DateTime.now().toIso8601String();
+    final owner = role == AccountApproval.roleOwner;
+    return {
+      'uid': uid,
+      'role': role,
+      'displayName': _profileName ?? (owner ? 'Owner' : 'Staff'),
+      if (_profilePhone != null) 'phone': _profilePhone,
+      'joinedAt': joinedAt ?? now,
+      AccountApproval.fieldStatus: owner
+          ? AccountApproval.statusApproved
+          : AccountApproval.statusPendingOwner,
+      (owner
+          ? AccountApproval.fieldApprovedAt
+          : AccountApproval.fieldRequestedAt): now,
+    };
   }
 
-  Future<void> _ensureOwnerMemberDoc({
-    required String shopId,
-    required Map<String, dynamic> shopData,
-    required String uid,
-  }) async {
-    try {
-      final memberRef = FirebaseFirestore.instance
-          .collection(FirestorePaths.shopsCollection)
-          .doc(shopId)
-          .collection(FirestorePaths.membersSubcollection)
-          .doc(uid);
-      final memberSnap = await memberRef.get();
-      final memberData = memberSnap.data();
-      final isOwnerApproved = memberSnap.exists &&
-          memberData?['role'] == AccountApproval.roleOwner &&
-          ((memberData?[AccountApproval.fieldStatus] as String?) ??
-                  AccountApproval.statusApproved) ==
-              AccountApproval.statusApproved;
+  // ---------------------------------------------------------- auth actions
 
-      final nowIso = DateTime.now().toIso8601String();
-      final profileName = await _userAuth.currentDisplayName();
-      final shopOwnerName = (shopData['ownerName'] as String?)?.trim();
-      final ownerName = profileName ??
-          (shopOwnerName != null && shopOwnerName.isNotEmpty
-              ? shopOwnerName
-              : 'Owner');
-      final ownerPhone = (await _userAuth.currentPhone()) ??
-          shopData['ownerPhone'] as String?;
-      final existingName = (memberData?['displayName'] as String?)?.trim();
-      final existingPhone = (memberData?['phone'] as String?)?.trim();
-      if (isOwnerApproved &&
-          existingName == ownerName &&
-          (ownerPhone == null || existingPhone == ownerPhone.trim())) {
-        return;
-      }
-
-      await memberRef.set({
-        'uid': uid,
-        'role': AccountApproval.roleOwner,
-        'displayName': ownerName,
-        if (ownerPhone != null && ownerPhone.trim().isNotEmpty)
-          'phone': ownerPhone.trim(),
-        if (!memberSnap.exists) 'joinedAt': nowIso,
-        AccountApproval.fieldStatus: AccountApproval.statusApproved,
-        if (!isOwnerApproved) AccountApproval.fieldApprovedAt: nowIso,
-      }, SetOptions(merge: true));
-      await _userAuth.setShopMembership(
-        shopId: shopId,
-        role: AccountApproval.roleOwner,
-      );
-    } catch (e) {
-      if (kDebugMode) {
-        debugPrint('AccountService._ensureOwnerMemberDoc error: $e');
-      }
-    }
-  }
-
-  String? _canonicalDisplayName([String? fallback]) {
-    final profileName = (_lastUser?['displayName'] as String?)?.trim();
-    if (profileName != null && profileName.isNotEmpty) {
-      return profileName;
-    }
-    final value = fallback?.trim();
-    return value == null || value.isEmpty ? null : value;
-  }
-
-  String? _canonicalPhone([String? fallback]) {
-    final profilePhone = (_lastUser?['phone'] as String?)?.trim();
-    if (profilePhone != null && profilePhone.isNotEmpty) {
-      return profilePhone;
-    }
-    final value = fallback?.trim();
-    return value == null || value.isEmpty ? null : value;
-  }
-
-  void _emitMerged() {
-    final uid = _attachedUid;
-    final shopId = _attachedShopId;
-    if (uid == null || shopId == null || shopId.isEmpty) {
-      _emit(AccountState.noAccount.copyWithUid(uid));
-      return;
-    }
-
-    final shop = _lastShop;
-    if (shop == null) {
-      // Shop doc still loading / temporarily unreadable. Keep a known
-      // approved gate for this shop so LAN / routing do not flap to
-      // "not approved" while snapshots catch up.
-      if (_isSameApprovedMembership(uid: uid, shopId: shopId)) {
-        return;
-      }
-      final cachedName = _shopService.cachedShopName;
-      final cachedCode = _shopService.cachedShopCode;
-      if (cachedName != null || cachedCode != null) {
-        _emit(AccountState(
-          stage: AccountStage.unknown,
-          uid: uid,
-          shopId: shopId,
-          shopName: cachedName,
-          shopCode: cachedCode,
-          displayName: _canonicalDisplayName(),
-          phone: _canonicalPhone(),
-        ));
-      } else {
-        _emit(AccountState.noAccount.copyWithUid(uid));
-      }
-      return;
-    }
-
-    final shopStatus = (shop[AccountApproval.fieldStatus] as String?) ??
-        AccountApproval.statusApproved;
-    final shopName = shop['name'] as String?;
-    final shopCode = shop['code'] as String?;
-    final ownerUid = shop['ownerUid'] as String?;
-    final isOwnerOfShop = ownerUid == uid;
-
-    if (shopStatus == AccountApproval.statusRejected) {
-      _emit(AccountState(
-        stage: AccountStage.businessRejected,
-        uid: uid,
-        shopId: shopId,
-        shopName: shopName,
-        shopCode: shopCode,
-        role: AccountRole.owner,
-        displayName:
-            _canonicalDisplayName(shop['ownerName'] as String?),
-        phone: _canonicalPhone(shop['ownerPhone'] as String?),
-        rejectionReason: shop[AccountApproval.fieldRejectionReason] as String?,
-      ));
-      return;
-    }
-
-    if (shopStatus == AccountApproval.statusPendingSystemAdmin) {
-      _emit(AccountState(
-        stage: AccountStage.businessPending,
-        uid: uid,
-        shopId: shopId,
-        shopName: shopName,
-        shopCode: shopCode,
-        role: AccountRole.owner,
-        displayName:
-            _canonicalDisplayName(shop['ownerName'] as String?),
-        phone: _canonicalPhone(shop['ownerPhone'] as String?),
-      ));
-      return;
-    }
-
-    // Shop approved (or legacy doc). Resolve this device's member status.
-    final member = _lastMember;
-
-    // The shop's owner is approved by definition once the shop itself is
-    // approved. Never strand them on a staff-pending gate just because
-    // their owner member doc is missing or stale (a failed write at
-    // registration, or a legacy shop). That is a dead end the live shop
-    // listener cannot recover from on its own, and a missing/unapproved
-    // owner doc also blocks them from approving their own staff (the
-    // security rules require an approved owner member doc). Repair the
-    // doc in the background and let the owner straight in.
-    if (isOwnerOfShop) {
-      final hasApprovedOwnerDoc = member != null &&
-          (member['role'] as String?) == AccountApproval.roleOwner &&
-          ((member[AccountApproval.fieldStatus] as String?) ??
-                  AccountApproval.statusApproved) ==
-              AccountApproval.statusApproved;
-      if (!hasApprovedOwnerDoc) {
-        unawaited(
-          _ensureOwnerMemberDoc(shopId: shopId, shopData: shop, uid: uid),
-        );
-      }
-      _emit(AccountState(
-        stage: AccountStage.approved,
-        uid: uid,
-        shopId: shopId,
-        shopName: shopName,
-        shopCode: shopCode,
-        role: AccountRole.owner,
-        displayName: _canonicalDisplayName(
-          (member?['displayName'] as String?) ??
-              shop['ownerName'] as String?,
-        ),
-        phone: _canonicalPhone(
-          (member?['phone'] as String?) ?? shop['ownerPhone'] as String?,
-        ),
-      ));
-      return;
-    }
-
-    if (member == null) {
-      // A non-owner with no member doc has not been added to this shop
-      // yet — surface the staff-pending gate. Do not demote a member we
-      // already know is approved; a missing snapshot after reattach is
-      // a fetch race, not a revocation.
-      if (_isSameApprovedMembership(uid: uid, shopId: shopId)) {
-        return;
-      }
-      _emit(AccountState(
-        stage: AccountStage.staffPending,
-        uid: uid,
-        shopId: shopId,
-        shopName: shopName,
-        shopCode: shopCode,
-        role: AccountRole.staff,
-        displayName: _canonicalDisplayName(),
-        phone: _canonicalPhone(),
-      ));
-      return;
-    }
-
-    final memberStatus = (member[AccountApproval.fieldStatus] as String?) ??
-        AccountApproval.statusApproved;
-    final roleStr = (member['role'] as String?) ?? AccountApproval.roleStaff;
-    final role = roleStr == AccountApproval.roleOwner
-        ? AccountRole.owner
-        : AccountRole.staff;
-    final displayName =
-        _canonicalDisplayName(member['displayName'] as String?);
-    final phone = _canonicalPhone(member['phone'] as String?);
-
-    if (memberStatus == AccountApproval.statusRejected) {
-      _emit(AccountState(
-        stage: AccountStage.staffRejected,
-        uid: uid,
-        shopId: shopId,
-        shopName: shopName,
-        shopCode: shopCode,
-        role: role,
-        displayName: displayName,
-        phone: phone,
-        rejectionReason: member[AccountApproval.fieldRejectionReason] as String?,
-      ));
-      return;
-    }
-
-    if (memberStatus == AccountApproval.statusPendingOwner) {
-      _emit(AccountState(
-        stage: AccountStage.staffPending,
-        uid: uid,
-        shopId: shopId,
-        shopName: shopName,
-        shopCode: shopCode,
-        role: role,
-        displayName: displayName,
-        phone: phone,
-      ));
-      return;
-    }
-
-    _emit(AccountState(
-      stage: AccountStage.approved,
-      uid: uid,
-      shopId: shopId,
-      shopName: shopName,
-      shopCode: shopCode,
-      role: role,
-      displayName: displayName,
-      phone: phone,
-    ));
-  }
-
-  void _emit(AccountState state) {
-    _current = state;
-    unawaited(IdentityLabel.updateFromAccount(state));
-    final c = _controller;
-    if (c != null && !c.isClosed) {
-      c.add(state);
-    }
-  }
-
-  bool _isSameApprovedMembership({
-    required String uid,
-    required String shopId,
-  }) {
-    return _current.stage == AccountStage.approved &&
-        _current.uid == uid &&
-        _current.shopId == shopId;
-  }
-
-  // ---------- auth API ----------
-
-  /// Registers a new phone + password account, then refreshes state.
   Future<AuthAttemptResult> registerAccount({
     required String phone,
     required String password,
     required String displayName,
   }) async {
-    // Fail closed before Auth create so a bound install cannot mint a
-    // second Firebase user that would then need discarding.
-    final precheck = await DeviceRegistrationService().assertCanRegister();
-    if (precheck.status == DeviceBindingStatus.conflict) {
-      return AuthAttemptResult.fail(precheck.message);
-    }
-    if (precheck.status == DeviceBindingStatus.unavailable &&
-        FirebaseInit.available) {
-      return AuthAttemptResult.fail(precheck.message);
-    }
-
-    final result = await _userAuth.register(
-      phone: phone,
-      password: password,
-      displayName: displayName,
-    );
-    if (result.success) {
-      final binding = await DeviceRegistrationService().bindToCurrentUser();
-      if (!binding.isBound) {
-        await _userAuth.discardJustRegisteredAccount();
-        await _detach();
-        _emit(AccountState.signedOut);
-        return AuthAttemptResult.fail(
-          binding.status == DeviceBindingStatus.conflict
-              ? 'This device is already registered. Log in with the '
-                  'original phone number, or ask an administrator to '
-                  'unbind it.'
-              : binding.message,
-        );
-      }
-      await IdentityLabel.update(displayName);
-      unawaited(DeviceHeartbeatService().refreshShopMembership());
-      unawaited(LicenseService().refresh());
-      await refresh();
-    }
+    await _ensureStarted();
+    final result = await _auth.register(
+        phone: phone, password: password, displayName: displayName);
+    if (result.success) unawaited(IdentityLabel.update(displayName));
     return result;
   }
 
-  /// Logs in with phone + password, then refreshes state.
+  /// Firebase Auth only; the auth listener resolves the account.
   Future<AuthAttemptResult> loginAccount({
     required String phone,
     required String password,
   }) async {
-    final result = await _userAuth.login(phone: phone, password: password);
-    if (result.success) {
-      final binding = await DeviceRegistrationService().bindToCurrentUser();
-      if (!binding.isBound) {
-        await _userAuth.signOut();
-        await _detach();
-        _emit(AccountState.signedOut);
-        return AuthAttemptResult.fail(binding.message);
-      }
-      unawaited(DeviceHeartbeatService().refreshShopMembership());
-      unawaited(LicenseService().refresh());
-      await refresh();
-    }
-    return result;
+    await _ensureStarted();
+    return _auth.login(phone: phone, password: password);
   }
 
-  /// Changes the one person/device label and mirrors it to the active
-  /// membership (and the shop owner label when applicable).
+  /// Signs out and forgets this device's shop link. The per-uid saved
+  /// state is kept so the same user's next login opens instantly.
+  Future<AccountActionResult> logoutAccount() async {
+    await _ensureStarted();
+    if (!FirebaseInit.available) {
+      return AccountActionResult.fail(
+          'Cloud is not configured on this device.');
+    }
+    _resetSession();
+    await _auth.signOut();
+    await _forgetLocalShop();
+    _emit(AccountState.signedOut);
+    return AccountActionResult.ok('Logged out.');
+  }
+
   Future<AccountActionResult> updateDisplayName(String displayName) async {
     final name = displayName.trim();
-    if (name.isEmpty) {
-      return AccountActionResult.fail('Your name is required.');
-    }
-    final uid = _userAuth.currentUid;
-    if (uid == null) {
-      return AccountActionResult.fail('Please log in first.');
-    }
-    if (!FirebaseInit.available) {
-      await IdentityLabel.update(name);
-      return AccountActionResult.ok('Name updated on this device.');
-    }
-
-    final profileUpdated = await _userAuth.updateDisplayName(name);
-    if (!profileUpdated) {
-      return AccountActionResult.fail('Could not update your name.');
-    }
-    try {
-      final shopId = _current.shopId;
-      if (shopId != null && shopId.isNotEmpty) {
-        final db = FirebaseFirestore.instance;
-        final batch = db.batch();
-        final shopRef =
-            db.collection(FirestorePaths.shopsCollection).doc(shopId);
-        batch.set(
-          shopRef
-              .collection(FirestorePaths.membersSubcollection)
-              .doc(uid),
-          {'displayName': name},
-          SetOptions(merge: true),
-        );
+    if (name.isEmpty) return AccountActionResult.fail('Your name is required.');
+    if (FirebaseInit.available) {
+      final uid = _auth.currentUid;
+      if (uid == null || !_auth.updateDisplayName(name)) {
+        return AccountActionResult.fail('Please log in first.');
+      }
+      final shopId = _current.linkedShopId;
+      if (shopId != null) {
+        _fireAndForget(
+            _memberRef(shopId, uid).update({'displayName': name}), 'name');
         if (_current.isOwner) {
-          batch.set(shopRef, {'ownerName': name}, SetOptions(merge: true));
+          _fireAndForget(
+              _shopRef(shopId).update({'ownerName': name}), 'owner name');
         }
-        await batch.commit();
       }
-      _lastUser = <String, dynamic>{...?_lastUser, 'displayName': name};
-      await IdentityLabel.update(name);
-      await refresh();
-      unawaited(DeviceHeartbeatService().refreshShopMembership());
-      return AccountActionResult.ok('Your name is now $name.');
-    } catch (e) {
-      if (kDebugMode) {
-        debugPrint('AccountService.updateDisplayName error: $e');
-      }
-      return AccountActionResult.fail(
-        'Your account name changed, but the shop profile could not be '
-        'updated. Try again.',
-      );
     }
+    await IdentityLabel.update(name);
+    return AccountActionResult.ok('Your name is now $name.');
   }
 
-  // ---------- business / staff onboarding ----------
+  // ------------------------------------------------------ business / staff
 
-  /// Owner submits a new business registration using the logged-in
-  /// identity. Creates `/shops/{newId}` (pendingSystemAdmin) plus the
-  /// owner's approved member doc.
+  /// One batch: shop (pendingSystemAdmin), owner member doc,
+  /// `/shopCodes/{CODE}` and the users pointer. Emits businessPending
+  /// optimistically.
   Future<AccountActionResult> submitBusinessRegistration({
     required String businessName,
     required String ownerName,
-    String? phoneNumber,
   }) async {
     final name = businessName.trim();
     final owner = ownerName.trim();
-    if (name.isEmpty) {
-      return AccountActionResult.fail('Business name is required.');
-    }
-    if (owner.isEmpty) {
-      return AccountActionResult.fail('Your name is required.');
-    }
-    if (!FirebaseInit.available) {
-      return AccountActionResult.fail(
-        'Cloud is not configured on this device. Account approval '
-        'requires Firebase.',
-      );
-    }
-    final uid = _userAuth.currentUid;
-    if (uid == null) {
-      return AccountActionResult.fail('Please log in first.');
-    }
-    if (!await _userAuth.updateDisplayName(owner)) {
-      return AccountActionResult.fail('Could not update your account name.');
-    }
-    _lastUser = <String, dynamic>{...?_lastUser, 'displayName': owner};
-
-    final accountPhone = await _userAuth.currentPhone();
-    final phone = ((phoneNumber ?? '').trim().isNotEmpty)
-        ? phoneNumber!.trim()
-        : (accountPhone ?? '');
-    if (phone.isEmpty) {
-      return AccountActionResult.fail('Phone number is required.');
-    }
-    final phoneKey = _userAuth.normalizePhone(phone);
-
+    final key = _auth.currentPhoneKey;
+    final problem = name.isEmpty
+        ? 'Business name is required.'
+        : owner.isEmpty
+            ? 'Your name is required.'
+            : _precheck() ??
+                (key == null
+                    ? 'This account has no phone number. Log in again.'
+                    : _current.stage == AccountStage.unknown
+                        ? 'Still loading your account. Try again shortly.'
+                        : _current.linkedShopId != null
+                            ? 'This account is already linked to '
+                                '${_current.shopName ?? 'a business'}.'
+                            : null);
+    if (problem != null) return AccountActionResult.fail(problem);
+    final uid = _auth.currentUid!;
     try {
-      final db = FirebaseFirestore.instance;
-      final existingOwned = await db
-          .collection(FirestorePaths.shopsCollection)
-          .where('ownerUid', isEqualTo: uid)
-          .limit(5)
-          .get();
-      for (final doc in existingOwned.docs) {
-        final data = doc.data();
-        final status = (data[AccountApproval.fieldStatus] as String?) ??
-            AccountApproval.statusApproved;
-        if (status == AccountApproval.statusRejected) {
-          continue;
-        }
-        final existingCode = (data['code'] as String?) ?? '';
-        final existingName = (data['name'] as String?) ?? name;
-        await _shopService.persistShopCache(
-          id: doc.id,
-          code: existingCode,
-          name: existingName,
-        );
-        await refresh();
+      final existing = await _findLiveShop('ownerUid', uid);
+      if (existing != null) {
+        _writePointer(uid, existing.id, AccountApproval.roleOwner);
+        _adopt(existing.id);
         return AccountActionResult.ok(
-          status == AccountApproval.statusApproved
-              ? 'You already own $existingName (code $existingCode).'
-              : 'You already submitted $existingName '
-                  '(code $existingCode). Waiting for approval.',
-        );
+            'You already registered ${existing.data()['name'] ?? 'a business'}.');
       }
-
-      final code = await _generateShopCode(db);
-      final shopRef = db.collection(FirestorePaths.shopsCollection).doc();
-      final nowIso = DateTime.now().toIso8601String();
-
-      try {
-        await shopRef.set({
-          'code': code,
+      String? code;
+      for (var i = 0; i < 5 && code == null; i++) {
+        final candidate = generateShopCode();
+        final taken =
+            (await _codeRef(candidate).get(_server).timeout(_readTimeout))
+                .exists;
+        if (!taken) code = candidate;
+      }
+      if (code == null) {
+        return AccountActionResult.fail('Could not reserve a shop code.');
+      }
+      _profile = {...?_profile, 'displayName': owner};
+      final phone = _profilePhone;
+      final now = DateTime.now().toIso8601String();
+      final shopRef = _db.collection(FirestorePaths.shopsCollection).doc();
+      final batch = _db.batch()
+        ..set(shopRef, {
           'name': name,
+          'code': code,
           'ownerUid': uid,
           'ownerName': owner,
           'ownerPhone': phone,
+          'ownerPhoneKey': key,
           'businessPhone': phone,
-          'ownerPhoneKey': phoneKey,
-          'createdAt': nowIso,
-          'memberCount': 1,
-          AccountApproval.fieldStatus:
-              AccountApproval.statusPendingSystemAdmin,
-          AccountApproval.fieldRequestedAt: nowIso,
-        });
-      } on FirebaseException catch (e) {
-        if (e.code == 'permission-denied') {
-          return AccountActionResult.fail(
-            'Could not save the business request. Deploy Firestore rules '
-            'from this repo (`npx -y firebase-tools@latest deploy '
-            '--only firestore:rules`) and try again.',
-          );
-        }
-        rethrow;
-      }
-
-      try {
-        await shopRef
-            .collection(FirestorePaths.membersSubcollection)
-            .doc(uid)
-            .set({
-          'uid': uid,
-          'role': AccountApproval.roleOwner,
-          'displayName': owner,
-          'phone': phone,
-          'joinedAt': nowIso,
-          AccountApproval.fieldStatus: AccountApproval.statusApproved,
-          AccountApproval.fieldApprovedAt: nowIso,
-        });
-      } on FirebaseException catch (e) {
-        if (e.code == 'permission-denied') {
-          return AccountActionResult.fail(
-            'Could not save owner profile for this business. Deploy '
-            'Firestore rules from this repo and try again.',
-          );
-        }
-        rethrow;
-      }
-
-      await _shopService.persistShopCache(
-        id: shopRef.id,
-        code: code,
-        name: name,
-      );
-      await _userAuth.setShopMembership(
+          'createdAt': now,
+          AccountApproval.fieldStatus: AccountApproval.statusPendingSystemAdmin,
+          AccountApproval.fieldRequestedAt: now,
+        })
+        ..set(_memberRef(shopRef.id, uid),
+            _memberDoc(uid, AccountApproval.roleOwner))
+        ..set(_codeRef(code), {'shopId': shopRef.id, 'name': name})
+        ..set(
+            _auth.userDoc(uid),
+            {
+              ..._pointer(shopRef.id, AccountApproval.roleOwner),
+              'displayName': owner,
+            },
+            SetOptions(merge: true));
+      final error = await _awaitWrite(batch.commit());
+      if (error != null) return AccountActionResult.fail(_errorMessage(error));
+      _adopt(shopRef.id);
+      _emit(AccountState(
+        stage: AccountStage.businessPending,
         shopId: shopRef.id,
-        role: AccountApproval.roleOwner,
-      );
-      unawaited(refresh());
-      unawaited(DeviceHeartbeatService().refreshShopMembership());
-      unawaited(LicenseService().refresh());
-      return AccountActionResult.ok(
-        'Business request submitted. Waiting for system admin approval.',
-      );
-    } catch (e) {
-      if (kDebugMode) {
-        debugPrint('submitBusinessRegistration error: $e');
-      }
-      return AccountActionResult.fail('Failed to submit request: $e');
-    }
-  }
-
-  /// Staff submits a join request to an approved business.
-  Future<AccountActionResult> submitStaffJoinRequest({
-    required String shopId,
-    required String displayName,
-    String? phoneNumber,
-  }) async {
-    final name = displayName.trim();
-    if (shopId.isEmpty) {
-      return AccountActionResult.fail('Select a business first.');
-    }
-    if (name.isEmpty) {
-      return AccountActionResult.fail('Your name is required.');
-    }
-    if (!FirebaseInit.available) {
-      return AccountActionResult.fail('Cloud is not configured on this device.');
-    }
-    final uid = _userAuth.currentUid;
-    if (uid == null) {
-      return AccountActionResult.fail('Please log in first.');
-    }
-    if (!await _userAuth.updateDisplayName(name)) {
-      return AccountActionResult.fail('Could not update your account name.');
-    }
-    _lastUser = <String, dynamic>{...?_lastUser, 'displayName': name};
-
-    final accountPhone = await _userAuth.currentPhone();
-    final phone = ((phoneNumber ?? '').trim().isNotEmpty)
-        ? phoneNumber!.trim()
-        : accountPhone;
-
-    try {
-      final db = FirebaseFirestore.instance;
-      final shopRef = db.collection(FirestorePaths.shopsCollection).doc(shopId);
-      final shopSnap = await shopRef.get();
-      if (!shopSnap.exists) {
-        return AccountActionResult.fail('Business not found.');
-      }
-      final shopData = shopSnap.data() as Map<String, dynamic>;
-      final shopStatus = (shopData[AccountApproval.fieldStatus] as String?) ??
-          AccountApproval.statusApproved;
-      if (shopStatus != AccountApproval.statusApproved) {
-        return AccountActionResult.fail(
-          'This business is not yet approved by the system admin.',
-        );
-      }
-
-      final shopName = (shopData['name'] as String?) ?? 'Business';
-      final shopCode = (shopData['code'] as String?) ?? '';
-
-      if (shopData['ownerUid'] == uid) {
-        await _ensureOwnerMemberDoc(
-          shopId: shopId,
-          shopData: {
-            ...shopData,
-            'ownerName': name,
-            if (phone != null && phone.trim().isNotEmpty) 'ownerPhone': phone,
-          },
-          uid: uid,
-        );
-        await _shopService.persistShopCache(
-          id: shopId,
-          code: shopCode,
-          name: shopName,
-        );
-        unawaited(refresh());
-        unawaited(DeviceHeartbeatService().refreshShopMembership());
-        unawaited(LicenseService().refresh());
-        return AccountActionResult.ok('Welcome back to $shopName.');
-      }
-
-      final memberRef =
-          shopRef.collection(FirestorePaths.membersSubcollection).doc(uid);
-      final writeResult = await StaffJoinRequestWriter.upsert(
-        memberRef: memberRef,
+        shopName: name,
+        shopCode: code,
+        role: AccountRole.owner,
+        displayName: owner,
+        phone: phone,
         uid: uid,
-        displayName: name,
-        phoneNumber: phone,
-      );
-      if (!writeResult.success) {
-        return AccountActionResult.fail(
-          writeResult.errorMessage ?? 'Failed to submit request.',
-        );
-      }
-
-      await _shopService.persistShopCache(
-        id: shopId,
-        code: shopCode,
-        name: shopName,
-      );
-      await _userAuth.setShopMembership(
-        shopId: shopId,
-        role: AccountApproval.roleStaff,
-      );
-      unawaited(refresh());
-      unawaited(DeviceHeartbeatService().refreshShopMembership());
-      unawaited(LicenseService().refresh());
-
-      if (writeResult.outcome == StaffJoinWriteOutcome.alreadyMember) {
-        return AccountActionResult.ok('You are already a member of $shopName.');
-      }
+        fromCache: true,
+      ));
       return AccountActionResult.ok(
-        'Request sent. Waiting for the business owner to approve.',
-      );
+          'Business request submitted. Waiting for system admin approval.');
     } on FirebaseException catch (e) {
-      if (e.code == 'permission-denied') {
-        return AccountActionResult.fail(
-          'Could not send join request. Ask the shop owner to update '
-          'Firestore rules, or contact support.',
-        );
-      }
-      if (kDebugMode) {
-        debugPrint('submitStaffJoinRequest FirebaseException: $e');
-      }
-      return AccountActionResult.fail('Failed to submit request: $e');
-    } catch (e) {
-      if (kDebugMode) {
-        debugPrint('submitStaffJoinRequest error: $e');
-      }
-      return AccountActionResult.fail('Failed to submit request: $e');
+      return AccountActionResult.fail(_errorMessage(e.code));
+    } on TimeoutException {
+      return AccountActionResult.fail(_offline);
     }
   }
 
-  /// Searches the directory of approved businesses by name/code.
-  ///
-  /// Loads the shop directory from the server (cache fallback when
-  /// offline) and filters in memory. A failed directory read returns
-  /// [BusinessSearchResult.fail] instead of an empty list so the UI can
-  /// show the real reason instead of "no businesses match".
-  Future<BusinessSearchResult> searchApprovedBusinesses(String query) async {
-    final q = query.trim().toLowerCase();
-    if (q.isEmpty) {
-      return BusinessSearchResult.ok(const []);
-    }
-
-    await FirebaseInit.ensureInitialized();
-    if (!FirebaseInit.available) {
-      return BusinessSearchResult.fail(
-        'Cloud is not available on this device, so businesses cannot be '
-        'searched right now.',
-      );
-    }
-    if (_userAuth.currentUid == null &&
-        FirebaseAuth.instance.currentUser == null) {
-      return BusinessSearchResult.fail(
-        'Please log in again to search businesses.',
-      );
-    }
-
+  /// Finds a business by its exact code via `/shopCodes/{CODE}`.
+  Future<ShopCodeLookup> lookupShopByCode(String code) async {
+    final normalized = normalizeShopCode(code);
+    final problem = normalized.length < 4
+        ? 'Enter the $codeLength-character shop code.'
+        : _precheck();
+    if (problem != null) return ShopCodeLookup(normalized, error: problem);
     try {
-      final snap = await _loadShopDirectory();
-      final out = <BusinessSummary>[];
-      for (final d in snap.docs) {
-        final data = d.data();
-        final status = (data[AccountApproval.fieldStatus] as String?) ??
-            AccountApproval.statusApproved;
-        if (status != AccountApproval.statusApproved) continue;
-
-        final name = ((data['name'] as String?) ?? '').trim();
-        final code = ((data['code'] as String?) ?? '').trim();
-        if (name.isEmpty) continue;
-        if (!BusinessSearch.matches(
-          name: name.toLowerCase(),
-          code: code.toLowerCase(),
-          query: q,
-        )) {
-          continue;
-        }
-        out.add(BusinessSummary(
-          id: d.id,
-          name: name,
-          code: code,
-          ownerName: data['ownerName'] as String?,
-        ));
+      final snap =
+          await _codeRef(normalized).get(_server).timeout(_readTimeout);
+      final shopId = AccountReducer.str(snap.data()?['shopId']);
+      if (shopId == null) {
+        return ShopCodeLookup(normalized,
+            error: 'No business found with code $normalized. Check the '
+                'code with the owner.');
       }
-      out.sort((a, b) {
-        final aStarts = a.name.toLowerCase().startsWith(q);
-        final bStarts = b.name.toLowerCase().startsWith(q);
-        if (aStarts != bStarts) {
-          return aStarts ? -1 : 1;
-        }
-        return a.name.toLowerCase().compareTo(b.name.toLowerCase());
-      });
-      return BusinessSearchResult.ok(out.take(25).toList());
-    } catch (e) {
-      if (kDebugMode) {
-        debugPrint('searchApprovedBusinesses error: $e');
-      }
-      return BusinessSearchResult.fail(
-        'Could not load businesses. Check your internet connection and '
-        'try again.',
-      );
-    }
-  }
-
-  /// Shop directory for staff search. Prefer the server so a stale or
-  /// empty local cache cannot hide approved businesses; fall back to
-  /// cache when offline.
-  Future<QuerySnapshot<Map<String, dynamic>>> _loadShopDirectory() async {
-    final col = FirebaseFirestore.instance
-        .collection(FirestorePaths.shopsCollection)
-        .limit(200);
-    try {
-      return await col.get(const GetOptions(source: Source.server));
+      return ShopCodeLookup(normalized,
+          shopId: shopId,
+          name: AccountReducer.str(snap.data()?['name']) ?? 'Business');
     } on FirebaseException catch (e) {
-      if (e.code == 'unavailable') {
-        return col.get(const GetOptions(source: Source.cache));
-      }
-      rethrow;
+      return ShopCodeLookup(normalized, error: _errorMessage(e.code));
+    } on TimeoutException {
+      return ShopCodeLookup(normalized, error: _offline);
     }
   }
 
-  // ---------- owner staff management ----------
+  /// Staff asks to join the business with [code]: pendingOwner member doc
+  /// + users pointer in one batch. An approved member only gets the
+  /// pointer back.
+  Future<AccountActionResult> submitStaffJoinRequest(
+      {required String code}) async {
+    final lookup = await lookupShopByCode(code);
+    final uid = _auth.currentUid;
+    final shopId = lookup.shopId;
+    if (shopId == null || uid == null) {
+      return AccountActionResult.fail(lookup.error ?? 'Please log in first.');
+    }
+    final shopName = lookup.name ?? 'Business';
+    final cur = _current;
+    if (cur.linkedShopId == shopId &&
+        (cur.stage == AccountStage.approved || cur.isAwaitingOwnerApproval)) {
+      return AccountActionResult.ok('You are already in $shopName.');
+    }
+    final memberRef = _memberRef(shopId, uid);
+    try {
+      final existing = await memberRef.get(_server).timeout(_readTimeout);
+      final role = AccountReducer.str(existing.data()?['role']);
+      final status = existing.exists
+          ? AccountReducer.str(existing.data()?[AccountApproval.fieldStatus]) ??
+              AccountApproval.statusApproved
+          : null;
+      final approved = status == AccountApproval.statusApproved;
+      // One batch, no separate delete: a denied batch leaves any existing
+      // request untouched.
+      final batch = _db.batch();
+      if (status == null) {
+        batch.set(memberRef, _memberDoc(uid, AccountApproval.roleStaff));
+      } else if (status == AccountApproval.statusRejected) {
+        // Re-open the rejected request (the rules allow exactly this).
+        batch.update(memberRef, {
+          'role': AccountApproval.roleStaff,
+          AccountApproval.fieldStatus: AccountApproval.statusPendingOwner,
+          AccountApproval.fieldRequestedAt: DateTime.now().toIso8601String(),
+        });
+      }
+      batch.set(
+          _auth.userDoc(uid),
+          _pointer(
+              shopId,
+              approved
+                  ? role ?? AccountApproval.roleStaff
+                  : AccountApproval.roleStaff),
+          SetOptions(merge: true));
+      final error = await _awaitWrite(batch.commit());
+      if (error != null) {
+        return AccountActionResult.fail(_errorMessage(error));
+      }
+      _adopt(shopId);
+      if (approved) return AccountActionResult.ok('Welcome back to $shopName.');
+      _emit(AccountState(
+        stage: AccountStage.staffPending,
+        shopId: shopId,
+        shopName: shopName,
+        shopCode: lookup.code,
+        role: AccountRole.staff,
+        displayName: _profileName,
+        phone: _profilePhone,
+        uid: uid,
+        fromCache: true,
+      ));
+      return AccountActionResult.ok('Request sent to $shopName. You can use '
+          'the app while the owner reviews it.');
+    } on FirebaseException catch (e) {
+      return AccountActionResult.fail(_errorMessage(e.code));
+    } on TimeoutException {
+      return AccountActionResult.fail(_offline);
+    }
+  }
+
+  // --------------------------------------------------- owner staff actions
 
   Future<AccountActionResult> ownerApproveMember({
     required String shopId,
     required String memberUid,
-  }) async {
-    return _ownerWriteMember(
-      shopId: shopId,
-      memberUid: memberUid,
-      payload: {
-        AccountApproval.fieldStatus: AccountApproval.statusApproved,
-        AccountApproval.fieldApprovedAt: DateTime.now().toIso8601String(),
-        AccountApproval.fieldRejectedAt: FieldValue.delete(),
-        AccountApproval.fieldRejectionReason: FieldValue.delete(),
-      },
-      okMessage: 'Staff member approved.',
-    );
-  }
+  }) =>
+      _ownerWrite(
+          shopId,
+          memberUid,
+          'Staff member approved.',
+          (ref, uid) => ref.update({
+                AccountApproval.fieldStatus: AccountApproval.statusApproved,
+                AccountApproval.fieldApprovedAt:
+                    DateTime.now().toIso8601String(),
+                AccountApproval.fieldApprovedBy: uid,
+                AccountApproval.fieldRejectedAt: FieldValue.delete(),
+                AccountApproval.fieldRejectedBy: FieldValue.delete(),
+                AccountApproval.fieldRejectionReason: FieldValue.delete(),
+              }));
 
   Future<AccountActionResult> ownerRejectMember({
     required String shopId,
     required String memberUid,
     String? reason,
-  }) async {
-    final trimmed = (reason ?? '').trim();
-    return _ownerWriteMember(
-      shopId: shopId,
-      memberUid: memberUid,
-      payload: {
-        AccountApproval.fieldStatus: AccountApproval.statusRejected,
-        AccountApproval.fieldRejectedAt: DateTime.now().toIso8601String(),
-        if (trimmed.isNotEmpty) AccountApproval.fieldRejectionReason: trimmed,
-      },
-      okMessage: 'Staff request rejected.',
-    );
+  }) {
+    final why = (reason ?? '').trim();
+    return _ownerWrite(
+        shopId,
+        memberUid,
+        'Staff request rejected.',
+        (ref, uid) => ref.update({
+              AccountApproval.fieldStatus: AccountApproval.statusRejected,
+              AccountApproval.fieldRejectedAt: DateTime.now().toIso8601String(),
+              AccountApproval.fieldRejectedBy: uid,
+              AccountApproval.fieldRejectionReason:
+                  why.isEmpty ? FieldValue.delete() : why,
+              AccountApproval.fieldApprovedAt: FieldValue.delete(),
+              AccountApproval.fieldApprovedBy: FieldValue.delete(),
+            }));
   }
 
   Future<AccountActionResult> ownerRemoveMember({
     required String shopId,
     required String memberUid,
   }) async {
-    if (!FirebaseInit.available) {
-      return AccountActionResult.fail('Cloud is not configured.');
+    if (memberUid == _auth.currentUid) {
+      return AccountActionResult.fail('You cannot remove yourself.');
     }
-    final uid = _userAuth.currentUid;
-    if (uid == null) {
-      return AccountActionResult.fail('Please log in first.');
-    }
-    if (uid == memberUid) {
-      return AccountActionResult.fail(
-        'Owners cannot remove themselves. Use Log out instead.',
-      );
-    }
-    try {
-      await FirebaseFirestore.instance
-          .collection(FirestorePaths.shopsCollection)
-          .doc(shopId)
-          .collection(FirestorePaths.membersSubcollection)
-          .doc(memberUid)
-          .delete();
-      return AccountActionResult.ok('Staff member removed.');
-    } catch (e) {
-      if (kDebugMode) {
-        debugPrint('ownerRemoveMember error: $e');
-      }
-      return AccountActionResult.fail('Failed to remove member: $e');
-    }
+    return _ownerWrite(
+        shopId, memberUid, 'Member removed.', (ref, _) => ref.delete());
   }
 
-  Future<AccountActionResult> _ownerWriteMember({
-    required String shopId,
-    required String memberUid,
-    required Map<String, dynamic> payload,
-    required String okMessage,
-  }) async {
-    if (!FirebaseInit.available) {
-      return AccountActionResult.fail('Cloud is not configured.');
-    }
-    final uid = _userAuth.currentUid;
-    if (uid == null) {
-      return AccountActionResult.fail('Please log in first.');
-    }
-    try {
-      final merged = {
-        ...payload,
-        AccountApproval.fieldApprovedBy: uid,
-      };
-      await FirebaseFirestore.instance
-          .collection(FirestorePaths.shopsCollection)
-          .doc(shopId)
-          .collection(FirestorePaths.membersSubcollection)
-          .doc(memberUid)
-          .set(merged, SetOptions(merge: true));
-      return AccountActionResult.ok(okMessage);
-    } catch (e) {
-      if (kDebugMode) {
-        debugPrint('_ownerWriteMember error: $e');
-      }
-      return AccountActionResult.fail('Failed: $e');
-    }
+  Future<AccountActionResult> _ownerWrite(
+      String shopId,
+      String memberUid,
+      String okMessage,
+      Future<void> Function(_Doc ref, String uid) write) async {
+    final problem = _precheck();
+    if (problem != null) return AccountActionResult.fail(problem);
+    final error = await _awaitWrite(
+        write(_memberRef(shopId, memberUid), _auth.currentUid!));
+    return error == null
+        ? AccountActionResult.ok(okMessage)
+        : AccountActionResult.fail(_errorMessage(error));
   }
 
-  // ---------- session ----------
-
-  /// Logs the user out completely (Firebase sign-out + local shop cache).
-  Future<AccountActionResult> logoutAccount() async {
-    try {
-      await _detach();
-      await _shopService.leaveShop();
-      await _userAuth.signOut();
-      _emit(AccountState.signedOut);
-      return AccountActionResult.ok('Logged out.');
-    } catch (e) {
-      if (kDebugMode) {
-        debugPrint('logoutAccount error: $e');
-      }
-      return AccountActionResult.fail('Failed to log out: $e');
-    }
-  }
-
-  /// Clears this device's shop binding so a rejected user can submit a
-  /// fresh request. The owner of a still-pending / rejected shop also
-  /// deletes that shop doc. Keeps the user logged in.
+  /// Staff delete their member doc; the owner of a pending / rejected
+  /// business deletes it and its shop code. Then the pointer, local shop
+  /// cache, saved state and LAN key are cleared → noAccount.
   Future<AccountActionResult> startOver() async {
+    final problem = _precheck();
+    if (problem != null) return AccountActionResult.fail(problem);
+    final uid = _auth.currentUid!;
+    final cur = _current;
+    if (cur.isOwner && cur.stage == AccountStage.approved) {
+      return AccountActionResult.fail(
+          'An approved business cannot be deleted here. Use Log out instead.');
+    }
+    final shopId = cur.linkedShopId ?? _shopId;
+    _detachShop();
+    _adoptedShopId = null;
+    _fallbackDone = true;
+    if (shopId != null) {
+      _goneShops.add(shopId);
+      final code = cur.shopCode ?? '';
+      if (cur.isOwner && code.isNotEmpty) {
+        _fireAndForget(_codeRef(code).delete(), 'shopCodes delete');
+      }
+      _fireAndForget(_memberRef(shopId, uid).delete(), 'member delete');
+      if (cur.isOwner) _fireAndForget(_shopRef(shopId).delete(), 'shop delete');
+    }
+    _writePointer(uid, null, null);
+    await _forgetLocalShop();
+    await (await SharedPreferences.getInstance()).remove('$_prefsPrefix$uid');
+    _emitNoAccount();
+    return AccountActionResult.ok(cur.isOwner
+        ? 'Your business request was deleted. You can start again.'
+        : 'Your join request was removed. You can join another business.');
+  }
+
+  // -------------------------------------------------------------- helpers
+
+  /// Null when Firebase is up and a user is signed in, else the reason.
+  String? _precheck() {
+    if (!FirebaseInit.available) {
+      return 'Cloud is not configured on this device.';
+    }
+    return _auth.currentUid == null ? 'Please log in first.' : null;
+  }
+
+  /// Waits briefly for the server ack. Returns the error code when the
+  /// server rejected the write; null when acked or still queued (offline /
+  /// slow — it commits once online).
+  static Future<String?> _awaitWrite(Future<void> write) async {
     try {
-      if (FirebaseInit.available) {
-        final uid = _userAuth.currentUid;
-        final shopId = _shopService.cachedShopId ?? _attachedShopId;
-        if (uid != null && shopId != null && shopId.isNotEmpty) {
-          final db = FirebaseFirestore.instance;
-          final shopRef =
-              db.collection(FirestorePaths.shopsCollection).doc(shopId);
-          final snap = await shopRef.get();
-          final data = snap.data() ?? <String, dynamic>{};
-          final ownerUid = data['ownerUid'] as String?;
-          final status = (data[AccountApproval.fieldStatus] as String?) ??
-              AccountApproval.statusApproved;
-
-          if (ownerUid == uid && status != AccountApproval.statusApproved) {
-            try {
-              await shopRef
-                  .collection(FirestorePaths.membersSubcollection)
-                  .doc(uid)
-                  .delete();
-            } catch (_) {/* best-effort */}
-            try {
-              await shopRef.delete();
-            } catch (_) {/* best-effort */}
-          } else if (ownerUid != uid) {
-            try {
-              await shopRef
-                  .collection(FirestorePaths.membersSubcollection)
-                  .doc(uid)
-                  .delete();
-            } catch (_) {/* best-effort */}
-          }
-        }
-      }
-    } catch (e) {
-      if (kDebugMode) {
-        debugPrint('startOver error: $e');
-      }
+      await write.timeout(_ackTimeout);
+      return null;
+    } on TimeoutException {
+      _fireAndForget(write, 'queued write');
+      return null;
+    } on FirebaseException catch (e) {
+      return e.code;
+    } catch (_) {
+      return 'unknown';
     }
-    await _userAuth.setShopMembership(shopId: '', role: '');
-    await _shopService.leaveShop();
-    await refresh();
-    return AccountActionResult.ok('You can submit a new request now.');
   }
 
-  Future<String> _generateShopCode(FirebaseFirestore db) async {
-    const alphabet = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
-    const length = 6;
-    final random = Random.secure();
-    for (var attempt = 0; attempt < 6; attempt++) {
-      final code = List.generate(
-        length,
-        (_) => alphabet[random.nextInt(alphabet.length)],
-      ).join();
-      final existing = await db
-          .collection(FirestorePaths.shopsCollection)
-          .where('code', isEqualTo: code)
-          .limit(1)
-          .get();
-      if (existing.docs.isEmpty) return code;
-    }
-    return List.generate(
-      length + 2,
-      (_) => alphabet[random.nextInt(alphabet.length)],
-    ).join();
+  static void _fireAndForget(Future<void> write, String label) {
+    write.catchError((Object e) {
+      if (kDebugMode) debugPrint('AccountService $label failed: $e');
+    });
   }
+
+  static bool _isDenied(Object e) =>
+      e is FirebaseException && e.code == 'permission-denied';
+
+  static String _errorMessage(String code) => switch (code) {
+        'permission-denied' =>
+          'The server refused this request (permission denied).',
+        'not-found' => 'That record no longer exists.',
+        'resource-exhausted' =>
+          'The cloud is over its daily limit. Try again later.',
+        'unavailable' || 'deadline-exceeded' => _offline,
+        _ => 'Something went wrong ($code). Try again.',
+      };
+
+  _Doc _shopRef(String shopId) =>
+      _db.collection(FirestorePaths.shopsCollection).doc(shopId);
+
+  _Doc _memberRef(String shopId, String uid) =>
+      _shopRef(shopId).collection(FirestorePaths.membersSubcollection).doc(uid);
+
+  _Doc _codeRef(String code) => _db
+      .collection(FirestorePaths.shopCodesCollection)
+      .doc(normalizeShopCode(code));
 }
-
-enum _MemberLook { approved, pending, rejected, missing, unknown }

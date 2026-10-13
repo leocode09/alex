@@ -24,8 +24,15 @@ class PendingApprovalPage extends ConsumerWidget {
 
     final spec = _resolveSpec(state, extras);
 
+    // Staff awaiting approval already use the app; they open this page
+    // from Settings and may go back.
+    final canLeave = state.isAwaitingOwnerApproval;
+
     return PopScope(
       canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && canLeave) context.go('/sales');
+      },
       child: AppPageScaffold(
         padding: const EdgeInsets.all(AppTokens.space4),
         child: Center(
@@ -64,8 +71,7 @@ class PendingApprovalPage extends ConsumerWidget {
                       _DetailRow(label: 'Code', value: state.shopCode!),
                     if (state.displayName != null &&
                         state.displayName!.isNotEmpty)
-                      _DetailRow(
-                          label: 'Your name', value: state.displayName!),
+                      _DetailRow(label: 'Your name', value: state.displayName!),
                     if (state.phone != null && state.phone!.isNotEmpty)
                       _DetailRow(
                         label: 'Phone',
@@ -109,11 +115,27 @@ class PendingApprovalPage extends ConsumerWidget {
                           label: const Text('Refresh status'),
                         ),
                         FilledButton.tonalIcon(
-                          onPressed: () => _startOver(context, ref),
+                          onPressed: () => _startOver(context, ref, state),
                           icon: const Icon(Icons.replay, size: 18),
-                          label: const Text('Start over'),
+                          label:
+                              Text(canLeave ? 'Cancel request' : 'Start over'),
                         ),
+                        if (canLeave)
+                          FilledButton.icon(
+                            onPressed: () => context.go('/sales'),
+                            icon: const Icon(Icons.storefront, size: 18),
+                            label: const Text('Back to the app'),
+                          ),
                       ],
+                    ),
+                    const SizedBox(height: AppTokens.space2),
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: TextButton.icon(
+                        onPressed: () => _logout(context, ref),
+                        icon: const Icon(Icons.logout, size: 18),
+                        label: const Text('Log out'),
+                      ),
                     ),
                     const SizedBox(height: AppTokens.space3),
                     Align(
@@ -144,16 +166,31 @@ class PendingApprovalPage extends ConsumerWidget {
     );
   }
 
-  Future<void> _startOver(BuildContext context, WidgetRef ref) async {
+  Future<void> _logout(BuildContext context, WidgetRef ref) async {
+    final result = await ref.read(accountServiceProvider).logoutAccount();
+    if (!context.mounted || result.success) return;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(result.message)));
+  }
+
+  Future<void> _startOver(
+    BuildContext context,
+    WidgetRef ref,
+    AccountState state,
+  ) async {
+    final shop = state.shopName ?? 'this business';
+    final message = state.isOwner
+        ? 'This permanently deletes your registration request for "$shop"'
+            '${(state.shopCode ?? '').isEmpty ? '' : ' (code ${state.shopCode})'} '
+            'from the server so you can register again or join another '
+            'business. This cannot be undone.'
+        : 'This deletes your join request to "$shop" from the server so '
+            'you can join a different business. You stay logged in.';
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('Start over?'),
-        content: const Text(
-          'This will remove the current request from this device so '
-          'you can submit a new one. Existing data on the server is '
-          'kept.',
-        ),
+        content: Text(message),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
@@ -181,8 +218,7 @@ class PendingApprovalPage extends ConsumerWidget {
           icon: Icons.hourglass_top,
           tone: extras.warning,
           title: 'Waiting for system admin',
-          message:
-              'Your business registration was submitted. The system '
+          message: 'Your business registration was submitted. The system '
               'administrator will review and approve it. The app will '
               'unlock automatically once you are approved.',
         );
@@ -191,18 +227,17 @@ class PendingApprovalPage extends ConsumerWidget {
           icon: Icons.hourglass_top,
           tone: extras.warning,
           title: 'Waiting for business owner',
-          message:
-              'Your join request was sent. The business owner will see '
-              'it and approve or reject it. The app will unlock '
-              'automatically once you are approved.',
+          message: 'Your join request was sent. You can already sell on '
+              'this phone and share with nearby shop devices over LAN. '
+              'Cloud backup and the shop PIN start automatically once the '
+              'business owner approves you.',
         );
       case AccountStage.businessRejected:
         return _PendingSpec(
           icon: Icons.cancel_outlined,
           tone: extras.danger,
           title: 'Business request rejected',
-          message:
-              'The system administrator rejected this business '
+          message: 'The system administrator rejected this business '
               'registration. Start over to submit a corrected request, '
               'or contact support for help.',
         );
@@ -211,8 +246,7 @@ class PendingApprovalPage extends ConsumerWidget {
           icon: Icons.cancel_outlined,
           tone: extras.danger,
           title: 'Join request rejected',
-          message:
-              'The business owner rejected your join request. Start '
+          message: 'The business owner rejected your join request. Start '
               'over to pick a different business or try again.',
         );
       case AccountStage.signedOut:
@@ -225,8 +259,7 @@ class PendingApprovalPage extends ConsumerWidget {
           icon: Icons.info_outline,
           tone: extras.muted,
           title: 'Account status',
-          message:
-              'Loading your account status… If this screen stays open, '
+          message: 'Loading your account status… If this screen stays open, '
               'try Refresh status or Start over.',
         );
     }

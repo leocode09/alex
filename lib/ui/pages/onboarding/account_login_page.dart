@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
+import '../../../models/account_state.dart';
 import '../../../providers/account_provider.dart';
 import '../../design_system/app_theme_extensions.dart';
 import '../../design_system/app_tokens.dart';
@@ -26,6 +27,7 @@ class _AccountLoginPageState extends ConsumerState<AccountLoginPage> {
   final _passwordController = TextEditingController();
   bool _busy = false;
   bool _obscure = true;
+  String? _error;
   String _versionLabel = '';
 
   @override
@@ -40,9 +42,8 @@ class _AccountLoginPageState extends ConsumerState<AccountLoginPage> {
       if (!mounted) return;
       final build = info.buildNumber.trim();
       setState(() {
-        _versionLabel = build.isEmpty
-            ? 'v${info.version}'
-            : 'v${info.version}+$build';
+        _versionLabel =
+            build.isEmpty ? 'v${info.version}' : 'v${info.version}+$build';
       });
     } catch (_) {
       // PackageInfo unavailable in some test/desktop harnesses.
@@ -57,20 +58,21 @@ class _AccountLoginPageState extends ConsumerState<AccountLoginPage> {
   }
 
   Future<void> _submit() async {
-    if (!(_formKey.currentState?.validate() ?? false)) return;
-    setState(() => _busy = true);
+    if (_busy || !(_formKey.currentState?.validate() ?? false)) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
     try {
       final result = await ref.read(accountServiceProvider).loginAccount(
             phone: _phoneController.text,
             password: _passwordController.text,
           );
-      if (!mounted) return;
-      if (!result.success) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(result.message)),
-        );
-      }
-      // On success the router redirect takes over automatically.
+      // On success the router redirect takes over once the account
+      // resolves; on failure show why, inline.
+      if (mounted && !result.success) setState(() => _error = result.message);
+    } catch (_) {
+      if (mounted) setState(() => _error = 'Login failed. Please try again.');
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -100,6 +102,10 @@ class _AccountLoginPageState extends ConsumerState<AccountLoginPage> {
   Widget build(BuildContext context) {
     final extras = context.appExtras;
     final theme = Theme.of(context);
+    final account = ref.watch(currentAccountStateProvider);
+    // Signed in, account still resolving (first login on this device).
+    final resolving =
+        account.uid != null && account.stage == AccountStage.unknown;
 
     return PopScope(
       canPop: false,
@@ -189,7 +195,7 @@ class _AccountLoginPageState extends ConsumerState<AccountLoginPage> {
                               }
                               return null;
                             },
-                            onFieldSubmitted: (_) => _busy ? null : _submit(),
+                            onFieldSubmitted: (_) => _submit(),
                           ),
                           Align(
                             alignment: Alignment.centerRight,
@@ -198,6 +204,26 @@ class _AccountLoginPageState extends ConsumerState<AccountLoginPage> {
                               child: const Text('Forgot password?'),
                             ),
                           ),
+                          if (_error != null) ...[
+                            Text(
+                              _error!,
+                              style: theme.textTheme.bodyMedium?.copyWith(
+                                color: extras.danger,
+                              ),
+                            ),
+                            const SizedBox(height: AppTokens.space2),
+                          ],
+                          if (resolving && !_busy) ...[
+                            const LinearProgressIndicator(),
+                            const SizedBox(height: AppTokens.space1),
+                            Text(
+                              'Signed in. Loading your business…',
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: extras.muted,
+                              ),
+                            ),
+                            const SizedBox(height: AppTokens.space2),
+                          ],
                           const SizedBox(height: AppTokens.space1),
                           FilledButton(
                             onPressed: _busy ? null : _submit,

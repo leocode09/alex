@@ -1,25 +1,109 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 
 import '../helpers/license_gate.dart';
 import '../models/account_state.dart';
 import '../models/license_policy.dart';
 import '../models/sync_data.dart';
-import 'admin/device_registration_service.dart';
+import 'admin/install_id_service.dart';
 import 'cloud/account_service.dart';
-import 'cloud/firebase_init.dart';
-import 'cloud/shop_service.dart';
+import 'cloud/cloud_sync_service.dart';
+import 'cloud/shop_lan_key_service.dart';
 import 'identity_label.dart';
 import 'shop_peer_gate.dart';
 import 'sync_frame_codec.dart';
 import 'sync_message_utils.dart';
 import 'sync_service.dart';
 
+/// Status codes reported by [LanSyncService.status]. Gate denials use the
+/// codes from [ShopPeerGate].
+class LanSyncStatus {
+  const LanSyncStatus._();
+
+  static const String stopped = 'stopped';
+  static const String starting = 'starting';
+  static const String running = 'running';
+  static const String paused = 'paused';
+  static const String disabledByAdmin = 'disabled_by_admin';
+  static const String lanKeyMissing = 'lan_key_missing';
+  static const String shopMismatch = 'shop_mismatch';
+  static const String error = 'error';
+
+  static const String lanKeyMissingMessage =
+      "Connect to the internet once so this phone can get the shop's LAN key.";
+  static const String shopMismatchMessage =
+      'This phone has data from another shop. Open Cloud Sync to clear it.';
+}
+
+/// What the LAN service may do right now: share with peers of [shopId]
+/// that prove they hold [key], or stay off with [statusCode] / [message].
+@immutable
+class LanAccess {
+  const LanAccess.allow({required String this.shopId, required String this.key})
+      : statusCode = null,
+        message = null;
+
+  const LanAccess.deny({
+    required String this.statusCode,
+    required String this.message,
+  })  : shopId = null,
+        key = null;
+
+  final String? shopId;
+  final String? key;
+  final String? statusCode;
+  final String? message;
+
+  bool get isAllowed => shopId != null && key != null;
+}
+
+typedef LanAccessResolver = Future<LanAccess> Function(AccountState? account);
+
+/// Shop-scoped peer sync over the local Wi-Fi / hotspot.
+///
+/// * Discovery: UDP broadcasts carry `ShopLanKeyService.tagFor(key)` — never
+///   the shop id — so only devices holding the same shop key notice each
+///   other.
+/// * Handshake: each side sends a random nonce in `lan_hello`; the other
+///   answers `lan_proof` = `proofFor(key, nonce, ownDeviceId)`. A peer is
+///   connected only after its proof verifies; nothing else is read from or
+///   sent to an unverified socket.
+/// * Session: every frame after the handshake is sealed with per-direction
+///   keys derived from the shop key, both nonces and both device ids, with
+///   a counter nonce ([LanFrameCipher]). A tampered, replayed or reordered
+///   frame drops the connection, and a device relaying the handshake
+///   without the key only ever forwards ciphertext.
+/// * Data: deltas (`exportChangedSince`) for ordinary triggers, a full
+///   snapshot on connect and every [_fullSnapshotInterval]; large snapshots
+///   are split into several messages by [SyncFrameCodec].
+///
+/// Only `SyncCoordinator` calls [start] / [stop]. [triggerSync] never starts
+/// the service; it is a cheap no-op while stopped.
 class LanSyncService extends ChangeNotifier {
-  LanSyncService._internal();
+  LanSyncService._internal()
+      : _listenPort = tcpPort,
+        _discoveryListenPort = discoveryPort,
+        _accessResolver = resolveAccess,
+        _deviceIdSource = InstallIdService.ensure;
+
+  /// An independent instance for tests: injected access (shop + key) and
+  /// device id, its own TCP port (0 = any free port, see [listenPort]), and
+  /// UDP discovery off unless [discoveryPort] is given.
+  @visibleForTesting
+  LanSyncService.forTesting({
+    required LanAccessResolver access,
+    required Future<String> Function() deviceId,
+    int listenPort = tcpPort,
+    int? discoveryPort,
+  })  : _listenPort = listenPort,
+        _discoveryListenPort = discoveryPort,
+        _accessResolver = access,
+        _deviceIdSource = deviceId;
 
   static final LanSyncService _instance = LanSyncService._internal();
 
@@ -27,9 +111,11 @@ class LanSyncService extends ChangeNotifier {
 
   static const int discoveryPort = 42111;
   static const int tcpPort = 42112;
-  static const int protocolVersion = 3;
+
+  /// v5: frames after the handshake are encrypted + authenticated.
+  static const int protocolVersion = 5;
   static const Duration announceInterval = Duration(seconds: 2);
-  static const Duration peerTimeout = Duration(seconds: 6);
+  static const Duration peerTimeout = Duration(seconds: 25);
   static const int _maxPayloadBytes = SyncMessageUtils.maxFramePayloadBytes;
   static const int _maxSyncPayloadBytes =
       SyncMessageUtils.maxAssembledPayloadBytes;
@@ -39,6 +125,17 @@ class LanSyncService extends ChangeNotifier {
   // few hundred KB and decoding them inline is cheaper than an isolate spawn
   // per chunk.
   static const int _inlineParseMaxChars = 32 * 1024;
+  // An unverified socket may not send more than this before its proof.
+  static const int _maxHandshakeBytes = 16 * 1024;
+  // Sealed frames up to this size (~36 KB of plaintext: pings, deltas) are
+  // sealed / opened inline; larger ones in a background isolate.
+  static const int _inlineCryptoMaxChars = 48 * 1024;
+  static const int _inlineCryptoMaxBytes = 36 * 1024;
+  // Bounds one background open: up to this many frames / chars per isolate.
+  static const int _openBatchMaxFrames = 16;
+  static const int _openBatchMaxChars = 6 * 1024 * 1024;
+  // Base64 of the largest plaintext frame plus its MAC and counter.
+  static const int _maxSealedLineChars = (_maxPayloadBytes + 64) * 4 ~/ 3 + 32;
   // Deltas are sent for ordinary updates; a full snapshot goes out on connect
   // and at least this often as a safety net (it also covers records relayed
   // from peers we cannot reach directly, whose timestamps predate the delta
@@ -52,49 +149,80 @@ class LanSyncService extends ChangeNotifier {
   static const Duration _handshakeTimeout = Duration(seconds: 6);
   static const Duration _connectionIdleTimeout = Duration(seconds: 35);
   static const Duration _pingInterval = Duration(seconds: 12);
+  static const Duration _dialTimeout = Duration(seconds: 3);
+  // The higher device id waits this long before dialing a newly seen peer,
+  // so usually only one side dials (the other still dials when hotspot
+  // reachability is one-way).
+  static const Duration _dialYield = Duration(seconds: 3);
+  static const Duration _reconnectDelay = Duration(seconds: 2);
+  static const int _maxDialBackoffSeconds = 60;
+  static const int _maxDialFailures = 8;
   static const int _maxSyncRetryAttempts = 5;
-  static const int _maxReconnectAttempts = 8;
+  static const Duration _syncDebounce = Duration(milliseconds: 800);
+  static const Duration _minSyncInterval = Duration(seconds: 3);
+
+  static const MethodChannel _lanChannel = MethodChannel('alex/lan');
+
+  /// TCP listen port; when constructed with 0 it becomes the port the OS
+  /// assigned on the first bind.
+  int _listenPort;
+  final int? _discoveryListenPort;
+  final LanAccessResolver _accessResolver;
+  final Future<String> Function() _deviceIdSource;
 
   final SyncService _syncService = SyncService();
   final RecentMessageCache _messageCache =
       RecentMessageCache(ttl: const Duration(minutes: 3));
   final SyncChunkAssembler _chunkAssembler = SyncChunkAssembler();
+  Future<void> _inboundComputeQueue = Future.value();
+  Future<void> _importQueue = Future.value();
 
+  // Lifecycle. Every start/stop bumps [_generation]; async work captures
+  // the generation it began in and drops its result when it changed, so a
+  // stop() during start() wins and stale timers never act.
+  int _generation = 0;
+  Future<void>? _startFuture;
   bool _running = false;
   RawDatagramSocket? _discoverySocket;
   ServerSocket? _server;
+  bool _multicastLockHeld = false;
   Timer? _announceTimer;
-  Timer? _connectionHealthTimer;
+  Timer? _healthTimer;
   Timer? _retryTimer;
+  Timer? _syncDebounceTimer;
   Timer? _discoveryRestartTimer;
   Timer? _serverRestartTimer;
 
-  final Map<String, Timer> _reconnectTimers = {};
-  final Map<String, int> _reconnectAttempts = {};
+  // Shop credentials for the current run.
+  String? _key;
+  String? _tag;
+  int _lastSentSettingsMs = 0;
+
+  // Peers.
+  final Map<String, LanPeer> _peers = <String, LanPeer>{};
+  final Map<String, LanPeer> _reconnectTargets = <String, LanPeer>{};
+  final Map<String, _DialState> _dialStates = <String, _DialState>{};
+  final Set<String> _pendingDials = <String>{};
+  final Map<String, _LanConnection> _connections = <String, _LanConnection>{};
+  final Set<_LanConnection> _handshaking = <_LanConnection>{};
 
   final StreamController<LanConnectionEvent> _connectionEventController =
       StreamController<LanConnectionEvent>.broadcast();
 
-  final Map<String, LanPeer> _peers = <String, LanPeer>{};
-  final Map<String, _LanConnection> _connections = <String, _LanConnection>{};
-  final Set<String> _pendingConnections = <String>{};
-  final Set<_LanConnection> _handshakingConnections = <_LanConnection>{};
-
-  String _status = 'stopped';
+  String _status = LanSyncStatus.stopped;
+  String? _statusMessage;
   String? _lastError;
 
   final List<String> _logs = [];
   final List<LanSyncAction> _actions = [];
   List<String> _localAddresses = [];
 
-  final Duration _syncDebounce = const Duration(milliseconds: 800);
-  final Duration _minSyncInterval = const Duration(seconds: 3);
-  Timer? _syncDebounceTimer;
+  // Outbound sync bookkeeping.
   bool _pendingSync = false;
+  int _syncRequestSeq = 0;
   DateTime? _lastSyncAt;
   bool _sending = false;
   int _retryAttempts = 0;
-
   // Delta-sync bookkeeping: when the last successful send's export began
   // (any kind / full), and the tombstone total it carried so deletions still
   // trigger a delta even when no records changed.
@@ -103,19 +231,17 @@ class LanSyncService extends ChangeNotifier {
   int _lastSentTombstoneCount = -1;
   bool _forceFullSync = false;
 
-  Future<void> _importQueue = Future.value();
-
   String? _deviceId;
   String? _deviceName;
-  String? _shopId;
   StreamSubscription<String>? _identitySubscription;
 
-  @visibleForTesting
-  String? testingApprovedShopId;
-
   bool get isRunning => _running;
+  bool get isStarting => _startFuture != null;
   bool get isConnected => _connections.isNotEmpty;
   String get status => _status;
+
+  /// Human-readable explanation of [status] (why sharing is off, etc.).
+  String? get statusMessage => _statusMessage;
   String? get lastError => _lastError;
   String get deviceName =>
       (_deviceName != null && _deviceName!.trim().isNotEmpty)
@@ -124,6 +250,7 @@ class LanSyncService extends ChangeNotifier {
   String get deviceId => (_deviceId != null && _deviceId!.trim().isNotEmpty)
       ? _deviceId!
       : 'unknown_device';
+  int get listenPort => _listenPort;
   List<String> get localAddresses => List.unmodifiable(_localAddresses);
   List<String> get logs => List.unmodifiable(_logs);
   List<LanSyncAction> get actions => List.unmodifiable(_actions);
@@ -136,196 +263,247 @@ class LanSyncService extends ChangeNotifier {
   Stream<LanConnectionEvent> get connectionEvents =>
       _connectionEventController.stream;
 
+  /// Public tag of the shop key this run uses (null while stopped), so the
+  /// coordinator can restart sharing when the cached key changed.
+  String? get activeKeyTag => _running ? _tag : null;
+
+  /// Default access rule: license → [ShopPeerGate] → local data belongs to
+  /// the shop ([SyncService.checkLocalDataShop], the rule cloud sync uses
+  /// too) → cached shop LAN key. Local only (never touches the network).
+  static Future<LanAccess> resolveAccess(AccountState? account) async {
+    if (!LicenseGate.isAllowed(FeatureKey.lanSync)) {
+      return const LanAccess.deny(
+        statusCode: LanSyncStatus.disabledByAdmin,
+        message: 'LAN sharing is turned off by the administrator.',
+      );
+    }
+    final gate = ShopPeerGate.evaluate(account ?? AccountService().current);
+    if (!gate.isAllowed) {
+      return LanAccess.deny(
+        statusCode: gate.statusCode!,
+        message: gate.message!,
+      );
+    }
+    // Never share (or accept) one shop's data with another shop's phones.
+    // Adopts unowned local data for this shop (pending staff included).
+    final check = await SyncService().checkLocalDataShop(gate.shopId!);
+    if (check == ShopDataCheck.mismatch) {
+      return const LanAccess.deny(
+        statusCode: LanSyncStatus.shopMismatch,
+        message: LanSyncStatus.shopMismatchMessage,
+      );
+    }
+    final key = await ShopLanKeyService.instance.cachedKey(gate.shopId!);
+    if (key == null || key.isEmpty) {
+      return const LanAccess.deny(
+        statusCode: LanSyncStatus.lanKeyMissing,
+        message: LanSyncStatus.lanKeyMissingMessage,
+      );
+    }
+    return LanAccess.allow(shopId: gate.shopId!, key: key);
+  }
+
+  /// Loads the device id and display name. Local only.
   Future<void> initialize() async {
-    await IdentityLabel.initialize();
-    _subscribeToIdentity();
-    _deviceName = IdentityLabel.current;
-    if (kIsWeb) return;
     await _ensureDeviceInfo();
     notifyListeners();
   }
 
-  /// Compatibility entry point. Device aliases no longer exist: changing
-  /// this label changes the signed-in person's canonical display name.
-  Future<void> setDeviceName(String value) async {
-    final nextValue = value.trim();
-    if (nextValue.isEmpty) {
-      return;
-    }
-    final result = await AccountService().updateDisplayName(nextValue);
-    if (!result.success) {
-      _lastError = result.message;
-      notifyListeners();
-    }
+  /// Starts discovery + the TCP listener when [resolveAccess] (or the
+  /// injected resolver) allows it; otherwise records the deny status.
+  /// Concurrent calls share one in-flight start.
+  Future<void> start({AccountState? account}) {
+    if (kIsWeb || _running) return Future.value();
+    final inFlight = _startFuture;
+    if (inFlight != null) return inFlight;
+    late final Future<void> future;
+    future = _doStart(++_generation, account).whenComplete(() {
+      if (identical(_startFuture, future)) _startFuture = null;
+    });
+    _startFuture = future;
+    return future;
   }
 
-  Future<void> start() async {
-    if (kIsWeb) {
-      return;
+  Future<void> _doStart(int gen, AccountState? account) async {
+    _status = LanSyncStatus.starting;
+    _statusMessage = null;
+    notifyListeners();
+
+    LanAccess access;
+    try {
+      access = await _accessResolver(account);
+    } catch (e) {
+      access = LanAccess.deny(
+        statusCode: LanSyncStatus.error,
+        message: 'Could not check LAN access: $e',
+      );
     }
-    if (_running) {
-      return;
-    }
-    if (!LicenseGate.isAllowed(FeatureKey.lanSync)) {
-      _status = 'disabled_by_admin';
-      _lastError = 'LAN sync disabled by administrator.';
+    if (gen != _generation) return;
+    if (!access.isAllowed) {
+      _status = access.statusCode!;
+      _statusMessage = access.message;
       notifyListeners();
       return;
     }
-    final testShopId = testingApprovedShopId;
-    if (testShopId != null && testShopId.isNotEmpty) {
-      _shopId = testShopId;
-    } else {
-      final accounts = AccountService();
-      await accounts.waitForAttachIfInFlight();
-      var account = accounts.current;
-      if (account.stage == AccountStage.unknown &&
-          !account.firebaseUnavailable) {
-        await accounts.refresh();
-        account = accounts.current;
-      }
-      final shops = ShopService();
-      await shops.loadCache();
-      final gate = ShopPeerGate.evaluate(
-        account: account,
-        cachedShopId: shops.cachedShopId,
+
+    await _ensureDeviceInfo();
+    if (gen != _generation) return;
+    _key = access.key;
+    _tag = ShopLanKeyService.tagFor(access.key!);
+
+    try {
+      final server = await ServerSocket.bind(
+        InternetAddress.anyIPv4,
+        _listenPort,
+        shared: true,
       );
-      if (!gate.isAllowed) {
-        _status = gate.statusCode ?? 'account_not_approved';
-        _lastError = gate.message ??
-            'LAN sharing requires an approved account in this shop.';
-        notifyListeners();
+      if (gen != _generation) {
+        await server.close();
         return;
       }
-      if (FirebaseInit.available && !account.firebaseUnavailable) {
-        final binding =
-            await DeviceRegistrationService().verifyCurrentBinding();
-        if (!binding.isBound) {
-          _status = binding.peerGateStatus;
-          _lastError = binding.message;
-          // Approved AccountState with a missing Firebase session is a
-          // desync — refresh so routing can send the user to re-login
-          // instead of leaving a confusing "device not registered" state.
-          if (binding.status == DeviceBindingStatus.signedOut) {
-            unawaited(AccountService().refresh());
-          }
-          notifyListeners();
+      _listenPort = server.port;
+      _attachServer(server, gen);
+
+      final discoveryPort = _discoveryListenPort;
+      if (discoveryPort != null) {
+        final socket = await _openDiscoverySocket(discoveryPort);
+        if (gen != _generation) {
+          socket.close();
           return;
         }
+        _attachDiscovery(socket, gen);
+        await _acquireMulticastLock();
+        if (gen != _generation) return;
       }
-      _shopId = gate.shopId;
-    }
-    _lastError = null;
-    await _ensureDeviceInfo();
-    try {
-      await _bindServerSocket();
-      await _bindDiscoverySocket();
-
-      _announceTimer?.cancel();
-      _announceTimer = Timer.periodic(
-        announceInterval,
-        (_) => _sendLanAnnounce(),
-      );
-
-      _connectionHealthTimer?.cancel();
-      _connectionHealthTimer = Timer.periodic(
-        _healthCheckInterval,
-        (_) => _runConnectionHealthCheck(),
-      );
 
       _running = true;
-      _status = 'running';
+      _status = LanSyncStatus.running;
+      _statusMessage = null;
+      _lastError = null;
       _retryAttempts = 0;
-      _sendLanAnnounce();
-      await refreshLocalAddresses();
+      if (discoveryPort != null) {
+        _announceTimer = Timer.periodic(announceInterval, (_) {
+          if (gen == _generation) _sendLanAnnounce();
+        });
+      }
+      _healthTimer = Timer.periodic(_healthCheckInterval, (_) {
+        if (gen == _generation) _runConnectionHealthCheck();
+      });
+      _addLog('LAN sharing on (TCP $_listenPort).');
       notifyListeners();
-      _addLog(
-        'LAN discovery running on UDP $discoveryPort / TCP $tcpPort.',
-      );
+      await refreshLocalAddresses();
+      if (gen == _generation) _sendLanAnnounce();
     } catch (e) {
+      if (gen != _generation) return;
       _addLog('LAN start failed: $e');
-      _lastError = e.toString();
-      await stop();
+      await _teardown();
+      _status = LanSyncStatus.error;
+      _statusMessage = null;
+      _lastError = 'Could not start LAN sharing: $e';
+      notifyListeners();
     }
   }
 
-  Future<void> stop() async {
+  /// Stops everything (sockets, timers, peers). [status] / [message] say
+  /// why, e.g. `paused` when the user turned sharing off.
+  Future<void> stop({
+    String status = LanSyncStatus.stopped,
+    String? message,
+  }) async {
+    _generation++;
+    _startFuture = null;
+    final wasRunning = _running;
     _running = false;
-    _status = 'stopped';
+    _status = status;
+    _statusMessage = message;
+    await _teardown();
+    if (wasRunning) _addLog('LAN sharing off.');
+    notifyListeners();
+  }
 
-    _announceTimer?.cancel();
-    _announceTimer = null;
-    _connectionHealthTimer?.cancel();
-    _connectionHealthTimer = null;
-    _retryTimer?.cancel();
-    _retryTimer = null;
-    _discoveryRestartTimer?.cancel();
-    _discoveryRestartTimer = null;
-    _serverRestartTimer?.cancel();
-    _serverRestartTimer = null;
-    for (final timer in _reconnectTimers.values) {
-      timer.cancel();
+  Future<void> _teardown() async {
+    // Detach everything synchronously first so a start() that begins while
+    // the closes below are awaited never sees stale state.
+    for (final timer in [
+      _announceTimer,
+      _healthTimer,
+      _retryTimer,
+      _syncDebounceTimer,
+      _discoveryRestartTimer,
+      _serverRestartTimer,
+    ]) {
+      timer?.cancel();
     }
-    _reconnectTimers.clear();
-    _reconnectAttempts.clear();
-
-    _discoverySocket?.close();
-    _discoverySocket = null;
+    _announceTimer = null;
+    _healthTimer = null;
+    _retryTimer = null;
+    _syncDebounceTimer = null;
+    _discoveryRestartTimer = null;
+    _serverRestartTimer = null;
 
     final server = _server;
     _server = null;
-    if (server != null) {
-      await server.close();
-    }
-
-    final connections = _connections.values.toSet().toList();
+    final discovery = _discoverySocket;
+    _discoverySocket = null;
+    final connections = <_LanConnection>{
+      ..._connections.values,
+      ..._handshaking,
+    };
     _connections.clear();
-    for (final connection in connections) {
-      await connection.close();
-    }
-
-    final handshakes = _handshakingConnections.toList();
-    _handshakingConnections.clear();
-    for (final connection in handshakes) {
-      await connection.close();
-    }
-
-    _pendingConnections.clear();
+    _handshaking.clear();
+    _pendingDials.clear();
+    _dialStates.clear();
     _peers.clear();
+    _reconnectTargets.clear();
 
     _pendingSync = false;
+    _syncRequestSeq = 0;
     _lastSyncAt = null;
-    _syncDebounceTimer?.cancel();
-    _syncDebounceTimer = null;
     _sending = false;
     _retryAttempts = 0;
     _lastSentAt = null;
     _lastFullSentAt = null;
     _lastSentTombstoneCount = -1;
+    _lastSentSettingsMs = 0;
     _forceFullSync = false;
     _messageCache.clear();
     _chunkAssembler.clear();
-    notifyListeners();
+    _key = null;
+    _tag = null;
+    final releaseLock = _multicastLockHeld;
+    _multicastLockHeld = false;
+
+    discovery?.close();
+    for (final connection in connections) {
+      connection.handshakeTimer?.cancel();
+      await connection.close();
+    }
+    if (server != null) {
+      try {
+        await server.close();
+      } catch (_) {
+        // Best-effort close.
+      }
+    }
+    if (releaseLock) await _releaseMulticastLock();
   }
 
+  /// Re-announces and redials known peers (network may have changed while
+  /// the app was in the background).
   Future<void> onNetworkResume() async {
-    if (!_running) {
-      return;
-    }
+    if (!_running) return;
+    final gen = _generation;
     await refreshLocalAddresses();
+    if (gen != _generation) return;
     _sendLanAnnounce();
-    for (final peer in _peers.values.toList()) {
-      if (!_connections.containsKey(peer.id) &&
-          !_pendingConnections.contains(peer.id)) {
-        _maybeConnectToLanPeer(peer);
-      }
+    for (final peer in _reconnectTargets.values.toList()) {
+      _dialStates[peer.id]?.notBefore = DateTime.now();
+      _maybeConnectToLanPeer(peer);
     }
   }
 
   Future<void> refreshLocalAddresses() async {
-    if (kIsWeb) {
-      return;
-    }
+    if (kIsWeb) return;
     try {
       final interfaces = await NetworkInterface.list(
         type: InternetAddressType.IPv4,
@@ -334,243 +512,243 @@ class LanSyncService extends ChangeNotifier {
       final addresses = <String>{};
       for (final interface in interfaces) {
         for (final address in interface.addresses) {
-          if (!address.isLoopback) {
-            addresses.add(address.address);
-          }
+          if (!address.isLoopback) addresses.add(address.address);
         }
       }
-      _localAddresses = addresses.toList()..sort();
-      notifyListeners();
+      final next = addresses.toList()..sort();
+      if (!listEquals(next, _localAddresses)) {
+        _localAddresses = next;
+        notifyListeners();
+      }
     } catch (e) {
-      _lastError = e.toString();
       _addLog('Failed to read IPs: $e');
-      notifyListeners();
     }
   }
 
-  Future<void> connectToHost(
-    String host, {
-    int port = tcpPort,
-  }) async {
-    if (kIsWeb) {
+  /// Manual connect (advanced). Only works while sharing is on; the peer
+  /// must still prove it belongs to this shop.
+  Future<void> connectToHost(String host, {int port = tcpPort}) async {
+    if (kIsWeb || host.trim().isEmpty) return;
+    if (!_running) {
+      _lastError = 'Turn on LAN sharing first.';
+      notifyListeners();
       return;
     }
-    if (host.trim().isEmpty) {
-      return;
-    }
-    await _ensureDeviceInfo();
+    final gen = _generation;
     try {
-      if (!_running) {
-        await start();
-      }
       final socket = await Socket.connect(
         host.trim(),
         port,
-        timeout: const Duration(seconds: 3),
+        timeout: _dialTimeout,
       );
+      if (gen != _generation) {
+        socket.destroy();
+        return;
+      }
       _handleLanSocket(socket, outbound: true);
     } catch (e) {
-      _lastError = e.toString();
-      _addLog('LAN connect failed to $host:$port: $e');
+      if (gen != _generation) return;
+      _lastError = 'Could not connect to ${host.trim()}:$port: $e';
+      _addLog('LAN connect failed to ${host.trim()}:$port: $e');
       notifyListeners();
     }
   }
 
-  Future<void> _bindDiscoverySocket() async {
-    final old = _discoverySocket;
-    _discoverySocket = null;
-    old?.close();
-    final socket = await _openDiscoverySocket();
+  /// Requests a (debounced) push to connected peers. Never starts the
+  /// service; while stopped this is a no-op.
+  void triggerSync({String reason = 'update'}) {
+    if (kIsWeb || !_running) return;
+    if (reason == 'lan_connected' || reason == 'manual') {
+      // A (re)connected peer may have missed any number of deltas — give it
+      // a full snapshot. "Sync now" does the same so a user who thinks
+      // something is missing gets everything.
+      _forceFullSync = true;
+    }
+    _syncRequestSeq++;
+    _pendingSync = true;
+    _scheduleFlush(_syncDebounce);
+  }
+
+  void _scheduleFlush(Duration delay) {
+    final gen = _generation;
+    _syncDebounceTimer?.cancel();
+    _syncDebounceTimer = Timer(delay, () {
+      if (gen == _generation) unawaited(_flushPendingSync());
+    });
+  }
+
+  // ---------------------------------------------------------------------
+  // Sockets
+  // ---------------------------------------------------------------------
+
+  void _attachServer(ServerSocket server, int gen) {
+    _server = server;
+    runZonedGuarded(() {
+      server.listen(
+        (socket) {
+          if (gen != _generation) {
+            socket.destroy();
+            return;
+          }
+          try {
+            _handleLanSocket(socket, outbound: false);
+          } catch (e) {
+            _addLog('LAN accept failed: $e');
+            socket.destroy();
+          }
+        },
+        onError: (Object error) {
+          _addLog('LAN server error: $error');
+          if (gen == _generation && _server == server) {
+            _scheduleServerRestart(gen);
+          }
+        },
+        onDone: () {
+          if (gen == _generation && _server == server) {
+            _scheduleServerRestart(gen);
+          }
+        },
+        cancelOnError: false,
+      );
+    }, (error, stack) {
+      _addLog('LAN server error: $error');
+      if (gen == _generation && _server == server) {
+        _scheduleServerRestart(gen);
+      }
+    });
+  }
+
+  void _attachDiscovery(RawDatagramSocket socket, int gen) {
     socket.broadcastEnabled = true;
     _discoverySocket = socket;
     socket.listen(
       _handleLanDatagram,
-      onError: (error) {
+      onError: (Object error) {
         _addLog('LAN discovery error: $error');
-        if (_running && _discoverySocket == socket) {
-          _scheduleDiscoveryRestart();
+        if (gen == _generation && _discoverySocket == socket) {
+          _scheduleDiscoveryRestart(gen);
         }
       },
       onDone: () {
-        if (_running && _discoverySocket == socket) {
-          _scheduleDiscoveryRestart();
+        if (gen == _generation && _discoverySocket == socket) {
+          _scheduleDiscoveryRestart(gen);
         }
       },
     );
   }
 
-  Future<void> _bindServerSocket() async {
-    final old = _server;
-    _server = null;
-    try {
-      await old?.close();
-    } catch (_) {
-      // Best-effort close of previous server socket.
-    }
-    final server = await ServerSocket.bind(
-      InternetAddress.anyIPv4,
-      tcpPort,
-      shared: true,
-    );
-    _server = server;
-    server.listen(
-      (socket) => _handleLanSocket(socket, outbound: false),
-      onError: (error) {
-        _addLog('LAN server error: $error');
-        if (_running && _server == server) _scheduleServerRestart();
-      },
-      onDone: () {
-        if (_running && _server == server) _scheduleServerRestart();
-      },
-    );
-  }
-
-  void _scheduleDiscoveryRestart() {
+  void _scheduleDiscoveryRestart(int gen) {
+    final port = _discoveryListenPort;
+    if (port == null) return;
     _discoveryRestartTimer?.cancel();
     _discoveryRestartTimer = Timer(const Duration(seconds: 3), () async {
-      if (!_running) return;
+      if (gen != _generation) return;
       try {
-        await _bindDiscoverySocket();
+        final socket = await _openDiscoverySocket(port);
+        if (gen != _generation) {
+          socket.close();
+          return;
+        }
+        _discoverySocket?.close();
+        _attachDiscovery(socket, gen);
         _addLog('LAN discovery socket recovered.');
       } catch (e) {
         _addLog('LAN discovery restart failed: $e');
-        if (_running) _scheduleDiscoveryRestart();
+        if (gen == _generation) _scheduleDiscoveryRestart(gen);
       }
     });
   }
 
-  void _scheduleServerRestart() {
+  void _scheduleServerRestart(int gen) {
     _serverRestartTimer?.cancel();
     _serverRestartTimer = Timer(const Duration(seconds: 3), () async {
-      if (!_running) return;
+      if (gen != _generation) return;
       try {
-        await _bindServerSocket();
+        final old = _server;
+        _server = null;
+        try {
+          await old?.close();
+        } catch (_) {}
+        final server = await ServerSocket.bind(
+          InternetAddress.anyIPv4,
+          _listenPort,
+          shared: true,
+        );
+        if (gen != _generation) {
+          await server.close();
+          return;
+        }
+        _attachServer(server, gen);
         _addLog('LAN server socket recovered.');
       } catch (e) {
         _addLog('LAN server restart failed: $e');
-        if (_running) _scheduleServerRestart();
+        if (gen == _generation) _scheduleServerRestart(gen);
       }
     });
   }
 
-  void _scheduleReconnect(String peerId) {
-    if (!_running || _connections.containsKey(peerId)) {
-      _clearReconnectState(peerId);
-      return;
+  Future<RawDatagramSocket> _openDiscoverySocket(int port) async {
+    try {
+      return await RawDatagramSocket.bind(
+        InternetAddress.anyIPv4,
+        port,
+        reuseAddress: true,
+        reusePort: true,
+      );
+    } catch (_) {
+      return RawDatagramSocket.bind(
+        InternetAddress.anyIPv4,
+        port,
+        reuseAddress: true,
+      );
     }
-    final attempt = _reconnectAttempts[peerId] ?? 0;
-    if (attempt >= _maxReconnectAttempts) {
-      _clearReconnectState(peerId);
-      return;
-    }
-    _reconnectTimers[peerId]?.cancel();
-    final seconds = (2 << attempt).clamp(2, 30);
-    _reconnectTimers[peerId] = Timer(Duration(seconds: seconds), () {
-      _reconnectTimers.remove(peerId);
-      _attemptReconnect(peerId);
-    });
   }
 
-  void _attemptReconnect(String peerId) {
-    if (!_running ||
-        _connections.containsKey(peerId) ||
-        _pendingConnections.contains(peerId)) {
-      _clearReconnectState(peerId);
-      return;
-    }
-    final peer = _peers[peerId];
-    if (peer == null) {
-      _clearReconnectState(peerId);
-      return;
-    }
-    _reconnectAttempts[peerId] = (_reconnectAttempts[peerId] ?? 0) + 1;
-    _pendingConnections.add(peerId);
-    unawaited(_connectToLanPeer(peer));
-  }
-
-  void _clearReconnectState(String peerId) {
-    _reconnectAttempts.remove(peerId);
-    _reconnectTimers.remove(peerId)?.cancel();
-  }
-
-  Future<void> triggerSync({String reason = 'update'}) async {
-    if (kIsWeb) {
-      return;
-    }
-    if (kDebugMode) {
-      debugPrint('LanSync: trigger sync ($reason)');
-    }
-    if (!_running) {
-      await start();
-    }
-    _addLog('Sync requested (${_formatReason(reason)}).');
-    if (reason == 'lan_connected') {
-      // A (re)connected peer may have missed any number of deltas — give it a
-      // full snapshot.
-      _forceFullSync = true;
-    }
-    _pendingSync = true;
-    _syncDebounceTimer?.cancel();
-    _syncDebounceTimer = Timer(_syncDebounce, _flushPendingSync);
-  }
+  // ---------------------------------------------------------------------
+  // Discovery
+  // ---------------------------------------------------------------------
 
   void _handleLanDatagram(RawSocketEvent event) {
-    if (event != RawSocketEvent.read) {
-      return;
-    }
-
+    if (event != RawSocketEvent.read) return;
     final socket = _discoverySocket;
-    if (socket == null) {
-      return;
-    }
+    if (socket == null) return;
 
     Datagram? datagram;
     while ((datagram = socket.receive()) != null) {
-      final message = utf8.decode(datagram!.data, allowMalformed: true);
+      if (!_running || _tag == null) continue;
       try {
-        final data = jsonDecode(message);
-        if (data is! Map<String, dynamic>) {
+        final data = jsonDecode(utf8.decode(datagram!.data));
+        if (data is! Map<String, dynamic> ||
+            data['type'] != 'lan_announce' ||
+            data['protocolVersion'] != protocolVersion ||
+            data['tag'] != _tag) {
           continue;
         }
-        if (data['type'] != 'lan_announce') {
-          continue;
-        }
-        final remoteVersion = data['protocolVersion'];
-        final remoteShopId = data['shopId'];
-        if (remoteVersion != protocolVersion ||
-            remoteShopId is! String ||
-            remoteShopId != _shopId) {
-          continue;
-        }
-
         final peerId = data['id'];
-        if (peerId is! String || peerId == _deviceId) {
+        if (peerId is! String ||
+            peerId.isEmpty ||
+            peerId.length > 128 ||
+            peerId == _deviceId) {
           continue;
         }
-
-        final peerName =
-            data['name'] is String ? data['name'] as String : peerId;
-        final port = data['port'] is int ? data['port'] as int : tcpPort;
-        final now = DateTime.now();
+        final name = data['name'];
         final peer = LanPeer(
           id: peerId,
-          name: peerName,
+          name: name is String && name.trim().isNotEmpty ? name.trim() : peerId,
           address: datagram.address,
-          port: port,
-          lastSeen: now,
+          port: _validPort(data['port']),
+          lastSeen: DateTime.now(),
         );
 
         final existing = _peers[peerId];
         _peers[peerId] = peer;
-
-        final changed = existing == null ||
+        _reconnectTargets[peerId] = peer;
+        if (existing == null ||
             existing.name != peer.name ||
             existing.address.address != peer.address.address ||
-            existing.port != peer.port;
-        if (changed) {
+            existing.port != peer.port) {
           notifyListeners();
         }
-
         _maybeConnectToLanPeer(peer);
       } catch (_) {
         // Ignore malformed LAN discovery packets.
@@ -580,20 +758,20 @@ class LanSyncService extends ChangeNotifier {
 
   void _sendLanAnnounce() {
     final socket = _discoverySocket;
-    if (socket == null) {
+    final port = _discoveryListenPort;
+    if (socket == null || port == null || _tag == null) {
+      _pruneLanPeers();
       return;
     }
 
-    final data = <String, dynamic>{
+    final bytes = utf8.encode(jsonEncode(<String, dynamic>{
       'type': 'lan_announce',
       'id': _deviceId,
       'name': _deviceName,
-      'port': tcpPort,
-      'timestamp': DateTime.now().millisecondsSinceEpoch,
+      'port': _listenPort,
       'protocolVersion': protocolVersion,
-      'shopId': _shopId,
-    };
-    final bytes = utf8.encode(jsonEncode(data));
+      'tag': _tag,
+    }));
 
     // Announce to the limited broadcast address AND to every local subnet's
     // directed-broadcast address. Mobile hotspots commonly drop limited
@@ -603,14 +781,11 @@ class LanSyncService extends ChangeNotifier {
     final targets = <String>{'255.255.255.255'};
     for (final address in _localAddresses) {
       final subnetBroadcast = _subnetBroadcastFor(address);
-      if (subnetBroadcast != null) {
-        targets.add(subnetBroadcast);
-      }
+      if (subnetBroadcast != null) targets.add(subnetBroadcast);
     }
-
     for (final target in targets) {
       try {
-        socket.send(bytes, InternetAddress(target), discoveryPort);
+        socket.send(bytes, InternetAddress(target), port);
       } catch (e) {
         _addLog('LAN announce failed to $target: $e');
       }
@@ -621,200 +796,409 @@ class LanSyncService extends ChangeNotifier {
 
   /// Derives the IPv4 /24 directed-broadcast address for [address]
   /// (e.g. 192.168.43.1 -> 192.168.43.255). Hotspots are effectively always
-  /// /24, and an extra datagram to a non-existent subnet is harmless, so this
-  /// best-effort derivation is safe.
+  /// /24, and an extra datagram to a non-existent subnet is harmless.
   String? _subnetBroadcastFor(String address) {
     final parts = address.split('.');
-    if (parts.length != 4) {
-      return null;
-    }
+    if (parts.length != 4) return null;
     for (final part in parts) {
       final value = int.tryParse(part);
-      if (value == null || value < 0 || value > 255) {
-        return null;
-      }
+      if (value == null || value < 0 || value > 255) return null;
     }
     return '${parts[0]}.${parts[1]}.${parts[2]}.255';
   }
 
   void _pruneLanPeers() {
-    if (_peers.isEmpty) {
-      return;
-    }
-
+    if (_peers.isEmpty && _reconnectTargets.isEmpty) return;
     final now = DateTime.now();
-    final stalePeers = _peers.entries
-        .where((entry) => now.difference(entry.value.lastSeen) > peerTimeout)
-        .map((entry) => entry.key)
-        .toList();
-
-    if (stalePeers.isEmpty) {
-      return;
-    }
-
-    for (final peerId in stalePeers) {
+    var removed = false;
+    for (final peerId in {..._peers.keys, ..._reconnectTargets.keys}) {
+      final lastSeen = (_peers[peerId] ?? _reconnectTargets[peerId])!.lastSeen;
+      if (now.difference(lastSeen) <= peerTimeout ||
+          _shouldKeepLanPeer(peerId)) {
+        continue;
+      }
       _peers.remove(peerId);
+      _reconnectTargets.remove(peerId);
+      _dialStates.remove(peerId);
+      removed = true;
     }
-    notifyListeners();
+    if (removed) notifyListeners();
+  }
+
+  bool _shouldKeepLanPeer(String peerId) {
+    if (_connections.containsKey(peerId) || _pendingDials.contains(peerId)) {
+      return true;
+    }
+    if (_handshaking.any((c) => c.targetsPeer(peerId))) return true;
+    final dial = _dialStates[peerId];
+    return dial != null &&
+        dial.reconnecting &&
+        dial.failures < _maxDialFailures;
+  }
+
+  void _touchPeer(String peerId) {
+    final now = DateTime.now();
+    final existing = _peers[peerId];
+    if (existing != null) _peers[peerId] = existing.copyWith(lastSeen: now);
+    final target = _reconnectTargets[peerId];
+    if (target != null) {
+      _reconnectTargets[peerId] = target.copyWith(lastSeen: now);
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // Dialing (per-peer exponential backoff)
+  // ---------------------------------------------------------------------
+
+  /// True when this device's id sorts first: its outgoing socket is the one
+  /// both sides keep when they dial each other at the same time.
+  bool _isPreferredDialer(String peerId) {
+    final id = _deviceId;
+    return id != null && id.compareTo(peerId) < 0;
   }
 
   void _maybeConnectToLanPeer(LanPeer peer) {
-    if (_connections.containsKey(peer.id) ||
-        _pendingConnections.contains(peer.id)) {
+    if (!_running ||
+        _connections.containsKey(peer.id) ||
+        _pendingDials.contains(peer.id) ||
+        _handshaking.any((c) => c.targetsPeer(peer.id))) {
       return;
     }
-
-    // Both peers attempt to connect. On mobile hotspots discovery and
-    // reachability are frequently one-directional (a client's UDP broadcast
-    // may never reach the hotspot host, or the host cannot dial back to the
-    // client), so letting only the lexicographically-smaller id initiate can
-    // deadlock and leave two devices "discovered but never connected" — which
-    // looks like sync silently not working. Duplicate sockets created when both
-    // sides dial are de-duplicated deterministically in _registerLanConnection
-    // (it keeps the smaller-id-outbound socket), so this converges to one
-    // connection even when only one direction actually gets through.
-    _pendingConnections.add(peer.id);
-    unawaited(_connectToLanPeer(peer));
-  }
-
-  bool _shouldInitiateLanConnection(String peerId) {
-    final id = _deviceId;
-    if (id == null) {
-      return false;
+    final now = DateTime.now();
+    var state = _dialStates[peer.id];
+    if (state == null) {
+      state = _DialState(
+        notBefore: _isPreferredDialer(peer.id) ? now : now.add(_dialYield),
+      );
+      _dialStates[peer.id] = state;
     }
-    return id.compareTo(peerId) < 0;
+    if (now.isBefore(state.notBefore)) return;
+    _pendingDials.add(peer.id);
+    unawaited(_dial(peer, _generation));
   }
 
-  Future<void> _connectToLanPeer(LanPeer peer) async {
+  Future<void> _dial(LanPeer peer, int gen) async {
     try {
       final socket = await Socket.connect(
         peer.address,
         peer.port,
-        timeout: const Duration(seconds: 3),
+        timeout: _dialTimeout,
       );
-      _handleLanSocket(socket, outbound: true);
+      if (gen != _generation) {
+        socket.destroy();
+        return;
+      }
+      _handleLanSocket(socket, outbound: true, expectedPeerId: peer.id);
     } catch (error) {
-      _addLog(
-        'LAN connect failed to ${peer.name} (${peer.address.address}:${peer.port}): $error',
-      );
+      if (gen != _generation) return;
+      final failures = _noteDialFailure(peer.id);
+      if (failures == 1 || failures % 4 == 0) {
+        _addLog(
+          'Could not reach ${peer.name} '
+          '(${peer.address.address}:${peer.port}): $error',
+        );
+      }
     } finally {
-      _pendingConnections.remove(peer.id);
+      if (gen == _generation) _pendingDials.remove(peer.id);
     }
   }
 
-  void _handleLanSocket(Socket socket, {required bool outbound}) {
-    socket.setOption(SocketOption.tcpNoDelay, true);
-    final connection = _LanConnection(socket: socket, outbound: outbound);
-    _handshakingConnections.add(connection);
+  int _noteDialFailure(String peerId) {
+    final state = _dialStates.putIfAbsent(
+      peerId,
+      () => _DialState(notBefore: DateTime.now()),
+    );
+    state.failures++;
+    final exponent = state.failures.clamp(1, 6);
+    final seconds = (1 << exponent).clamp(2, _maxDialBackoffSeconds);
+    state.notBefore = DateTime.now().add(Duration(seconds: seconds));
+    return state.failures;
+  }
+
+  // ---------------------------------------------------------------------
+  // Connections + handshake
+  // ---------------------------------------------------------------------
+
+  void _handleLanSocket(
+    Socket socket, {
+    required bool outbound,
+    String? expectedPeerId,
+  }) {
+    if (_key == null || _tag == null) {
+      socket.destroy();
+      return;
+    }
+    try {
+      socket.setOption(SocketOption.tcpNoDelay, true);
+    } catch (_) {}
+    final connection = _LanConnection(
+      socket: socket,
+      outbound: outbound,
+      expectedPeerId: expectedPeerId,
+      localNonce: ShopLanKeyService.newNonce(),
+    );
+    _handshaking.add(connection);
     connection.subscription = socket
         .cast<List<int>>()
+        .map((bytes) {
+          if (!connection.verified) {
+            connection.unverifiedBytes += bytes.length;
+            if (connection.unverifiedBytes > _maxHandshakeBytes) {
+              throw const FormatException('Handshake too large.');
+            }
+          }
+          return bytes;
+        })
         .transform(utf8.decoder)
         .transform(const LineSplitter())
         .listen(
           (line) => _onLanLine(connection, line),
-          onError: (error) => _removeLanConnection(connection, error: error),
+          onError: (Object error) =>
+              _removeLanConnection(connection, error: error),
           onDone: () => _removeLanConnection(connection),
           cancelOnError: true,
         );
 
-    _sendLanHello(connection);
-  }
+    final gen = _generation;
+    connection.handshakeTimer = Timer(_handshakeTimeout, () {
+      if (gen == _generation && !connection.verified) {
+        _removeLanConnection(connection, error: 'LAN handshake timed out.');
+      }
+    });
 
-  void _sendLanHello(_LanConnection connection) {
-    final data = <String, dynamic>{
+    connection.sendJson(jsonEncode(<String, dynamic>{
       'type': 'lan_hello',
       'id': _deviceId,
-      'name': _deviceName,
       'protocolVersion': protocolVersion,
-      'shopId': _shopId,
-    };
-    connection.sendJson(jsonEncode(data));
+      'tag': _tag,
+      'nonce': connection.localNonce,
+      'port': _listenPort,
+    }));
   }
 
   void _onLanLine(_LanConnection connection, String line) {
+    if (connection.isClosed) return;
     connection.touch();
 
+    if (!connection.verified) {
+      _onHandshakeLine(connection, line);
+      return;
+    }
+    if (line.length > _maxSealedLineChars) {
+      _rejectFrame(connection, 'Dropped a frame that exceeded size limits.');
+      return;
+    }
+    // Every frame after the handshake is sealed; open them strictly in
+    // arrival order (the counter must match).
+    connection.inbox.add(line);
+    if (!connection.draining) unawaited(_drainInbox(connection));
+  }
+
+  /// Opens queued frames in order: small ones inline, runs of large ones
+  /// (snapshot chunks) in one background isolate per batch.
+  Future<void> _drainInbox(_LanConnection connection) async {
+    final keys = connection.keys;
+    if (keys == null) return;
+    connection.draining = true;
+    try {
+      while (connection.inbox.isNotEmpty && !connection.isClosed) {
+        if (connection.inbox.first.length <= _inlineCryptoMaxChars) {
+          final line = connection.inbox.removeFirst();
+          final String plain;
+          try {
+            plain = LanFrameCipher.open(
+                keys.receive, connection.receiveCounter, line);
+          } on LanFrameException catch (e) {
+            _rejectFrame(connection, e.message);
+            return;
+          }
+          connection.receiveCounter++;
+          _onVerifiedLine(connection, plain);
+          continue;
+        }
+        final batch = <String>[];
+        var chars = 0;
+        while (connection.inbox.isNotEmpty &&
+            connection.inbox.first.length > _inlineCryptoMaxChars &&
+            batch.length < _openBatchMaxFrames &&
+            chars < _openBatchMaxChars) {
+          final line = connection.inbox.removeFirst();
+          batch.add(line);
+          chars += line.length;
+        }
+        final first = connection.receiveCounter;
+        connection.receiveCounter += batch.length;
+        final opened = await compute(
+          LanFrameCipher.openBatch,
+          LanOpenRequest(key: keys.receive, firstCounter: first, lines: batch),
+        );
+        if (connection.isClosed) return;
+        for (final plain in opened.lines) {
+          _onVerifiedLine(connection, plain);
+        }
+        if (opened.error != null) {
+          _rejectFrame(connection, opened.error!);
+          return;
+        }
+      }
+    } catch (e) {
+      _rejectFrame(connection, 'Dropped an unreadable frame: $e');
+    } finally {
+      connection.draining = false;
+    }
+  }
+
+  void _rejectFrame(_LanConnection connection, String message) {
+    final name = connection.peerName ?? connection.peerId;
+    _addLog(
+      '$message Disconnected.',
+      deviceId: connection.peerId,
+      deviceName: name,
+    );
+    _removeLanConnection(connection);
+  }
+
+  /// One authenticated plaintext frame from a verified peer.
+  void _onVerifiedLine(_LanConnection connection, String line) {
+    if (connection.isClosed) return;
     // Large frames are always sync payloads/chunks — never decode them here:
     // this callback runs on the UI isolate for every received line.
     if (line.length > _inlineParseMaxChars) {
-      if (connection.peerId != null) {
-        unawaited(
-          _handleIncomingPayload(
-            line,
-            fallbackSourceId: connection.peerId,
-            fallbackSourceName: connection.peerName,
-          ),
-        );
-      }
+      unawaited(_handleIncomingPayload(line, connection));
       return;
     }
 
+    final Object? data;
     try {
-      final data = jsonDecode(line);
-      if (data is! Map<String, dynamic>) {
-        return;
-      }
+      data = jsonDecode(line);
+    } catch (_) {
+      return;
+    }
+    if (data is! Map<String, dynamic>) return;
 
-      final type = data['type'];
-      if (type == 'lan_hello') {
-        final peerId = data['id'];
-        final peerName = data['name'];
-        final peerShopId = data['shopId'];
-        final peerVersion = data['protocolVersion'];
-        if (peerVersion != protocolVersion ||
-            peerShopId is! String ||
-            peerShopId != _shopId) {
-          _addLog('Ignored peer outside this approved shop.');
-          _handshakingConnections.remove(connection);
-          unawaited(connection.close());
+    switch (data['type']) {
+      case 'lan_ping':
+        _touchPeer(connection.peerId!);
+        connection.sendJson(jsonEncode({
+          'type': 'lan_pong',
+          'id': _deviceId,
+          'timestamp': DateTime.now().millisecondsSinceEpoch,
+        }));
+        return;
+      case 'lan_pong':
+        _touchPeer(connection.peerId!);
+        return;
+      case 'lan_identity':
+        final name = data['name'];
+        if (name is String && name.trim().isNotEmpty) {
+          _renamePeer(connection, name.trim());
+        }
+        return;
+      case 'lan_hello':
+      case 'lan_proof':
+        return;
+      default:
+        unawaited(_handleIncomingPayload(line, connection));
+    }
+  }
+
+  void _onHandshakeLine(_LanConnection connection, String line) {
+    Map<String, dynamic>? data;
+    try {
+      final decoded = jsonDecode(line);
+      if (decoded is Map<String, dynamic>) data = decoded;
+    } catch (_) {}
+    final key = _key;
+    final deviceId = _deviceId;
+    if (data == null || key == null || deviceId == null) {
+      _rejectHandshake(connection, 'Dropped data from an unverified device.');
+      return;
+    }
+
+    switch (data['type']) {
+      case 'lan_hello':
+        if (connection.peerNonce != null) return;
+        final id = data['id'];
+        final nonce = data['nonce'];
+        if (data['tag'] == _tag && data['protocolVersion'] != protocolVersion) {
+          _rejectHandshake(
+            connection,
+            'Ignored a shop device running a different app version. '
+            'Update the app on every phone.',
+          );
           return;
         }
-        if (peerId is String) {
-          _registerLanConnection(
+        if (data['protocolVersion'] != protocolVersion ||
+            data['tag'] != _tag ||
+            id is! String ||
+            id.trim().isEmpty ||
+            id.length > 128 ||
+            nonce is! String ||
+            nonce.isEmpty ||
+            nonce.length > 128) {
+          _rejectHandshake(
             connection,
-            peerId: peerId,
-            peerName: peerName is String ? peerName : peerId,
+            'Ignored a device that is not part of this shop.',
           );
+          return;
         }
+        if (id == deviceId) {
+          // Our own socket (e.g. a redial to our own address).
+          _rejectHandshake(connection, null);
+          return;
+        }
+        connection.claimedPeerId = id;
+        connection.peerNonce = nonce;
+        connection.peerListenPort = _validPort(data['port']);
+        connection.sendJson(jsonEncode(<String, dynamic>{
+          'type': 'lan_proof',
+          'id': deviceId,
+          'name': _deviceName,
+          'proof': ShopLanKeyService.proofFor(key, nonce, deviceId),
+        }));
         return;
-      }
-
-      if (type == 'lan_ping') {
-        connection.sendJson(
-          jsonEncode({
-            'type': 'lan_pong',
-            'id': _deviceId,
-            'name': _deviceName,
-            'timestamp': DateTime.now().millisecondsSinceEpoch,
-          }),
+      case 'lan_proof':
+        final claimed = connection.claimedPeerId;
+        final proof = data['proof'];
+        if (claimed == null ||
+            data['id'] != claimed ||
+            proof is! String ||
+            !_constantTimeEquals(
+              proof,
+              ShopLanKeyService.proofFor(key, connection.localNonce, claimed),
+            )) {
+          _rejectHandshake(
+            connection,
+            'Rejected a device that could not prove it belongs to this shop.',
+          );
+          return;
+        }
+        // Seal everything from here on with keys bound to this handshake
+        // (both nonces + both ids), so a relaying device cannot read or
+        // inject frames.
+        connection.keys = LanFrameCipher.deriveKeys(
+          shopKey: key,
+          localId: deviceId,
+          localNonce: connection.localNonce,
+          peerId: claimed,
+          peerNonce: connection.peerNonce!,
+        );
+        final name = data['name'];
+        _registerLanConnection(
+          connection,
+          peerId: claimed,
+          peerName:
+              name is String && name.trim().isNotEmpty ? name.trim() : claimed,
         );
         return;
-      }
-
-      if (type == 'lan_pong') {
-        return;
-      }
-
-      if (connection.peerId != null) {
-        unawaited(
-          _handleIncomingPayload(
-            line,
-            fallbackSourceId: connection.peerId,
-            fallbackSourceName: connection.peerName,
-          ),
-        );
-      }
-    } catch (_) {
-      if (connection.peerId != null) {
-        unawaited(
-          _handleIncomingPayload(
-            line,
-            fallbackSourceId: connection.peerId,
-            fallbackSourceName: connection.peerName,
-          ),
-        );
-      }
+      default:
+        _rejectHandshake(connection, 'Dropped data from an unverified device.');
     }
+  }
+
+  void _rejectHandshake(_LanConnection connection, String? message) {
+    if (message != null) _addLog(message);
+    _removeLanConnection(connection);
   }
 
   void _registerLanConnection(
@@ -822,71 +1206,81 @@ class LanSyncService extends ChangeNotifier {
     required String peerId,
     required String peerName,
   }) {
-    if (peerId == _deviceId) {
-      _handshakingConnections.remove(connection);
-      unawaited(connection.close());
-      return;
-    }
-
+    connection.handshakeTimer?.cancel();
     final existing = _connections[peerId];
     if (existing != null && existing != connection) {
-      final preferOutbound = _shouldInitiateLanConnection(peerId);
-      final keepNew =
-          preferOutbound ? connection.outbound : !connection.outbound;
+      // Both sides dialed. Keep the socket opened by the lower device id
+      // (each side applies the same rule, so both keep the same socket).
+      final keepNew = _isPreferredDialer(peerId)
+          ? connection.outbound
+          : !connection.outbound;
       if (!keepNew) {
-        _handshakingConnections.remove(connection);
+        _handshaking.remove(connection);
+        connection.removed = true;
         unawaited(connection.close());
         return;
       }
+      existing.removed = true;
       unawaited(existing.close());
     }
 
     connection.peerId = peerId;
     connection.peerName = peerName;
-    connection.markHandshakeComplete();
-    _handshakingConnections.remove(connection);
+    connection.verified = true;
+    _handshaking.remove(connection);
     _connections[peerId] = connection;
-    _pendingConnections.remove(peerId);
+    _pendingDials.remove(peerId);
+    _dialStates.remove(peerId);
 
-    final remoteAddress = connection.socket.remoteAddress;
-    _peers[peerId] = LanPeer(
+    final known = _peers[peerId] ?? _reconnectTargets[peerId];
+    final peer = LanPeer(
       id: peerId,
       name: peerName,
-      address: remoteAddress,
-      port: connection.socket.remotePort,
+      address: connection.outbound
+          ? connection.socket.remoteAddress
+          : (known?.address ?? connection.socket.remoteAddress),
+      port: connection.peerListenPort ?? tcpPort,
       lastSeen: DateTime.now(),
     );
+    _peers[peerId] = peer;
+    _reconnectTargets[peerId] = peer;
+    _lastError = null;
 
-    _clearReconnectState(peerId);
-    _addLog(
-      'LAN connected.',
-      deviceId: peerId,
-      deviceName: peerName,
-    );
-    if (!_connectionEventController.isClosed) {
-      _connectionEventController.add(LanConnectionEvent(
-        type: LanConnectionEventType.connected,
-        peerId: peerId,
-        peerName: peerName,
-      ));
+    if (existing == null) {
+      _addLog('LAN connected.', deviceId: peerId, deviceName: peerName);
+      if (!_connectionEventController.isClosed) {
+        _connectionEventController.add(LanConnectionEvent(
+          type: LanConnectionEventType.connected,
+          peerId: peerId,
+          peerName: peerName,
+        ));
+      }
     }
     notifyListeners();
+    triggerSync(reason: 'lan_connected');
+  }
 
-    unawaited(triggerSync(reason: 'lan_connected'));
+  void _renamePeer(_LanConnection connection, String name) {
+    final peerId = connection.peerId!;
+    connection.peerName = name;
+    final peer = _peers[peerId];
+    if (peer != null) _peers[peerId] = peer.copyWith(name: name);
+    final target = _reconnectTargets[peerId];
+    if (target != null) _reconnectTargets[peerId] = target.copyWith(name: name);
+    notifyListeners();
   }
 
   void _removeLanConnection(_LanConnection connection, {Object? error}) {
-    final peerId = connection.peerId;
-    _handshakingConnections.remove(connection);
+    if (connection.removed) return;
+    connection.removed = true;
+    connection.handshakeTimer?.cancel();
+    _handshaking.remove(connection);
 
+    final peerId = connection.peerId;
     if (peerId != null && _connections[peerId] == connection) {
       _connections.remove(peerId);
       final name = connection.peerName ?? peerId;
-      _addLog(
-        'LAN disconnected.',
-        deviceId: peerId,
-        deviceName: name,
-      );
+      _addLog('LAN disconnected.', deviceId: peerId, deviceName: name);
       if (!_connectionEventController.isClosed) {
         _connectionEventController.add(LanConnectionEvent(
           type: LanConnectionEventType.disconnected,
@@ -894,114 +1288,119 @@ class LanSyncService extends ChangeNotifier {
           peerName: name,
         ));
       }
-      _scheduleReconnect(peerId);
+      if (_running) {
+        final delay = _isPreferredDialer(peerId)
+            ? _reconnectDelay
+            : _reconnectDelay + _dialYield;
+        _dialStates[peerId] = _DialState(
+          notBefore: DateTime.now().add(delay),
+          reconnecting: true,
+        );
+      }
+    } else if (!connection.verified && connection.outbound && _running) {
+      final target = connection.expectedPeerId ?? connection.claimedPeerId;
+      if (target != null) _noteDialFailure(target);
     }
 
-    if (error != null) {
-      _addLog('LAN socket error: $error');
-    }
-
+    if (error != null) _addLog('LAN socket error: $error');
     notifyListeners();
     unawaited(connection.close());
   }
 
+  // ---------------------------------------------------------------------
+  // Inbound data (verified peers only)
+  // ---------------------------------------------------------------------
+
   Future<void> _handleIncomingPayload(
-    String payload, {
-    String? fallbackSourceId,
-    String? fallbackSourceName,
-  }) async {
-    if (payload.isEmpty) {
-      return;
-    }
+    String payload,
+    _LanConnection connection,
+  ) async {
+    final sourceId = connection.peerId;
+    final sourceName = connection.peerName;
+    try {
+      if (payload.isEmpty) return;
 
-    // Cheap size guard: a string's UTF-8 size is always >= its char count, so
-    // this only lets through payloads within ~1 frame of the limit without
-    // paying a full UTF-8 encode of a multi-megabyte string just to measure.
-    if (payload.length > _maxPayloadBytes) {
-      _addLog('Dropped incoming frame that exceeded transport size limits.');
-      return;
-    }
+      // Cheap size guard: a string's UTF-8 size is always >= its char count,
+      // so this only lets through payloads within ~1 frame of the limit
+      // without paying a full UTF-8 encode just to measure.
+      if (payload.length > _maxPayloadBytes) {
+        _addLog('Dropped incoming frame that exceeded transport size limits.');
+        return;
+      }
 
-    await _ensureDeviceInfo();
-    // Chunk envelopes are bounded (~a few hundred KB) and cheap to decode, so
-    // they parse inline — spawning an isolate per chunk thrashes low-RAM
-    // phones when a big snapshot arrives as dozens of chunks. Only large
-    // non-chunk payloads (assembled or single-frame sync data) pay for an
-    // isolate.
-    final inlineParse = payload.length <= _inlineParseMaxChars ||
-        _looksLikeChunkFrame(payload);
-    final parsed = inlineParse
-        ? SyncFrameCodec.parseInbound(payload)
-        : await compute(SyncFrameCodec.parseInbound, payload);
+      // Chunk envelopes are bounded (~a few hundred KB) and cheap to decode,
+      // so they parse inline — spawning an isolate per chunk thrashes
+      // low-RAM phones when a big snapshot arrives as dozens of chunks. Only
+      // large non-chunk payloads (assembled or single-frame sync data) pay
+      // for an isolate.
+      final inlineParse = payload.length <= _inlineParseMaxChars ||
+          _looksLikeChunkFrame(payload);
+      final parsed = inlineParse
+          ? SyncFrameCodec.parseInbound(payload)
+          : await _parseInboundIsolated(payload);
 
-    if (parsed.chunkEnvelope != null) {
-      await _handleIncomingChunk(
-        parsed.chunkEnvelope!,
-        fallbackSourceId: fallbackSourceId,
-        fallbackSourceName: fallbackSourceName,
+      if (parsed.chunkEnvelope != null) {
+        await _handleIncomingChunk(
+          parsed.chunkEnvelope!,
+          sourceId: sourceId,
+          sourceName: sourceName,
+        );
+        return;
+      }
+
+      await _handleParsedSync(
+        parsed,
+        sourceId: sourceId,
+        sourceName: sourceName,
       );
-      return;
+    } catch (e, st) {
+      _addLog('Dropped incoming LAN payload: $e');
+      debugPrint('LanSync: inbound payload failed: $e\n$st');
     }
-
-    await _handleParsedSync(
-      parsed,
-      fallbackSourceId: fallbackSourceId,
-      fallbackSourceName: fallbackSourceName,
-    );
   }
 
   Future<void> _handleParsedSync(
     InboundParseResult parsed, {
-    String? fallbackSourceId,
-    String? fallbackSourceName,
+    String? sourceId,
+    String? sourceName,
   }) async {
     final syncData = parsed.syncData;
-    if (syncData == null) {
-      return;
-    }
+    if (syncData == null) return;
 
-    final fromId = parsed.fromId ?? fallbackSourceId ?? syncData.deviceId;
-    if (fromId == _deviceId || syncData.deviceId == _deviceId) {
-      return;
-    }
+    // Attribute to the verified connection, not to what the frame claims.
+    final fromId = sourceId ?? parsed.fromId ?? syncData.deviceId;
+    if (fromId == _deviceId || syncData.deviceId == _deviceId) return;
 
     final messageKey = parsed.messageKey;
-    if (messageKey != null && _messageCache.isDuplicate(messageKey)) {
-      return;
-    }
     if (messageKey != null) {
+      if (_messageCache.isDuplicate(messageKey)) return;
       _messageCache.remember(messageKey);
     }
 
-    final sourceName = _resolveSourceDeviceName(
+    final name = _resolveSourceDeviceName(
       deviceId: fromId,
-      providedName: parsed.fromName ?? fallbackSourceName,
+      providedName: sourceName ?? parsed.fromName,
     );
     _addLog(
       'Received sync data (${_formatSyncDataSummary(syncData)}).',
       deviceId: fromId,
-      deviceName: sourceName,
+      deviceName: name,
     );
-    await _queueImport(
-      syncData,
-      sourceDeviceId: fromId,
-      sourceDeviceName: sourceName,
-    );
+    await _queueImport(syncData,
+        sourceDeviceId: fromId, sourceDeviceName: name);
   }
 
   Future<void> _handleIncomingChunk(
     Map<String, dynamic> chunkEnvelope, {
-    String? fallbackSourceId,
-    String? fallbackSourceName,
+    String? sourceId,
+    String? sourceName,
   }) async {
-    final fromId = chunkEnvelope['fromId']?.toString() ?? fallbackSourceId;
-    if (fromId != null && fromId == _deviceId) {
-      return;
-    }
+    final fromId = sourceId ?? chunkEnvelope['fromId']?.toString();
+    if (fromId != null && fromId == _deviceId) return;
 
-    final sourceName = _resolveSourceDeviceName(
+    final name = _resolveSourceDeviceName(
       deviceId: fromId,
-      providedName: chunkEnvelope['fromName']?.toString() ?? fallbackSourceName,
+      providedName: sourceName ?? chunkEnvelope['fromName']?.toString(),
     );
 
     final messageId = chunkEnvelope['messageId']?.toString().trim();
@@ -1009,7 +1408,7 @@ class LanSyncService extends ChangeNotifier {
       _addLog(
         'Dropped sync chunk missing message id.',
         deviceId: fromId,
-        deviceName: sourceName,
+        deviceName: name,
       );
       return;
     }
@@ -1018,133 +1417,24 @@ class LanSyncService extends ChangeNotifier {
       messageId: messageId,
       payload: messageId,
     );
-    if (_messageCache.isDuplicate(messageKey)) {
-      return;
-    }
+    if (_messageCache.isDuplicate(messageKey)) return;
 
     final assembly = _chunkAssembler.addEnvelope(chunkEnvelope);
     if (assembly.hasError) {
       _addLog(
         'Dropped sync chunk: ${assembly.error}',
         deviceId: fromId,
-        deviceName: sourceName,
+        deviceName: name,
       );
       return;
     }
-    if (!assembly.isComplete || assembly.payload == null) {
-      return;
-    }
+    if (!assembly.isComplete || assembly.payload == null) return;
 
     // The assembled payload is the full multi-megabyte sync message — parse
-    // it in a background isolate.
-    final parsed = await compute(SyncFrameCodec.parseInbound, assembly.payload!);
-    await _handleParsedSync(
-      parsed,
-      fallbackSourceId: fromId,
-      fallbackSourceName: sourceName,
-    );
-  }
-
-  Future<bool> _sendSyncData() async {
-    if (_sending) {
-      return false;
-    }
-    if (_connections.isEmpty) {
-      return false;
-    }
-
-    _sending = true;
-    try {
-      await _ensureDeviceInfo();
-      // Delta by default: one sale puts a few KB on the wire instead of the
-      // full dataset, which is what keeps sync realtime on slow hotspot Wi-Fi.
-      // Fulls go out on peer connect and every _fullSnapshotInterval.
-      final exportStartedAt = DateTime.now();
-      final since = _lastSentAt?.subtract(_deltaGrace);
-      final sendFull = _forceFullSync ||
-          since == null ||
-          _lastFullSentAt == null ||
-          exportStartedAt.difference(_lastFullSentAt!) >=
-              _fullSnapshotInterval;
-      final data = sendFull
-          ? await _syncService.exportAllData()
-          : await _syncService.exportChangedSince(since);
-      final tombstoneCount = _tombstoneCountOf(data);
-      if (data.isEmpty &&
-          (sendFull || tombstoneCount == _lastSentTombstoneCount)) {
-        // Nothing new to share (an item-less delta still goes out when the
-        // tombstone total moved, so deletions propagate immediately).
-        return true;
-      }
-
-      final messageId = SyncMessageUtils.nextMessageId(data.deviceId);
-      // Encoding + chunking the full dataset can take hundreds of
-      // milliseconds; run it in a background isolate so the UI never skips a
-      // frame while syncing.
-      final result = await compute(
-        SyncFrameCodec.buildOutboundFrames,
-        OutboundFrameRequest(
-          data: data,
-          messageId: messageId,
-          fromName: _deviceName ?? 'Device',
-          sentAtIso: DateTime.now().toIso8601String(),
-          maxFrameBytes: _maxPayloadBytes,
-          maxTotalBytes: _maxSyncPayloadBytes,
-          chunkRawBytes: SyncMessageUtils.chunkRawBytes,
-        ),
-      );
-
-      if (result.error != null) {
-        _lastError = result.error;
-        _addLog(_lastError!);
-        notifyListeners();
-        return false;
-      }
-
-      final delivered = _sendFrameBatch(
-        result.frames,
-        failureError: result.chunkCount > 1
-            ? 'Failed to send sync payload chunk.'
-            : 'Failed to send sync payload.',
-      );
-
-      if (delivered == 0) {
-        _addLog('No active peers were available to receive sync payload.');
-        return false;
-      }
-
-      _messageCache.remember(
-        SyncMessageUtils.buildMessageKey(
-          messageId: messageId,
-          payload: messageId,
-        ),
-      );
-      _lastSentAt = exportStartedAt;
-      if (sendFull) {
-        _lastFullSentAt = exportStartedAt;
-        _forceFullSync = false;
-      }
-      _lastSentTombstoneCount = tombstoneCount;
-      final summary = _formatSyncDataSummary(data);
-      final kind = sendFull ? 'full' : 'delta';
-      if (result.chunkCount == 1) {
-        _addLog(
-          'Shared $kind sync data ($summary) to $delivered peer(s).',
-        );
-      } else {
-        _addLog(
-          'Shared $kind sync data ($summary, ${result.chunkCount} chunks) to $delivered peer(s).',
-        );
-      }
-      return true;
-    } catch (e) {
-      _lastError = e.toString();
-      _addLog('Send failed: $e');
-      notifyListeners();
-      return false;
-    } finally {
-      _sending = false;
-    }
+    // it in a background isolate, serialized so overlapping snapshots cannot
+    // spawn concurrent isolates.
+    final parsed = await _parseInboundIsolated(assembly.payload!);
+    await _handleParsedSync(parsed, sourceId: fromId, sourceName: name);
   }
 
   /// Our chunk frames always serialize `type` as the first key, so this cheap
@@ -1152,6 +1442,238 @@ class LanSyncService extends ChangeNotifier {
   /// fails the check merely falls back to the isolate path.
   static bool _looksLikeChunkFrame(String payload) =>
       payload.startsWith('{"type":"${SyncMessageUtils.syncChunkType}"');
+
+  Future<InboundParseResult> _parseInboundIsolated(String payload) {
+    final done = Completer<InboundParseResult>();
+    _inboundComputeQueue = _inboundComputeQueue.then((_) async {
+      try {
+        done.complete(await compute(SyncFrameCodec.parseInbound, payload));
+      } catch (e, st) {
+        done.completeError(e, st);
+      }
+    }).catchError((_) {});
+    return done.future;
+  }
+
+  Future<void> _queueImport(
+    SyncData data, {
+    String? sourceDeviceId,
+    String? sourceDeviceName,
+  }) async {
+    // Tombstone- or settings-only deltas still carry changes.
+    if (!data.hasContent) return;
+    _importQueue = _importQueue.then((_) async {
+      try {
+        final result = await _syncService.importData(
+          data,
+          strategy: SyncStrategy.merge,
+        );
+        if (result.success && result.changed) {
+          // Relay what peers sent to the cloud (no-op unless cloud sync
+          // runs). Records older than the push watermark are queued by
+          // SyncService.pendingCloudRelay.
+          unawaited(CloudSyncService().triggerSync(reason: 'lan_import'));
+        }
+        _addLog(
+          result.success
+              ? 'Applied sync data (${_formatImportSummary(result)}).'
+              : 'Import failed: ${result.message}',
+          deviceId: sourceDeviceId ?? data.deviceId,
+          deviceName: sourceDeviceName,
+        );
+      } catch (e) {
+        _addLog(
+          'Import failed: $e',
+          deviceId: sourceDeviceId ?? data.deviceId,
+          deviceName: sourceDeviceName,
+        );
+      }
+    });
+    return _importQueue;
+  }
+
+  // ---------------------------------------------------------------------
+  // Outbound data
+  // ---------------------------------------------------------------------
+
+  Future<void> _flushPendingSync() async {
+    if (!_running || !_pendingSync) return;
+    // No peers: keep the request pending. A peer that connects gets a full
+    // snapshot anyway.
+    if (!isConnected || _sending) return;
+
+    final now = DateTime.now();
+    final last = _lastSyncAt;
+    if (last != null && now.difference(last) < _minSyncInterval) {
+      _scheduleFlush(_minSyncInterval - now.difference(last));
+      return;
+    }
+
+    final gen = _generation;
+    final requestSeq = _syncRequestSeq;
+    final sent = await _sendSyncData(gen);
+    if (gen != _generation) return;
+    if (sent) {
+      _lastSyncAt = DateTime.now();
+      _retryAttempts = 0;
+      _retryTimer?.cancel();
+      _retryTimer = null;
+      if (_syncRequestSeq == requestSeq) {
+        _pendingSync = false;
+      } else {
+        // More changes (or a new peer) arrived while sending.
+        _scheduleFlush(_syncDebounce);
+      }
+      return;
+    }
+    _scheduleSyncRetry();
+  }
+
+  void _scheduleSyncRetry() {
+    if (!_running || !_pendingSync) return;
+    if (_retryAttempts >= _maxSyncRetryAttempts) {
+      // The health check retries every few seconds while something is
+      // pending; stop the fast retry loop.
+      _addLog('Sync retry paused after $_maxSyncRetryAttempts attempts.');
+      _retryAttempts = 0;
+      _retryTimer?.cancel();
+      _retryTimer = null;
+      return;
+    }
+    _retryAttempts += 1;
+    final seconds = (1 << (_retryAttempts - 1)).clamp(1, 30);
+    final gen = _generation;
+    _retryTimer?.cancel();
+    _retryTimer = Timer(Duration(seconds: seconds), () {
+      if (gen != _generation) return;
+      _retryTimer = null;
+      unawaited(_flushPendingSync());
+    });
+    _addLog('Retrying sync in ${seconds}s.');
+  }
+
+  Future<bool> _sendSyncData(int gen) async {
+    if (_sending || _connections.isEmpty) return false;
+    _sending = true;
+    try {
+      await _ensureDeviceInfo();
+      // Delta by default: one sale puts a few KB on the wire instead of the
+      // full dataset, which is what keeps sync realtime on slow hotspot
+      // Wi-Fi. Fulls go out on peer connect and every _fullSnapshotInterval.
+      final exportStartedAt = DateTime.now();
+      final since = _lastSentAt?.subtract(_deltaGrace);
+      final lastFull = _lastFullSentAt;
+      final sendFull = _forceFullSync ||
+          since == null ||
+          lastFull == null ||
+          exportStartedAt.difference(lastFull) >= _fullSnapshotInterval;
+      final exported = sendFull
+          ? await _syncService.exportAllData()
+          : await _syncService.exportChangedSince(since);
+      if (gen != _generation) return false;
+      // Always stamp the LAN install id as the origin so peers never
+      // mistake our data for their own.
+      final data = exported.copyWith(deviceId: deviceId);
+      final tombstoneCount = _tombstoneCountOf(data);
+      final settingsMs =
+          data.shopAppSettings?.updatedAt.millisecondsSinceEpoch ?? 0;
+      // Settings ride with every export; they are news for a full snapshot
+      // (a new peer) or when edited since the last send.
+      final settingsNews = data.shopAppSettings != null &&
+          (sendFull || settingsMs > _lastSentSettingsMs);
+      if (data.isEmpty &&
+          !settingsNews &&
+          (sendFull || tombstoneCount == _lastSentTombstoneCount)) {
+        // Nothing new to share (an item-less delta still goes out when the
+        // tombstone total moved, so deletions propagate immediately).
+        _markSent(exportStartedAt,
+            full: sendFull, tombstones: tombstoneCount, settingsMs: settingsMs);
+        return true;
+      }
+
+      final messageId = SyncMessageUtils.nextMessageId(deviceId);
+      // Encoding + chunking the full dataset can take hundreds of
+      // milliseconds; run it in a background isolate so the UI never skips
+      // a frame while syncing.
+      final result = await compute(
+        SyncFrameCodec.buildOutboundFrames,
+        OutboundFrameRequest(
+          data: data,
+          messageId: messageId,
+          fromName: deviceName,
+          sentAtIso: DateTime.now().toIso8601String(),
+          maxFrameBytes: _maxPayloadBytes,
+          maxTotalBytes: _maxSyncPayloadBytes,
+          chunkRawBytes: SyncMessageUtils.chunkRawBytes,
+        ),
+      );
+      if (gen != _generation) return false;
+
+      if (result.error != null) {
+        // Never retry the same unsendable payload forever: count it as
+        // handled so the next attempt is a (small) delta.
+        _lastError = result.error;
+        _addLog(result.error!);
+        _markSent(exportStartedAt,
+            full: sendFull, tombstones: tombstoneCount, settingsMs: settingsMs);
+        return true;
+      }
+      if (result.skippedItems > 0) {
+        _addLog(
+          'Skipped ${result.skippedItems} record(s) too large to share '
+          'over LAN.',
+        );
+      }
+
+      final delivered = await _sendFrameBatch(result.frames);
+      if (gen != _generation) return false;
+      if (delivered == 0) {
+        _addLog('No connected device received the sync data.');
+        return false;
+      }
+
+      for (final id in result.messageIds) {
+        _messageCache.remember(
+          SyncMessageUtils.buildMessageKey(messageId: id, payload: id),
+        );
+      }
+      _markSent(exportStartedAt,
+          full: sendFull, tombstones: tombstoneCount, settingsMs: settingsMs);
+      _lastError = null;
+      final details = [
+        _formatSyncDataSummary(data),
+        if (result.partCount > 1) '${result.partCount} parts',
+        if (result.chunkCount > result.partCount) '${result.chunkCount} frames',
+      ].join(', ');
+      _addLog(
+        'Shared ${sendFull ? 'full' : 'delta'} sync data ($details) to '
+        '$delivered device(s).',
+      );
+      return true;
+    } catch (e) {
+      if (gen != _generation) return false;
+      _lastError = 'Send failed: $e';
+      _addLog('Send failed: $e');
+      return false;
+    } finally {
+      if (gen == _generation) _sending = false;
+    }
+  }
+
+  void _markSent(
+    DateTime exportStartedAt, {
+    required bool full,
+    required int tombstones,
+    required int settingsMs,
+  }) {
+    _lastSentAt = exportStartedAt;
+    if (full) {
+      _lastFullSentAt = exportStartedAt;
+      _forceFullSync = false;
+    }
+    _lastSentTombstoneCount = tombstones;
+    if (settingsMs > _lastSentSettingsMs) _lastSentSettingsMs = settingsMs;
+  }
 
   int _tombstoneCountOf(SyncData data) {
     return data.deletedProductIds.length +
@@ -1164,189 +1686,59 @@ class LanSyncService extends ChangeNotifier {
         data.deletedSaleIds.length;
   }
 
-  int _sendFrameBatch(
-    List<Uint8List> frames, {
-    required String failureError,
-  }) {
-    if (frames.isEmpty) {
-      return 0;
+  /// Seals [frames] for every connected peer (in a background isolate when
+  /// large) and writes them. Returns how many peers got them.
+  Future<int> _sendFrameBatch(List<Uint8List> frames) async {
+    if (frames.isEmpty) return 0;
+    var bytes = 0;
+    for (final frame in frames) {
+      bytes += frame.length;
     }
-
+    final inBackground = bytes > _inlineCryptoMaxBytes;
+    final targets = _connections.values.toList();
+    final sent = await Future.wait([
+      for (final connection in targets)
+        connection.sendFrames(frames, inBackground: inBackground),
+    ]);
     var delivered = 0;
-    final snapshot = _connections.values.toList();
-    for (final connection in snapshot) {
-      var sent = true;
-      for (final frame in frames) {
-        if (!connection.sendFrame(frame)) {
-          sent = false;
-          break;
-        }
-      }
-      if (sent) {
+    for (var i = 0; i < targets.length; i++) {
+      if (sent[i]) {
         delivered++;
       } else {
-        _removeLanConnection(
-          connection,
-          error: failureError,
-        );
+        _removeLanConnection(targets[i], error: 'Failed to send sync data.');
       }
     }
     return delivered;
   }
 
-  Future<void> _flushPendingSync() async {
-    if (!_pendingSync) {
-      return;
-    }
-
-    if (!isConnected) {
-      _scheduleSyncRetry(reason: 'not_connected');
-      return;
-    }
-
-    if (_sending) {
-      return;
-    }
-
-    final now = DateTime.now();
-    if (_lastSyncAt != null) {
-      final elapsed = now.difference(_lastSyncAt!);
-      if (elapsed < _minSyncInterval) {
-        _syncDebounceTimer?.cancel();
-        _syncDebounceTimer =
-            Timer(_minSyncInterval - elapsed, _flushPendingSync);
-        return;
-      }
-    }
-
-    final sent = await _sendSyncData();
-    if (sent) {
-      _pendingSync = false;
-      _lastSyncAt = DateTime.now();
-      _retryAttempts = 0;
-      _retryTimer?.cancel();
-      _retryTimer = null;
-      return;
-    }
-
-    _scheduleSyncRetry(reason: 'send_failed');
-  }
-
-  void _scheduleSyncRetry({required String reason}) {
-    if (!_pendingSync) {
-      return;
-    }
-
-    if (_retryAttempts >= _maxSyncRetryAttempts) {
-      _addLog('Sync retry paused after $_maxSyncRetryAttempts attempts.');
-      _retryAttempts = 0;
-      _retryTimer?.cancel();
-      _retryTimer = null;
-      return;
-    }
-
-    _retryAttempts += 1;
-    var seconds = 1 << (_retryAttempts - 1);
-    if (seconds > 30) {
-      seconds = 30;
-    }
-
-    _retryTimer?.cancel();
-    _retryTimer = Timer(Duration(seconds: seconds), _flushPendingSync);
-    _addLog('Retrying sync in ${seconds}s (${_formatReason(reason)}).');
-  }
-
-  Future<void> _queueImport(
-    SyncData data, {
-    String? sourceDeviceId,
-    String? sourceDeviceName,
-  }) async {
-    if (data.isEmpty) {
-      return;
-    }
-    _importQueue = _importQueue.then((_) async {
-      try {
-        final result = await _syncService.importData(
-          data,
-          strategy: SyncStrategy.merge,
-        );
-        if (result.success) {
-          _addLog(
-            'Applied sync data (${_formatImportSummary(result)}).',
-            deviceId: sourceDeviceId ?? data.deviceId,
-            deviceName: sourceDeviceName,
-          );
-        } else {
-          _addLog(
-            'Import failed: ${result.message}',
-            deviceId: sourceDeviceId ?? data.deviceId,
-            deviceName: sourceDeviceName,
-          );
-        }
-      } catch (e) {
-        _addLog(
-          'Import failed: $e',
-          deviceId: sourceDeviceId ?? data.deviceId,
-          deviceName: sourceDeviceName,
-        );
-      }
-    });
-    return _importQueue;
-  }
-
-  String _formatSyncDataSummary(SyncData data) {
-    return '${data.totalItems} items, expenses ${data.expenses.length}';
-  }
-
-  String _formatImportSummary(SyncResult result) {
-    return '${result.totalImported} imported, expenses ${result.expensesImported}';
-  }
+  // ---------------------------------------------------------------------
+  // Health check
+  // ---------------------------------------------------------------------
 
   void _runConnectionHealthCheck() {
-    if (!_running) {
-      return;
-    }
+    if (!_running) return;
+    unawaited(refreshLocalAddresses());
 
     final now = DateTime.now();
     _messageCache.prune(now);
     _chunkAssembler.prune(now);
     _pruneLanPeers();
 
-    final allConnections = <_LanConnection>{
-      ..._handshakingConnections,
-      ..._connections.values,
-    };
-
-    for (final connection in allConnections) {
-      if (connection.isClosed) {
-        continue;
-      }
-
-      final connectedFor = now.difference(connection.connectedAt);
-      if (!connection.handshakeComplete && connectedFor > _handshakeTimeout) {
-        _removeLanConnection(connection, error: 'LAN handshake timed out.');
-        continue;
-      }
-
-      final idleFor = now.difference(connection.lastSeenAt);
-      if (idleFor > _connectionIdleTimeout) {
+    for (final connection in _connections.values.toList()) {
+      if (connection.isClosed) continue;
+      if (now.difference(connection.lastSeenAt) > _connectionIdleTimeout) {
         _removeLanConnection(connection, error: 'LAN connection became idle.');
         continue;
       }
-
-      if (connection.handshakeComplete &&
-          now.difference(connection.lastPingAt) >= _pingInterval) {
-        connection.sendPing(_deviceId, _deviceName);
+      if (now.difference(connection.lastPingAt) >= _pingInterval) {
+        connection.sendPing(_deviceId);
       }
     }
 
-    for (final peerId in _reconnectAttempts.keys.toList()) {
-      if (_connections.containsKey(peerId)) {
-        _clearReconnectState(peerId);
-      } else if (!_reconnectTimers.containsKey(peerId) &&
-          !_pendingConnections.contains(peerId)) {
-        _scheduleReconnect(peerId);
-      }
+    // Redial remembered peers whose announces may not reach us (one-way
+    // hotspot reachability); backoff decides whether it is time.
+    for (final peer in _reconnectTargets.values.toList()) {
+      _maybeConnectToLanPeer(peer);
     }
 
     if (_pendingSync && isConnected && !_sending && _retryTimer == null) {
@@ -1354,25 +1746,12 @@ class LanSyncService extends ChangeNotifier {
     }
   }
 
-  Future<RawDatagramSocket> _openDiscoverySocket() async {
-    try {
-      return await RawDatagramSocket.bind(
-        InternetAddress.anyIPv4,
-        discoveryPort,
-        reuseAddress: true,
-        reusePort: true,
-      );
-    } catch (_) {
-      return RawDatagramSocket.bind(
-        InternetAddress.anyIPv4,
-        discoveryPort,
-        reuseAddress: true,
-      );
-    }
-  }
+  // ---------------------------------------------------------------------
+  // Identity
+  // ---------------------------------------------------------------------
 
   Future<void> _ensureDeviceInfo() async {
-    _deviceId ??= await _syncService.getDeviceId();
+    _deviceId ??= await _deviceIdSource();
     await IdentityLabel.initialize();
     _subscribeToIdentity();
     _deviceName = IdentityLabel.current;
@@ -1381,23 +1760,56 @@ class LanSyncService extends ChangeNotifier {
   void _subscribeToIdentity() {
     _identitySubscription ??= IdentityLabel.changes.listen((name) {
       _deviceName = name;
-      _addLog('Identity updated to "$name".');
       if (_running) {
         _sendLanAnnounce();
+        final message = jsonEncode({
+          'type': 'lan_identity',
+          'id': _deviceId,
+          'name': name,
+        });
         for (final connection in _connections.values) {
-          _sendLanHello(connection);
+          connection.sendJson(message);
         }
       }
       notifyListeners();
     });
   }
 
-  @visibleForTesting
-  void configureApprovedShopForTesting(String? shopId) {
-    testingApprovedShopId = shopId;
-    if (shopId != null && shopId.isNotEmpty) {
-      _shopId = shopId;
+  // ---------------------------------------------------------------------
+  // Platform
+  // ---------------------------------------------------------------------
+
+  Future<void> _acquireMulticastLock() async {
+    if (kIsWeb || !Platform.isAndroid) return;
+    _multicastLockHeld = true;
+    try {
+      await _lanChannel.invokeMethod('acquireLanMulticastLock');
+    } catch (e) {
+      _addLog('LAN multicast lock failed: $e');
     }
+  }
+
+  Future<void> _releaseMulticastLock() async {
+    if (kIsWeb || !Platform.isAndroid) return;
+    try {
+      await _lanChannel.invokeMethod('releaseLanMulticastLock');
+    } catch (_) {}
+  }
+
+  // ---------------------------------------------------------------------
+  // Helpers
+  // ---------------------------------------------------------------------
+
+  static int _validPort(Object? value) =>
+      value is int && value > 0 && value < 65536 ? value : tcpPort;
+
+  static bool _constantTimeEquals(String a, String b) {
+    if (a.length != b.length) return false;
+    var diff = 0;
+    for (var i = 0; i < a.length; i++) {
+      diff |= a.codeUnitAt(i) ^ b.codeUnitAt(i);
+    }
+    return diff == 0;
   }
 
   String _resolveSourceDeviceName({
@@ -1405,32 +1817,27 @@ class LanSyncService extends ChangeNotifier {
     String? providedName,
   }) {
     final name = providedName?.trim();
-    if (name != null && name.isNotEmpty) {
-      return name;
-    }
+    if (name != null && name.isNotEmpty) return name;
     if (deviceId != null) {
       final connectionName = _connections[deviceId]?.peerName?.trim();
       if (connectionName != null && connectionName.isNotEmpty) {
         return connectionName;
       }
       final peerName = _peers[deviceId]?.name.trim();
-      if (peerName != null && peerName.isNotEmpty) {
-        return peerName;
-      }
-      if (deviceId == _deviceId) {
-        return deviceName;
-      }
+      if (peerName != null && peerName.isNotEmpty) return peerName;
+      if (deviceId == _deviceId) return deviceName;
       return deviceId;
     }
     return 'Unknown device';
   }
 
-  String _formatReason(String reason) {
-    final value = reason.trim();
-    if (value.isEmpty) {
-      return 'update';
-    }
-    return value.replaceAll('_', ' ');
+  String _formatSyncDataSummary(SyncData data) {
+    return '${data.totalItems} items, expenses ${data.expenses.length}';
+  }
+
+  String _formatImportSummary(SyncResult result) {
+    return '${result.totalImported} imported, '
+        'expenses ${result.expensesImported}';
   }
 
   void _addLog(
@@ -1443,36 +1850,52 @@ class LanSyncService extends ChangeNotifier {
     final normalizedDeviceId = (deviceId != null && deviceId.trim().isNotEmpty)
         ? deviceId.trim()
         : this.deviceId;
-    final normalizedDeviceName = _resolveSourceDeviceName(
-      deviceId: normalizedDeviceId,
-      providedName: deviceName,
-    );
     final action = LanSyncAction(
       timestamp: DateTime.now(),
       message: message,
       deviceId: normalizedDeviceId,
-      deviceName: normalizedDeviceName,
+      deviceName: _resolveSourceDeviceName(
+        deviceId: normalizedDeviceId,
+        providedName: deviceName,
+      ),
     );
 
     _actions.add(action);
-    if (_actions.length > maxActions) {
-      _actions.removeAt(0);
-    }
-
+    if (_actions.length > maxActions) _actions.removeAt(0);
     _logs.add('[${action.deviceName}] ${action.message}');
-    if (_logs.length > maxLogs) {
-      _logs.removeAt(0);
-    }
+    if (_logs.length > maxLogs) _logs.removeAt(0);
+    if (kDebugMode) debugPrint('LanSync: ${action.message}');
     notifyListeners();
   }
 
   static int _peerSort(LanPeer a, LanPeer b) {
     final name = a.name.compareTo(b.name);
-    if (name != 0) {
-      return name;
-    }
+    if (name != 0) return name;
     return a.id.compareTo(b.id);
   }
+
+  // ---------------------------------------------------------------------
+  // Test hooks
+  // ---------------------------------------------------------------------
+
+  @visibleForTesting
+  void pruneLanPeersForTesting() => _pruneLanPeers();
+
+  @visibleForTesting
+  void setPeerLastSeenForTesting(String peerId, DateTime lastSeen) {
+    final existing = _peers[peerId];
+    if (existing != null) {
+      _peers[peerId] = existing.copyWith(lastSeen: lastSeen);
+    }
+    final target = _reconnectTargets[peerId];
+    if (target != null) {
+      _reconnectTargets[peerId] = target.copyWith(lastSeen: lastSeen);
+    }
+  }
+
+  @visibleForTesting
+  int? reconnectTargetPortForTesting(String peerId) =>
+      _reconnectTargets[peerId]?.port ?? _peers[peerId]?.port;
 }
 
 @immutable
@@ -1518,15 +1941,41 @@ class LanPeer {
   final String id;
   final String name;
   final InternetAddress address;
+
+  /// The peer's TCP listen port (from its announce / hello), never the
+  /// ephemeral source port of an inbound socket.
   final int port;
   final DateTime lastSeen;
 
   String get label => '$name (${address.address}:$port)';
+
+  LanPeer copyWith({String? name, DateTime? lastSeen}) => LanPeer(
+        id: id,
+        name: name ?? this.name,
+        address: address,
+        port: port,
+        lastSeen: lastSeen ?? this.lastSeen,
+      );
+}
+
+class _DialState {
+  _DialState({required this.notBefore, this.reconnecting = false});
+
+  DateTime notBefore;
+  int failures = 0;
+
+  /// Set after a verified connection dropped: the peer is kept (even
+  /// without fresh announces) until [LanSyncService._maxDialFailures].
+  final bool reconnecting;
 }
 
 class _LanConnection {
-  _LanConnection({required this.socket, required this.outbound})
-      : connectedAt = DateTime.now(),
+  _LanConnection({
+    required this.socket,
+    required this.outbound,
+    required this.localNonce,
+    this.expectedPeerId,
+  })  : connectedAt = DateTime.now(),
         lastSeenAt = DateTime.now(),
         lastPingAt = DateTime.fromMillisecondsSinceEpoch(0);
 
@@ -1534,11 +1983,43 @@ class _LanConnection {
   final bool outbound;
   final DateTime connectedAt;
 
+  /// The peer we dialed (outbound from discovery), if any.
+  final String? expectedPeerId;
+
+  /// Our challenge for this socket; the peer must answer with
+  /// `proofFor(key, localNonce, peerId)`.
+  final String localNonce;
+
+  // Handshake state.
+  String? claimedPeerId;
+  String? peerNonce;
+  int? peerListenPort;
+  int unverifiedBytes = 0;
+  Timer? handshakeTimer;
+
+  /// Proof verified; only then is [peerId] set and data exchanged.
+  bool verified = false;
+  bool removed = false;
+
+  /// Session keys (set when the peer's proof verified). Once set, every
+  /// frame is sealed / opened with them, counters starting at 0.
+  LanSessionKeys? keys;
+  int sendCounter = 0;
+  int receiveCounter = 0;
+
+  /// Sealed frames waiting to be opened in order.
+  final Queue<String> inbox = Queue<String>();
+  bool draining = false;
+
+  // Sends wait behind any in-flight background seal so counters reach the
+  // wire in order.
+  Future<void> _sendTail = Future<void>.value();
+  int _queuedSends = 0;
+
   String? peerId;
   String? peerName;
   StreamSubscription<String>? subscription;
 
-  bool handshakeComplete = false;
   DateTime lastSeenAt;
   DateTime lastPingAt;
   bool _closed = false;
@@ -1550,61 +2031,106 @@ class _LanConnection {
 
   bool get isClosed => _closed;
 
-  void markHandshakeComplete() {
-    handshakeComplete = true;
-    touch();
-  }
+  bool targetsPeer(String id) => expectedPeerId == id || claimedPeerId == id;
 
   void touch() {
     lastSeenAt = DateTime.now();
   }
 
+  /// Sends one JSON line: plain during the handshake, sealed afterwards.
   bool sendJson(String jsonMessage) {
-    if (_closed) {
-      return false;
+    if (_closed) return false;
+    final session = keys;
+    if (session == null) {
+      try {
+        socket.add(utf8.encode(jsonMessage));
+        socket.add(const [10]);
+        return true;
+      } catch (_) {
+        return false;
+      }
     }
+    final plain = utf8.encode(jsonMessage);
+    if (_queuedSends == 0) return _writeSealed(session, plain);
+    unawaited(_enqueueSend(() async => _writeSealed(session, plain)));
+    return true;
+  }
+
+  /// Seals and writes pre-encoded frames (UTF-8 JSON lines, each ending in
+  /// a newline) in order; [inBackground] seals them in an isolate.
+  Future<bool> sendFrames(List<Uint8List> frames,
+      {required bool inBackground}) {
+    final session = keys;
+    if (_closed || session == null) return Future<bool>.value(false);
+    bool writeInline() {
+      for (final frame in frames) {
+        if (!_writeSealed(session, _withoutNewline(frame))) return false;
+      }
+      return true;
+    }
+
+    if (!inBackground && _queuedSends == 0) {
+      return Future<bool>.value(writeInline());
+    }
+    return _enqueueSend(() async {
+      if (!inBackground) return writeInline();
+      final first = sendCounter;
+      sendCounter += frames.length;
+      final sealed = await compute(
+        LanFrameCipher.sealBatch,
+        LanSealRequest(key: session.send, firstCounter: first, frames: frames),
+      );
+      if (_closed) return false;
+      try {
+        for (final frame in sealed) {
+          socket.add(frame);
+        }
+        return true;
+      } catch (_) {
+        return false;
+      }
+    });
+  }
+
+  Future<bool> _enqueueSend(Future<bool> Function() step) {
+    _queuedSends++;
+    final result = _sendTail
+        .then<bool>((_) => _closed ? Future<bool>.value(false) : step())
+        .catchError((Object _) => false)
+        .whenComplete(() => _queuedSends--);
+    _sendTail = result.then<void>((_) {});
+    return result;
+  }
+
+  bool _writeSealed(LanSessionKeys session, List<int> plain) {
+    if (_closed) return false;
     try {
-      socket.add(utf8.encode(jsonMessage));
-      socket.add(const [10]);
+      socket.add(LanFrameCipher.sealFrame(session.send, sendCounter++, plain));
       return true;
     } catch (_) {
       return false;
     }
   }
 
-  /// Sends a pre-encoded frame (UTF-8 JSON line including trailing newline).
-  bool sendFrame(Uint8List frame) {
-    if (_closed) {
-      return false;
-    }
-    try {
-      socket.add(frame);
-      return true;
-    } catch (_) {
-      return false;
-    }
-  }
+  static List<int> _withoutNewline(Uint8List frame) =>
+      frame.isNotEmpty && frame.last == 10
+          ? Uint8List.sublistView(frame, 0, frame.length - 1)
+          : frame;
 
-  void sendPing(String? deviceId, String? deviceName) {
-    if (_closed) {
-      return;
-    }
+  void sendPing(String? deviceId) {
+    if (_closed) return;
     lastPingAt = DateTime.now();
-    sendJson(
-      jsonEncode({
-        'type': 'lan_ping',
-        'id': deviceId,
-        'name': deviceName,
-        'timestamp': DateTime.now().millisecondsSinceEpoch,
-      }),
-    );
+    sendJson(jsonEncode({
+      'type': 'lan_ping',
+      'id': deviceId,
+      'timestamp': DateTime.now().millisecondsSinceEpoch,
+    }));
   }
 
   Future<void> close() async {
-    if (_closed) {
-      return;
-    }
+    if (_closed) return;
     _closed = true;
+    handshakeTimer?.cancel();
     await subscription?.cancel();
     socket.destroy();
   }

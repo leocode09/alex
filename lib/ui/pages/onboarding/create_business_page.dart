@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../../helpers/identity_labels.dart';
 import '../../../providers/account_provider.dart';
 import '../../design_system/app_theme_extensions.dart';
 import '../../design_system/app_tokens.dart';
@@ -9,14 +10,13 @@ import '../../design_system/widgets/app_page_scaffold.dart';
 import '../../design_system/widgets/app_panel.dart';
 
 /// Form for a business owner to register a brand-new business. Submits
-/// a `pendingSystemAdmin` shop document and shows the pending screen
-/// when the request goes through.
+/// a `pendingSystemAdmin` shop (contact phone = the account phone) and
+/// shows the pending screen when the request goes through.
 class CreateBusinessPage extends ConsumerStatefulWidget {
   const CreateBusinessPage({super.key});
 
   @override
-  ConsumerState<CreateBusinessPage> createState() =>
-      _CreateBusinessPageState();
+  ConsumerState<CreateBusinessPage> createState() => _CreateBusinessPageState();
 }
 
 class _CreateBusinessPageState extends ConsumerState<CreateBusinessPage> {
@@ -24,6 +24,7 @@ class _CreateBusinessPageState extends ConsumerState<CreateBusinessPage> {
   final _businessNameController = TextEditingController();
   final _ownerNameController = TextEditingController();
   bool _busy = false;
+  String? _error;
 
   @override
   void initState() {
@@ -42,8 +43,11 @@ class _CreateBusinessPageState extends ConsumerState<CreateBusinessPage> {
   }
 
   Future<void> _submit() async {
-    if (!(_formKey.currentState?.validate() ?? false)) return;
-    setState(() => _busy = true);
+    if (_busy || !(_formKey.currentState?.validate() ?? false)) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
     try {
       final service = ref.read(accountServiceProvider);
       final result = await service.submitBusinessRegistration(
@@ -51,11 +55,13 @@ class _CreateBusinessPageState extends ConsumerState<CreateBusinessPage> {
         ownerName: _ownerNameController.text,
       );
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(result.message)),
-      );
       if (result.success) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(result.message)),
+        );
         context.go('/pending-approval');
+      } else {
+        setState(() => _error = result.message);
       }
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -66,6 +72,9 @@ class _CreateBusinessPageState extends ConsumerState<CreateBusinessPage> {
   Widget build(BuildContext context) {
     final extras = context.appExtras;
     final theme = Theme.of(context);
+    final phone = IdentityLabels.formatPhoneForDisplay(
+      ref.watch(currentAccountStateProvider).phone,
+    );
 
     return AppPageScaffold(
       appBar: AppBar(
@@ -132,8 +141,26 @@ class _CreateBusinessPageState extends ConsumerState<CreateBusinessPage> {
                   if (t.isEmpty) return 'Your name is required';
                   return null;
                 },
-                onFieldSubmitted: (_) => _busy ? null : _submit(),
+                onFieldSubmitted: (_) => _submit(),
               ),
+              if (phone.isNotEmpty) ...[
+                const SizedBox(height: AppTokens.space2),
+                Text(
+                  'Contact phone: $phone (your account)',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: extras.muted,
+                  ),
+                ),
+              ],
+              if (_error != null) ...[
+                const SizedBox(height: AppTokens.space3),
+                Text(
+                  _error!,
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    color: extras.danger,
+                  ),
+                ),
+              ],
               const SizedBox(height: AppTokens.space4),
               FilledButton(
                 onPressed: _busy ? null : _submit,

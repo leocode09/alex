@@ -1,34 +1,24 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:flutter/foundation.dart' hide Category;
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../helpers/license_gate.dart';
-import '../../models/category.dart';
-import '../../models/customer.dart';
-import '../../models/customer_credit_entry.dart';
-import '../../models/employee.dart';
-import '../../models/expense.dart';
-import '../../models/inventory_movement.dart';
 import '../../models/license_policy.dart';
-import '../../models/product.dart';
-import '../../models/sale.dart';
-import '../../models/store.dart';
-import '../../models/sync_data.dart';
 import '../../models/shop_app_settings.dart';
+import '../../models/sync_data.dart';
 import '../../repositories/sale_repository.dart';
-import '../pin_service.dart';
 import '../retention/local_retention_service.dart';
 import '../shop_app_settings_service.dart';
-import '../shop_pin_service.dart';
 import '../sync_event_bus.dart';
 import '../sync_service.dart';
 import 'account_service.dart';
 import 'cloud_entity_mapper.dart';
 import 'firebase_init.dart';
 import 'firestore_paths.dart';
-import 'shop_service.dart';
 
 enum CloudSyncStatus {
   disabled,
@@ -38,6 +28,10 @@ enum CloudSyncStatus {
   online,
   offline,
   error,
+
+  /// Local data belongs to another shop; nothing syncs until the user
+  /// clears it from the Cloud Sync page.
+  shopMismatch,
 }
 
 class CloudSyncAction {
@@ -53,16 +47,22 @@ class CloudSyncAction {
   }) : at = DateTime.now();
 }
 
-/// Cloud backup + two-way sync service. Mirrors the surface of
-/// [LanSyncService] so UI can treat it like a third peer:
-///   - `start()` / `stop()`
-///   - `triggerSync(reason:)` (debounced push)
-///   - `status`, `logs`, `actions`, `lastError`
-///   - `ChangeNotifier` updates + `connectionEvents` stream
+/// Cloud backup + two-way sync for the approved member's shop.
 ///
-/// Offline-first contract: this service must never throw from public APIs
-/// and must never block the app. All Firestore calls are guarded; failures
-/// are logged and the app keeps running off local storage.
+/// Quota-first design:
+///  - Push uploads only what changed since the last acknowledged push
+///    (per-shop watermark), skips versions the cloud already has (echo
+///    suppression via known remote versions), uploads each tombstone once,
+///    and makes no network call for an empty delta.
+///  - Pull is listener-only: one query per collection on
+///    `cloudUpdatedAt > cursor - grace`. Only a device's first sync reads the
+///    catalog in full; sales and inventory movements are bounded to the local
+///    retention window (plus unpaid sales).
+///  - Imports go through [SyncService.importData] (serialized, upsert,
+///    newest wins).
+///
+/// Only the sync coordinator calls [start] / [stop]. [triggerSync] never
+/// starts the service. Public APIs never throw.
 class CloudSyncService extends ChangeNotifier {
   CloudSyncService._internal();
 
@@ -70,861 +70,1014 @@ class CloudSyncService extends ChangeNotifier {
 
   factory CloudSyncService() => _instance;
 
-  // CloudSyncService routes everything through [SyncService] and [ShopService]
-  // so we don't need to hold individual repository instances here.
   final SyncService _syncService = SyncService();
-  final ShopService _shopService = ShopService();
   final SaleRepository _saleRepo = SaleRepository();
 
-  // Debounce / throttle (mirrors LanSyncService).
   static const Duration _syncDebounce = Duration(seconds: 2);
   static const Duration _minSyncInterval = Duration(seconds: 3);
+
+  /// Re-export window behind the push watermark (covers records stamped
+  /// just before an export but saved just after it).
+  static const Duration _deltaGrace = Duration(minutes: 2);
+
+  /// Overlap behind the pull cursor (server timestamps).
+  static const Duration _cursorGrace = Duration(seconds: 2);
+
+  /// Minimum first-sync window for sales / inventory movements; the actual
+  /// window matches local retention (which may be wider for the bonus rule).
+  static const Duration firstSyncWindow =
+      Duration(days: LocalRetentionService.retentionDays);
+
   static const int _batchLimit = 450; // Firestore hard cap is 500.
+  static const int _salesPerPush = 900;
+  static const Duration _baseBackoff = Duration(seconds: 5);
+  static const Duration _maxBackoff = Duration(minutes: 10);
+  static const Duration _persistDelay = Duration(milliseconds: 1500);
   static const int _maxLogEntries = 80;
   static const int _maxActions = 200;
+  static const String _settingsTarget = 'settings/app';
+  static const String _legacyCursorPrefix = 'cloud_last_pulled_';
 
-  Timer? _syncDebounceTimer;
+  static const Set<String> _boundedFirstSync = {
+    SyncCollections.sales,
+    SyncCollections.inventoryMovements,
+  };
+
+  // ---- lifecycle ----
+  int _generation = 0;
+  Future<void>? _starting;
+  bool _running = false;
+  bool _blockedByShopMismatch = false;
+  String? _shopId;
+  CloudSyncState? _state;
+
+  // ---- push ----
+  Timer? _debounceTimer;
+  Timer? _retryPushTimer;
+  Timer? _deferredPushTimer;
   DateTime? _lastPushAt;
   bool _pushing = false;
   bool _pendingPush = false;
+  int _pushFailures = 0;
+  int _pendingUploads = 0;
 
+  // ---- pull ----
+  final Map<String, StreamSubscription<QuerySnapshot<Map<String, dynamic>>>>
+      _listeners = {};
+  StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _settingsListener;
+  final Set<String> _awaitingServerSnapshot = {};
+  final Set<String> _deadListeners = {};
+  Timer? _reattachTimer;
+  int _listenerFailures = 0;
+  Future<void> _snapshotQueue = Future<void>.value();
+  Timer? _persistTimer;
+
+  // ---- status ----
   CloudSyncStatus _status = CloudSyncStatus.disabled;
+  String _statusDetail = 'Cloud sync has not started.';
   String? _lastError;
-  bool _running = false;
-  String? _shopId;
-
   final List<String> _logs = [];
   final List<CloudSyncAction> _actions = [];
 
-  final Map<String, StreamSubscription<QuerySnapshot<Map<String, dynamic>>>>
-      _listeners = {};
-  StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _appSettingsListener;
-  StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _pinSettingsListener;
-  bool _initialPullDone = false;
-
   CloudSyncStatus get status => _status;
+
+  /// Human-readable explanation of [status] for the Cloud Sync page.
+  String get statusDetail => _statusDetail;
   String? get lastError => _lastError;
   bool get isRunning => _running;
   String? get shopId => _shopId;
-  String? get shopCode => _shopService.cachedShopCode;
-  String? get shopName => _shopService.cachedShopName;
+  String? get shopCode => AccountService().current.shopCode;
+  String? get shopName => AccountService().current.shopName;
   List<String> get logs => List.unmodifiable(_logs);
   List<CloudSyncAction> get actions => List.unmodifiable(_actions);
 
-  Future<void> start() async {
-    if (_running) return;
-    if (!FirebaseInit.available) {
-      _setStatus(CloudSyncStatus.disabled);
-      _addLog('Cloud sync disabled: Firebase not configured.');
-      return;
-    }
-    if (!LicenseGate.isAllowed(FeatureKey.cloudSync)) {
-      _setStatus(CloudSyncStatus.disabled);
-      _addLog('Cloud sync disabled by administrator.');
-      return;
-    }
+  /// Changes queued for upload whose server acknowledgement is pending
+  /// (stays > 0 while offline).
+  int get pendingUploads => _pendingUploads;
 
-    _setStatus(CloudSyncStatus.connecting);
-    await _shopService.loadCache();
-    final authResult = await _shopService.ensureAuthDetailed();
-    if (!authResult.success) {
-      _setStatus(CloudSyncStatus.error);
-      final detail = authResult.describe();
-      _lastError = detail;
-      _addLog('Sign-in failed: $detail');
-      _addLog('Cloud sync paused.');
-      notifyListeners();
-      return;
+  /// True until every listener delivered its first server snapshot.
+  bool get isInitialPullInProgress =>
+      _running && !_blockedByShopMismatch && _awaitingServerSnapshot.isNotEmpty;
+
+  bool get hasShopMismatch => _blockedByShopMismatch;
+
+  DateTime? get lastSyncAt {
+    final ms = _state?.lastSyncAtMs;
+    return ms == null ? null : DateTime.fromMillisecondsSinceEpoch(ms);
+  }
+
+  // ======================= LIFECYCLE =======================
+
+  /// Starts sync for the account's shop. Idempotent and re-entrancy safe:
+  /// concurrent calls share one start, a [stop] during start cancels it.
+  /// Checks Firebase, license, sign-in, shop approval and the shop guard
+  /// itself; when a check fails the status explains why and the service
+  /// stays stopped (call again after the account changes).
+  Future<void> start() {
+    if (_running && _shopId == AccountService().current.linkedShopId) {
+      return Future<void>.value();
     }
-
-    _shopId = _shopService.cachedShopId;
-    if (_shopId == null || _shopId!.isEmpty) {
-      _setStatus(CloudSyncStatus.notJoined);
-      _addLog('Signed in. Create or join a shop to enable cloud sync.');
-      _running = true;
-      notifyListeners();
-      return;
-    }
-
-    if (!_isApprovedForShopSync()) {
-      _running = true;
-      _setStatus(CloudSyncStatus.pendingApproval);
-      _addLog(
-        'Cloud sync waiting: your team membership must be approved before '
-        'shop data can sync.',
-      );
-      notifyListeners();
-      return;
-    }
-
-    _running = true;
-    await _pullFullShopSnapshot(_shopId!);
-    await _attachListeners();
-    unawaited(ShopAppSettingsService().pullFromCloud(_shopId!));
-    _setStatus(CloudSyncStatus.online);
-    _addLog('Cloud sync online (shop $_shopId).');
-    notifyListeners();
-
-    // Push any local state that's newer than what the cloud has.
-    unawaited(_pushDirty(reason: 'start'));
+    final inFlight = _starting;
+    if (inFlight != null) return inFlight;
+    final future = _start().catchError((Object e) {
+      _addLog('Start failed: $e');
+    });
+    _starting = future;
+    future.whenComplete(() {
+      if (identical(_starting, future)) _starting = null;
+    });
+    return future;
   }
 
   Future<void> stop() async {
+    _generation++;
+    _starting = null;
+    final wasRunning = _running;
+    await _teardown();
     _running = false;
-    _syncDebounceTimer?.cancel();
-    _syncDebounceTimer = null;
-    for (final sub in _listeners.values) {
-      await sub.cancel();
-    }
-    _listeners.clear();
-    await _appSettingsListener?.cancel();
-    _appSettingsListener = null;
-    await _pinSettingsListener?.cancel();
-    _pinSettingsListener = null;
-    _initialPullDone = false;
-    _setStatus(CloudSyncStatus.disabled);
-    _addLog('Cloud sync stopped.');
+    _blockedByShopMismatch = false;
+    _shopId = null;
+    _setStatus(CloudSyncStatus.disabled, 'Cloud sync is stopped.');
+    if (wasRunning) _addLog('Cloud sync stopped.');
     notifyListeners();
   }
 
-  /// Re-evaluate membership. Call after create/join/leave so listeners
-  /// reattach to the new shop's subcollections.
-  Future<void> refresh() async {
-    await stop();
-    await start();
+  Future<void> _start() async {
+    final gen = ++_generation;
+    await _teardown();
+    if (gen != _generation) return;
+    _running = false;
+    _blockedByShopMismatch = false;
+
+    if (!FirebaseInit.available) {
+      return _notStarted(CloudSyncStatus.disabled,
+          'Firebase is not configured on this build.');
+    }
+    if (!LicenseGate.isAllowed(FeatureKey.cloudSync)) {
+      return _notStarted(CloudSyncStatus.disabled,
+          'Cloud sync is disabled by the administrator.');
+    }
+    if (FirebaseAuth.instance.currentUser == null) {
+      return _notStarted(
+          CloudSyncStatus.disabled, 'Sign in to back up and sync shop data.');
+    }
+    final account = AccountService().current;
+    final shopId = account.linkedShopId;
+    if (shopId == null) {
+      return _notStarted(CloudSyncStatus.notJoined,
+          'Create or join a shop to back up and sync data.');
+    }
+    if (!account.hasShopApproval) {
+      return _notStarted(
+        CloudSyncStatus.pendingApproval,
+        'Cloud sync starts once the shop owner approves this account. '
+        'You can keep selling and share with nearby devices meanwhile.',
+      );
+    }
+
+    _setStatus(CloudSyncStatus.connecting, 'Connecting to the shop…');
+    notifyListeners();
+
+    final state = await CloudSyncState.load(shopId);
+    // Same rule as LAN sharing (SyncService.checkLocalDataShop).
+    final check = await _syncService.checkLocalDataShop(shopId);
+    if (gen != _generation) return;
+
+    if (check == ShopDataCheck.mismatch) {
+      _shopId = shopId;
+      _running = true;
+      _blockedByShopMismatch = true;
+      _setStatus(
+        CloudSyncStatus.shopMismatch,
+        'This phone has data from another shop. Clear it to start syncing '
+        'with ${account.shopName ?? 'this shop'}.',
+      );
+      _addLog('Paused: local data belongs to another shop.');
+      notifyListeners();
+      return;
+    }
+    var stateChanged = false;
+    // Adopted for this shop (here or by LAN sharing): sync from scratch,
+    // without uploading the previous shop's deletions.
+    final inherited = await _syncService.pendingAdoption(shopId);
+    if (inherited != null) {
+      state.reset();
+      state.pushedTombstones.addAll(inherited);
+      stateChanged = true;
+    } else if (state.cursors.isNotEmpty &&
+        !await _syncService.hasLocalBusinessData()) {
+      // Local data was wiped but cursors survived: pull from scratch.
+      state.reset();
+      state.pushedTombstones.addAll(await _syncService.allTombstoneKeys());
+      stateChanged = true;
+    }
+    // Detect the old full-snapshot sync before its prefs are removed.
+    if (state.pushWatermarkMs == null &&
+        !state.legacyUpgrade &&
+        await _hasLegacyPrefs()) {
+      state.legacyUpgrade = true;
+      stateChanged = true;
+    }
+    if (stateChanged) await _saveState(state);
+    if (inherited != null) await _syncService.completeAdoption(shopId);
+    await _removeLegacyPrefs();
+    // Unpaid sales uploaded without `amountDue` by older versions.
+    await _saleRepo.requeueUnpaidSalesOnce();
+    if (gen != _generation) return;
+
+    _shopId = shopId;
+    _state = state;
+    _running = true;
+    _listenerFailures = 0;
+    _pushFailures = 0;
+    _awaitingServerSnapshot
+      ..clear()
+      ..addAll(SyncCollections.all)
+      ..add(_settingsTarget);
+    for (final collection in SyncCollections.all) {
+      unawaited(_attachCollection(collection, gen));
+    }
+    _attachSettings(gen);
+    _setStatus(
+      CloudSyncStatus.connecting,
+      state.cursors.isEmpty
+          ? 'Downloading shop data for the first time…'
+          : 'Checking for changes…',
+    );
+    _addLog('Cloud sync started (shop $shopId).');
+    notifyListeners();
+    unawaited(_push('start'));
   }
 
-  /// Debounced push. Safe to call from write-hot paths.
-  Future<void> triggerSync({required String reason}) async {
-    if (!_running || !FirebaseInit.available) return;
-    if (_shopId == null || _shopId!.isEmpty) return;
-    if (!_isApprovedForShopSync()) return;
-
-    _pendingPush = true;
-    _syncDebounceTimer?.cancel();
-    _syncDebounceTimer = Timer(_syncDebounce, () {
-      final last = _lastPushAt;
-      if (last != null && DateTime.now().difference(last) < _minSyncInterval) {
-        // Too soon — reschedule one more time.
-        _syncDebounceTimer = Timer(_minSyncInterval, () {
-          unawaited(_pushDirty(reason: reason));
-        });
-        return;
-      }
-      unawaited(_pushDirty(reason: reason));
-    });
+  void _notStarted(CloudSyncStatus status, String detail) {
+    _running = false;
+    _setStatus(status, detail);
+    _addLog(detail);
+    notifyListeners();
   }
 
-  /// Force a full upload regardless of the debounce / throttle.
-  Future<void> forceFullSync() async {
-    if (!_running) return;
-    await _pushDirty(reason: 'manual_full');
+  Future<void> _teardown() async {
+    _debounceTimer?.cancel();
+    _debounceTimer = null;
+    _retryPushTimer?.cancel();
+    _retryPushTimer = null;
+    _deferredPushTimer?.cancel();
+    _deferredPushTimer = null;
+    _reattachTimer?.cancel();
+    _reattachTimer = null;
+    _deadListeners.clear();
+    _awaitingServerSnapshot.clear();
+    final subs = <StreamSubscription<Object?>>[
+      ..._listeners.values,
+      if (_settingsListener != null) _settingsListener!,
+    ];
+    _listeners.clear();
+    _settingsListener = null;
+    for (final sub in subs) {
+      try {
+        await sub.cancel();
+      } catch (_) {}
+    }
+    _persistTimer?.cancel();
+    _persistTimer = null;
+    final state = _state;
+    _state = null;
+    if (state != null) await _saveState(state);
+  }
+
+  /// Permission denied: stop syncing and say why. Never signs out.
+  void _halt(String detail) {
+    _generation++;
+    unawaited(_teardown());
+    _running = false;
+    _blockedByShopMismatch = false;
+    _lastError = detail;
+    _setStatus(CloudSyncStatus.error, detail);
+    _addLog(detail);
+    notifyListeners();
+  }
+
+  bool _accountStillValid(String shopId) {
+    final account = AccountService().current;
+    return account.hasShopApproval && account.linkedShopId == shopId;
+  }
+
+  /// Clears this phone's business data when it belongs to another shop
+  /// (found by cloud sync or by LAN sharing — pending staff have no cloud
+  /// sync yet), adopts the empty data for the current shop and restarts
+  /// cloud sync if the mismatch paused it. Returns false when there was
+  /// nothing to clear. Use [SyncCoordinator.clearLocalDataFromOtherShop] so
+  /// LAN sharing is re-evaluated too.
+  Future<bool> clearLocalDataAndSync() async {
+    final shopId = AccountService().current.linkedShopId;
+    if (shopId == null) return false;
+    final gen = _generation;
+    var cleared = false;
+    if (await _syncService.checkLocalDataShop(shopId) ==
+        ShopDataCheck.mismatch) {
+      _addLog('Clearing local data from the previous shop…');
+      await _syncService.clearLocalBusinessData();
+      await _syncService.checkLocalDataShop(shopId); // Adopts the empty data.
+      cleared = true;
+    }
+    if (gen == _generation && _blockedByShopMismatch) {
+      _blockedByShopMismatch = false;
+      _running = false;
+      await start();
+    }
+    return cleared;
   }
 
   // ======================= PUSH =======================
 
-  Future<void> _pushDirty({required String reason}) async {
-    if (_pushing) {
+  /// Debounced upload of local changes. Safe on hot paths: returns
+  /// immediately, never starts the service, never throws.
+  Future<void> triggerSync({String reason = 'update'}) {
+    if (!_running || _blockedByShopMismatch) return Future<void>.value();
+    _debounceTimer?.cancel();
+    _debounceTimer = Timer(_syncDebounce, () {
+      final last = _lastPushAt;
+      final wait = last == null
+          ? Duration.zero
+          : _minSyncInterval - DateTime.now().difference(last);
+      if (wait > Duration.zero) {
+        _debounceTimer = Timer(wait, () => unawaited(_push(reason)));
+      } else {
+        unawaited(_push(reason));
+      }
+    });
+    return Future<void>.value();
+  }
+
+  /// "Sync now": re-attaches failed listeners and uploads immediately.
+  void syncNow() {
+    if (!_running || _blockedByShopMismatch) {
+      _addLog('Sync now skipped: $_statusDetail');
+      notifyListeners();
+      return;
+    }
+    _listenerFailures = 0;
+    _pushFailures = 0;
+    if (_deadListeners.isNotEmpty) {
+      _reattachTimer?.cancel();
+      _reattachTimer = null;
+      _reattachDead();
+    }
+    _retryPushTimer?.cancel();
+    _retryPushTimer = null;
+    _debounceTimer?.cancel();
+    _debounceTimer = null;
+    unawaited(_push('manual'));
+  }
+
+  Future<void> _push(String reason) async {
+    final shopId = _shopId;
+    final state = _state;
+    if (!_running ||
+        _blockedByShopMismatch ||
+        shopId == null ||
+        state == null) {
+      return;
+    }
+    if (!_accountStillValid(shopId)) {
+      _addLog('Upload skipped: account is no longer approved for this shop.');
+      return;
+    }
+    // The first upload waits for the first full download so the known
+    // remote versions suppress re-uploading what the cloud already has.
+    if (_pushing ||
+        (state.pushWatermarkMs == null && _awaitingServerSnapshot.isNotEmpty)) {
       _pendingPush = true;
       return;
     }
     _pushing = true;
     _pendingPush = false;
-    final id = _shopId;
-    if (id == null) {
-      _pushing = false;
-      return;
-    }
+    final gen = _generation;
+    var hasBacklog = false;
 
     try {
-      final snapshot = await _syncService.exportAllData();
-      await _pushSnapshot(id, snapshot);
+      final capturedAt = DateTime.now();
+      final watermarkMs = state.pushWatermarkMs;
+      final since = watermarkMs == null
+          ? null
+          : DateTime.fromMillisecondsSinceEpoch(
+              watermarkMs - _deltaGrace.inMilliseconds);
+
+      final delta = await _syncService.exportChangedSince(
+        since ?? DateTime.fromMillisecondsSinceEpoch(0),
+        includeSales: false,
+      );
+      var sales = await _saleRepo.getSalesNotBackedUp(limit: _salesPerPush);
+      if (sales != null) {
+        hasBacklog = sales.length >= _salesPerPush;
+      } else {
+        // No SQLite bookkeeping on this device: fall back to timestamps.
+        sales = (await _saleRepo.getAllSales())
+            .where((s) =>
+                since == null ||
+                SyncService.isChangedSince(since, s.updatedAt, s.createdAt))
+            .toList();
+      }
+
+      // Records imported from LAN peers go up whatever their timestamps
+      // (they usually predate our watermark).
+      final relayKeys = await SyncService.pendingCloudRelay();
+      final relayRecords = await _syncService.recordsForKeys(relayKeys);
+
+      final firstSyncFloor = capturedAt.subtract(firstSyncWindow);
+      final records = <SyncRecord>[
+        for (final r in delta.records())
+          // A phone upgrading from the old full-snapshot sync already
+          // uploaded its history: its first upload bounds inventory
+          // movements like the pull does.
+          if (!(since == null &&
+              state.legacyUpgrade &&
+              r.collection == SyncCollections.inventoryMovements &&
+              r.version.isBefore(firstSyncFloor)))
+            r,
+        ...relayRecords,
+        for (final s in sales) SyncRecord.of(SyncCollections.sales, s),
+      ];
+      final plan = CloudPushPlanner.plan(
+        records: records,
+        tombstones: delta.tombstonesByCollection(),
+        knownRemoteVersions: state.knownRemote,
+        pushedTombstones: state.pushedTombstones,
+        isDeferred: SyncService.importedFromPeerRecently,
+      );
+      if (relayKeys.isNotEmpty) {
+        // Not uploaded and not held back for the peer: the cloud already has
+        // this version or a newer one (or the record is gone locally).
+        final writing = {for (final w in plan.writes) w.key};
+        await SyncService.clearPendingCloudRelay(relayKeys.where((k) =>
+            !writing.contains(k) && !SyncService.importedFromPeerRecently(k)));
+      }
+      final settings = await _settingsToPush(state);
+      final nextWatermark = CloudPushPlanner.nextWatermark(
+        previous: watermarkMs == null
+            ? null
+            : DateTime.fromMillisecondsSinceEpoch(watermarkMs),
+        capturedAt: capturedAt,
+        earliestDeferred: plan.earliestDeferredVersion,
+      );
+      if (plan.deferredCount > 0) {
+        _deferredPushTimer ??= Timer(
+          SyncService.peerRelayWindow + const Duration(seconds: 3),
+          () {
+            _deferredPushTimer = null;
+            unawaited(triggerSync(reason: 'peer_relay'));
+          },
+        );
+      }
+
+      if (plan.isEmpty && settings == null) {
+        // Nothing to upload: no network call at all.
+        state.pushWatermarkMs = nextWatermark.millisecondsSinceEpoch;
+        state.prune(_deltaGrace);
+        _schedulePersist(state);
+        return;
+      }
+
+      await _commit(shopId, state, plan.writes, settings);
+      state.pushWatermarkMs = math.max(
+        state.pushWatermarkMs ?? 0,
+        nextWatermark.millisecondsSinceEpoch,
+      );
+      state.prune(_deltaGrace);
+      state.lastSyncAtMs = DateTime.now().millisecondsSinceEpoch;
+      await _saveState(state);
       _lastPushAt = DateTime.now();
-      _addAction(reason: reason, message: 'Pushed snapshot.', success: true);
-      if (_status != CloudSyncStatus.online) {
-        _setStatus(CloudSyncStatus.online);
+      _pushFailures = 0;
+      final count = plan.writes.length + (settings == null ? 0 : 1);
+      _addAction(
+        reason: reason,
+        message: 'Uploaded $count change${count == 1 ? '' : 's'}.',
+        success: true,
+      );
+      if (gen == _generation) {
+        _lastError = null;
+        _setStatus(CloudSyncStatus.online, 'Up to date.');
       }
-      // The push uploaded the full local snapshot, so every local sale is now
-      // safely backed up. Mark them and let retention evict old paid rows.
-      unawaited(() async {
-        await _saleRepo.markAllLocalSalesBackedUp();
-        await LocalRetentionService.instance.run();
-      }());
+      unawaited(LocalRetentionService.instance.run());
     } catch (e) {
-      _lastError = e.toString();
-      _addLog('Push failed: $e');
-      _addAction(reason: reason, message: 'Push failed: $e', success: false);
-      // Firestore buffers writes while offline; most "failures" are network
-      // hiccups that don't need escalation. Stay "online" unless it's a
-      // configuration problem.
-      if (_status == CloudSyncStatus.online) {
-        _setStatus(CloudSyncStatus.offline);
-      }
+      if (gen == _generation) _onPushFailure(e, reason);
     } finally {
       _pushing = false;
+      _pendingUploads = 0;
       notifyListeners();
-      if (_pendingPush) {
+      // A trigger that arrived meanwhile (possibly from a newer start while
+      // this upload waited for its acknowledgement) runs now.
+      if (_running && (_pendingPush || (gen == _generation && hasBacklog))) {
         _pendingPush = false;
-        unawaited(_pushDirty(reason: 'coalesced'));
+        unawaited(triggerSync(reason: 'coalesced'));
       }
     }
   }
 
-  Future<void> _pushSnapshot(String shopId, SyncData data) async {
-    final db = FirebaseFirestore.instance;
-    final shopRef = db.collection(FirestorePaths.shopsCollection).doc(shopId);
-    final deviceId = data.deviceId;
-
-    // Collect (collectionName, docId, payload) tuples so we can chunk into
-    // batches of up to [_batchLimit] writes each.
-    final writes = <_PendingWrite>[];
-
-    for (final p in data.products) {
-      writes.add(_PendingWrite(
-        FirestorePaths.productsSubcollection,
-        p.id,
-        CloudEntityMapper.productToDoc(p, deviceId: deviceId),
-      ));
-    }
-    for (final id in data.deletedProductIds) {
-      writes.add(_PendingWrite(
-        FirestorePaths.productsSubcollection,
-        id,
-        _tombstoneDoc(id: id, deviceId: deviceId),
-      ));
-    }
-    for (final c in data.categories) {
-      writes.add(_PendingWrite(
-        FirestorePaths.categoriesSubcollection,
-        c.id,
-        CloudEntityMapper.categoryToDoc(c, deviceId: deviceId),
-      ));
-    }
-    for (final id in data.deletedCategoryIds) {
-      writes.add(_PendingWrite(
-        FirestorePaths.categoriesSubcollection,
-        id,
-        _tombstoneDoc(id: id, deviceId: deviceId),
-      ));
-    }
-    for (final c in data.customers) {
-      writes.add(_PendingWrite(
-        FirestorePaths.customersSubcollection,
-        c.id,
-        CloudEntityMapper.customerToDoc(c, deviceId: deviceId),
-      ));
-    }
-    for (final id in data.deletedCustomerIds) {
-      writes.add(_PendingWrite(
-        FirestorePaths.customersSubcollection,
-        id,
-        _tombstoneDoc(id: id, deviceId: deviceId),
-      ));
-    }
-    for (final e in data.employees) {
-      writes.add(_PendingWrite(
-        FirestorePaths.employeesSubcollection,
-        e.id,
-        CloudEntityMapper.employeeToDoc(e, deviceId: deviceId),
-      ));
-    }
-    for (final id in data.deletedEmployeeIds) {
-      writes.add(_PendingWrite(
-        FirestorePaths.employeesSubcollection,
-        id,
-        _tombstoneDoc(id: id, deviceId: deviceId),
-      ));
-    }
-    for (final e in data.expenses) {
-      writes.add(_PendingWrite(
-        FirestorePaths.expensesSubcollection,
-        e.id,
-        CloudEntityMapper.expenseToDoc(e, deviceId: deviceId),
-      ));
-    }
-    for (final id in data.deletedExpenseIds) {
-      writes.add(_PendingWrite(
-        FirestorePaths.expensesSubcollection,
-        id,
-        _tombstoneDoc(id: id, deviceId: deviceId),
-      ));
-    }
-    for (final s in data.sales) {
-      writes.add(_PendingWrite(
-        FirestorePaths.salesSubcollection,
-        s.id,
-        CloudEntityMapper.saleToDoc(s, deviceId: deviceId),
-      ));
-    }
-    for (final id in data.deletedSaleIds) {
-      writes.add(_PendingWrite(
-        FirestorePaths.salesSubcollection,
-        id,
-        _tombstoneDoc(id: id, deviceId: deviceId),
-      ));
-    }
-    for (final s in data.stores) {
-      writes.add(_PendingWrite(
-        FirestorePaths.storesSubcollection,
-        s.id,
-        CloudEntityMapper.storeToDoc(s, deviceId: deviceId),
-      ));
-    }
-    for (final id in data.deletedStoreIds) {
-      writes.add(_PendingWrite(
-        FirestorePaths.storesSubcollection,
-        id,
-        _tombstoneDoc(id: id, deviceId: deviceId),
-      ));
-    }
-    for (final m in data.inventoryMovements) {
-      writes.add(_PendingWrite(
-        FirestorePaths.inventoryMovementsSubcollection,
-        m.id,
-        CloudEntityMapper.inventoryMovementToDoc(m, deviceId: deviceId),
-      ));
-    }
-    for (final e in data.customerCreditEntries) {
-      writes.add(_PendingWrite(
-        FirestorePaths.customerCreditEntriesSubcollection,
-        e.id,
-        CloudEntityMapper.customerCreditEntryToDoc(e, deviceId: deviceId),
-      ));
-    }
-    for (final id in data.deletedCustomerCreditEntryIds) {
-      writes.add(_PendingWrite(
-        FirestorePaths.customerCreditEntriesSubcollection,
-        id,
-        _tombstoneDoc(id: id, deviceId: deviceId),
-      ));
+  /// Writes [writes] (+ settings) in batches of ≤ [_batchLimit]. Completes
+  /// when the server acknowledged every batch — offline this waits (the
+  /// writes stay queued in the Firestore SDK) while the `_pushing` flag
+  /// coalesces further triggers. Each acknowledged batch updates the
+  /// bookkeeping immediately, so a partial failure is not re-uploaded.
+  Future<void> _commit(
+    String shopId,
+    CloudSyncState state,
+    List<CloudPushWrite> writes,
+    ShopAppSettings? settings,
+  ) async {
+    final deviceId = await _syncService.getDeviceId();
+    final shopRef = FirebaseFirestore.instance
+        .collection(FirestorePaths.shopsCollection)
+        .doc(shopId);
+    final chunks = CloudPushPlanner.chunk(writes, _batchLimit);
+    if (settings != null &&
+        (chunks.isEmpty || chunks.last.length >= _batchLimit)) {
+      chunks.add(<CloudPushWrite>[]);
     }
 
-    if (writes.isEmpty && (data.shopAppSettings == null || data.shopAppSettings!.isEmpty)) {
+    _pendingUploads = writes.length + (settings == null ? 0 : 1);
+    _setStatus(
+      _status,
+      'Uploading $_pendingUploads change${_pendingUploads == 1 ? '' : 's'}…',
+    );
+    notifyListeners();
+
+    final commits = <Future<void>>[];
+    for (var i = 0; i < chunks.length; i++) {
+      final chunk = chunks[i];
+      final includeSettings = settings != null && i == chunks.length - 1;
+      final batch = FirebaseFirestore.instance.batch();
+      for (final w in chunk) {
+        final ref = shopRef.collection(w.targetCollection).doc(w.docId);
+        final payload = w.isTombstone
+            ? CloudEntityMapper.tombstoneDoc(w.docId, deviceId: deviceId)
+            : CloudEntityMapper.toDoc(w.record!, deviceId: deviceId);
+        batch.set(ref, payload, SetOptions(merge: true));
+      }
+      if (includeSettings) {
+        batch.set(
+          shopRef
+              .collection(FirestorePaths.settingsSubcollection)
+              .doc(ShopAppSettingsService.settingsDocId),
+          {
+            ...settings.toJson(),
+            CloudFieldKeys.cloudUpdatedAt: FieldValue.serverTimestamp(),
+          },
+          SetOptions(merge: true),
+        );
+      }
+      commits.add(batch.commit().then((_) async {
+        final saleVersions = <String, DateTime>{};
+        await SyncService.clearPendingCloudRelay(chunk.map((w) => w.key));
+        for (final w in chunk) {
+          final record = w.record;
+          if (record == null) {
+            state.pushedTombstones.add(w.key);
+          } else if (record.collection == SyncCollections.sales) {
+            saleVersions[record.id] = record.version;
+          } else {
+            state.rememberRemote(w.key, record.version.millisecondsSinceEpoch);
+          }
+        }
+        if (includeSettings) {
+          state.settingsPushedMs = settings.updatedAt.millisecondsSinceEpoch;
+        }
+        _pendingUploads = math.max(
+            0, _pendingUploads - chunk.length - (includeSettings ? 1 : 0));
+        await _saleRepo.markSalesBackedUp(saleVersions);
+        _schedulePersist(state);
+      }));
+    }
+    await Future.wait(commits);
+  }
+
+  /// Owner-only, and only when the stamped settings version is newer than
+  /// what we pushed and what the cloud holds. Never invents timestamps.
+  Future<ShopAppSettings?> _settingsToPush(CloudSyncState state) async {
+    if (!AccountService().current.isOwner) return null;
+    final local = await ShopAppSettingsService().snapshotForSync();
+    if (local == null) return null;
+    final version = local.updatedAt.millisecondsSinceEpoch;
+    if (version <= (state.settingsPushedMs ?? 0) ||
+        version <= (state.settingsRemoteMs ?? 0)) {
+      return null;
+    }
+    return local;
+  }
+
+  void _onPushFailure(Object e, String reason) {
+    final code = e is FirebaseException ? e.code : null;
+    _lastError =
+        code == null ? '$e' : '$code: ${(e as FirebaseException).message}';
+    _addAction(
+        reason: reason, message: 'Upload failed: $_lastError', success: false);
+    if (code == 'permission-denied') {
+      _halt('Cloud sync stopped: this account can no longer write the shop '
+          'data. Ask the shop owner to check your membership.');
       return;
     }
+    _pushFailures++;
+    final delay = _backoff(_pushFailures);
+    _retryPushTimer?.cancel();
+    _retryPushTimer = Timer(delay, () {
+      _retryPushTimer = null;
+      unawaited(_push('retry'));
+    });
+    _setStatus(
+      CloudSyncStatus.offline,
+      code == 'resource-exhausted'
+          ? 'Cloud quota reached. Changes are kept on this phone; retrying in '
+              '${_formatDelay(delay)}.'
+          : 'Upload failed. Changes are kept on this phone; retrying in '
+              '${_formatDelay(delay)}.',
+    );
+  }
 
-    for (var i = 0; i < writes.length; i += _batchLimit) {
-      final chunk = writes.sublist(
-        i,
-        (i + _batchLimit).clamp(0, writes.length),
-      );
-      final batch = db.batch();
-      for (final w in chunk) {
-        final ref = shopRef.collection(w.collection).doc(w.docId);
-        batch.set(ref, w.payload, SetOptions(merge: true));
+  // ======================= PULL =======================
+
+  CollectionReference<Map<String, dynamic>> _collection(
+    String shopId,
+    String collection,
+  ) {
+    return FirebaseFirestore.instance
+        .collection(FirestorePaths.shopsCollection)
+        .doc(shopId)
+        .collection(collection);
+  }
+
+  Future<void> _attachCollection(String collection, int gen) async {
+    final shopId = _shopId;
+    final state = _state;
+    if (gen != _generation || shopId == null || state == null) return;
+    await _listeners.remove(collection)?.cancel();
+    final col = _collection(shopId, collection);
+
+    var cursorMs = state.cursors[collection];
+    if (cursorMs == null && _boundedFirstSync.contains(collection)) {
+      try {
+        cursorMs = await _firstSyncBackfill(collection, col, state, gen);
+      } catch (e) {
+        _onListenerError(collection, e, gen);
+        return;
       }
-      await batch.commit();
+      if (cursorMs == null || gen != _generation) return;
     }
 
-    if (data.shopAppSettings != null && !data.shopAppSettings!.isEmpty) {
-      await shopRef
-          .collection(FirestorePaths.settingsSubcollection)
-          .doc(ShopAppSettingsService.settingsDocId)
-          .set({
-        ...data.shopAppSettings!.toJson(),
-        CloudFieldKeys.cloudUpdatedAt: FieldValue.serverTimestamp(),
-      }, SetOptions(merge: true));
+    Query<Map<String, dynamic>> query = col;
+    if (cursorMs != null && cursorMs > 0) {
+      query = col.where(
+        CloudFieldKeys.cloudUpdatedAt,
+        isGreaterThan: Timestamp.fromMillisecondsSinceEpoch(
+          cursorMs - _cursorGrace.inMilliseconds,
+        ),
+      );
     }
-
-    _addLog('Pushed ${writes.length} docs.');
+    _deadListeners.remove(collection);
+    // includeMetadataChanges: we need the cache -> server transition to
+    // know the first download finished (no extra reads are charged).
+    _listeners[collection] =
+        query.snapshots(includeMetadataChanges: true).listen(
+              (snap) => _enqueue(() => _handleSnapshot(collection, snap, gen)),
+              onError: (Object e) => _onListenerError(collection, e, gen),
+            );
   }
 
-  Map<String, dynamic> _tombstoneDoc({
-    required String id,
-    required String deviceId,
-  }) {
-    return {
-      'id': id,
-      CloudFieldKeys.deleted: true,
-      CloudFieldKeys.lastWriterDeviceId: deviceId,
-      CloudFieldKeys.cloudUpdatedAt: FieldValue.serverTimestamp(),
-    };
+  /// First sync of a bounded collection: remember the newest server write,
+  /// pull only the recent window (and unpaid sales), then listen from the
+  /// newest write onwards. Returns the cursor, or null when stopped.
+  Future<int?> _firstSyncBackfill(
+    String collection,
+    CollectionReference<Map<String, dynamic>> col,
+    CloudSyncState state,
+    int gen,
+  ) async {
+    const server = GetOptions(source: Source.server);
+    final latest = await col
+        .orderBy(CloudFieldKeys.cloudUpdatedAt, descending: true)
+        .limit(1)
+        .get(server);
+    if (gen != _generation) return null;
+    if (latest.docs.isEmpty) return 0; // Empty collection: listen to all.
+    final latestMs =
+        CloudEntityMapper.cloudUpdatedAtMs(latest.docs.first.data()) ?? 0;
+
+    final days = await LocalRetentionService.instance.localWindowDays();
+    final floor = DateTime.now()
+        .subtract(Duration(days: math.max(days, firstSyncWindow.inDays)))
+        .toIso8601String();
+    final snaps = <QuerySnapshot<Map<String, dynamic>>>[
+      await col.where('createdAt', isGreaterThanOrEqualTo: floor).get(server),
+      if (collection == SyncCollections.sales)
+        await col.where(CloudFieldKeys.amountDue, isGreaterThan: 0).get(server),
+    ];
+    if (gen != _generation) return null;
+    final docs = [for (final s in snaps) ...s.docs];
+    final imported = await _enqueue(() => _importDocs(collection, docs, state));
+    if (gen != _generation) return null;
+    if (imported != true) {
+      throw StateError('Local import of $collection failed.');
+    }
+    if (latestMs > (state.cursors[collection] ?? 0)) {
+      state.cursors[collection] = latestMs;
+      _schedulePersist(state);
+    }
+    _addLog('First sync: loaded ${docs.length} recent $collection.');
+    return latestMs;
   }
 
-  bool _isApprovedForShopSync() {
-    final account = AccountService().current;
-    if (account.firebaseUnavailable) {
-      return true;
+  void _attachSettings(int gen) {
+    final shopId = _shopId;
+    if (gen != _generation || shopId == null) return;
+    unawaited(_settingsListener?.cancel());
+    _deadListeners.remove(_settingsTarget);
+    _settingsListener = FirebaseFirestore.instance
+        .collection(FirestorePaths.shopsCollection)
+        .doc(shopId)
+        .collection(FirestorePaths.settingsSubcollection)
+        .doc(ShopAppSettingsService.settingsDocId)
+        .snapshots(includeMetadataChanges: true)
+        .listen(
+          (snap) => _enqueue(() => _handleSettingsSnapshot(snap, gen)),
+          onError: (Object e) => _onListenerError(_settingsTarget, e, gen),
+        );
+  }
+
+  /// Runs snapshot handlers one at a time, in arrival order.
+  Future<T?> _enqueue<T>(Future<T> Function() task) {
+    final result = _snapshotQueue.then((_) => task());
+    _snapshotQueue = result.then<void>((_) {}, onError: (Object e) {
+      _addLog('Snapshot handling failed: $e');
+    });
+    return result.then<T?>((v) => v, onError: (_) => null);
+  }
+
+  Future<void> _handleSnapshot(
+    String collection,
+    QuerySnapshot<Map<String, dynamic>> snap,
+    int gen,
+  ) async {
+    final state = _state;
+    if (gen != _generation || state == null) return;
+    final docs = <DocumentSnapshot<Map<String, dynamic>>>[
+      for (final change in snap.docChanges)
+        // Skip removals and our own not-yet-acknowledged local writes.
+        if (change.type != DocumentChangeType.removed &&
+            !change.doc.metadata.hasPendingWrites)
+          change.doc,
+    ];
+    final fromCache = snap.metadata.isFromCache;
+    final ok = await _importDocs(
+      collection,
+      docs,
+      state,
+      // Only a server snapshot proves nothing older is missing: a cache
+      // snapshot may lack other devices' writes, and a cursor advanced past
+      // them would skip them on every later start.
+      serverCursorMs: fromCache ? null : _newestServerWrite(snap),
+    );
+    if (gen != _generation) return;
+    if (!ok) {
+      // Cursor not advanced: re-attach so the listener re-reads from it.
+      _onListenerError(
+          collection, StateError('Local import of $collection failed.'), gen);
+      return;
     }
-    if (!account.allowsAppAccess) {
-      return false;
+    _onServerData(collection, fromCache);
+  }
+
+  /// Newest `cloudUpdatedAt` among the acknowledged docs of a server
+  /// snapshot (the whole result set: unchanged docs were imported earlier).
+  static int _newestServerWrite(QuerySnapshot<Map<String, dynamic>> snap) {
+    var newest = 0;
+    for (final doc in snap.docs) {
+      if (doc.metadata.hasPendingWrites) continue;
+      final ts = CloudEntityMapper.cloudUpdatedAtMs(doc.data()) ?? 0;
+      if (ts > newest) newest = ts;
     }
-    final shopId = _shopService.cachedShopId;
-    if (shopId == null || shopId.isEmpty) {
-      return false;
+    return newest;
+  }
+
+  Future<void> _handleSettingsSnapshot(
+    DocumentSnapshot<Map<String, dynamic>> snap,
+    int gen,
+  ) async {
+    final state = _state;
+    if (gen != _generation || state == null) return;
+    final data = snap.data();
+    if (data != null && !snap.metadata.hasPendingWrites) {
+      final incoming = ShopAppSettings.fromJson(data);
+      final version = incoming.updatedAt.millisecondsSinceEpoch;
+      if (version > (state.settingsRemoteMs ?? 0)) {
+        state.settingsRemoteMs = version;
+        _schedulePersist(state);
+      }
+      final merged = await SyncService.runExclusive(
+        () => ShopAppSettingsService().mergeIncoming(incoming),
+      );
+      if (merged) {
+        SyncEventBus.instance.emit(reason: 'cloud_app_settings');
+        _addAction(
+          reason: 'pull_settings',
+          message: 'Updated shop settings from the owner.',
+          success: true,
+        );
+      }
     }
-    if (account.shopId != null && account.shopId != shopId) {
-      return false;
+    if (gen == _generation) {
+      _onServerData(_settingsTarget, snap.metadata.isFromCache);
+    }
+  }
+
+  void _onServerData(String target, bool fromCache) {
+    if (fromCache) {
+      if (_status == CloudSyncStatus.online &&
+          _awaitingServerSnapshot.isEmpty &&
+          _pendingUploads == 0) {
+        _setStatus(
+          CloudSyncStatus.offline,
+          'Offline. Changes are saved on this phone and upload when the '
+          'connection returns.',
+        );
+        notifyListeners();
+      }
+      return;
+    }
+    _listenerFailures = 0;
+    final state = _state;
+    if (state != null) {
+      state.lastSyncAtMs = DateTime.now().millisecondsSinceEpoch;
+      _schedulePersist(state);
+    }
+    final wasAwaiting = _awaitingServerSnapshot.remove(target);
+    if (wasAwaiting && _awaitingServerSnapshot.isEmpty) {
+      _addLog('Shop data downloaded.');
+      if (_pendingPush) unawaited(_push('initial_pull_done'));
+    }
+    if (_awaitingServerSnapshot.isEmpty &&
+        (_status != CloudSyncStatus.online || wasAwaiting)) {
+      _lastError = null;
+      _setStatus(CloudSyncStatus.online, 'Up to date.');
+    }
+    notifyListeners();
+  }
+
+  /// Imports [docs] of [collection] and records their versions as known
+  /// remote (echo suppression). Advances the cursor to [serverCursorMs]
+  /// (server snapshots only). Returns false when the local import failed
+  /// (cursor left untouched).
+  Future<bool> _importDocs(
+    String collection,
+    List<DocumentSnapshot<Map<String, dynamic>>> docs,
+    CloudSyncState state, {
+    int? serverCursorMs,
+  }) async {
+    final builder = SyncDataBuilder();
+    final remoteVersions = <String, int>{};
+    final tombstoneKeys = <String>[];
+    for (final doc in docs) {
+      final data = doc.data();
+      if (data == null) continue;
+      if (CloudEntityMapper.isDeleted(data)) {
+        builder.addTombstone(collection, doc.id);
+        tombstoneKeys.add(SyncCollections.key(collection, doc.id));
+        continue;
+      }
+      final record = CloudEntityMapper.recordFromDoc(collection, data);
+      if (record == null) continue;
+      builder.add(record);
+      if (collection != SyncCollections.sales) {
+        remoteVersions[record.key] = record.version.millisecondsSinceEpoch;
+      }
+    }
+
+    if (!builder.isEmpty) {
+      final result = await _syncService.importData(
+        builder.build(deviceId: 'cloud'),
+        origin: ImportOrigin.cloud,
+      );
+      if (!result.success) {
+        _addLog('Import of $collection failed: ${result.message}');
+        return false;
+      }
+      if (result.totalImported > 0) {
+        _addAction(
+          reason: 'pull_$collection',
+          message: 'Merged ${result.totalImported} $collection change'
+              '${result.totalImported == 1 ? '' : 's'}.',
+          success: true,
+        );
+      }
+    }
+    remoteVersions.forEach(state.rememberRemote);
+    state.pushedTombstones.addAll(tombstoneKeys);
+    final cursor = serverCursorMs;
+    final cursorMoved =
+        cursor != null && cursor > (state.cursors[collection] ?? 0);
+    if (cursorMoved) state.cursors[collection] = cursor;
+    if (cursorMoved || remoteVersions.isNotEmpty || tombstoneKeys.isNotEmpty) {
+      _schedulePersist(state);
     }
     return true;
   }
 
-  /// One-shot download of the shop's shared data so new team devices
-  /// inherit the owner's catalog/settings before uploading local state.
-  Future<void> _pullFullShopSnapshot(String shopId) async {
-    if (_initialPullDone) {
+  void _onListenerError(String target, Object e, int gen) {
+    if (gen != _generation || !_running) return;
+    final code = e is FirebaseException ? e.code : null;
+    _addLog('Listener error ($target): ${code ?? e}');
+    if (code == 'permission-denied') {
+      _halt('Cloud sync stopped: this account can no longer read the shop '
+          'data. Ask the shop owner to check your membership.');
       return;
     }
+    // A listener that errored is dead: drop it and re-attach with backoff.
+    if (target == _settingsTarget) {
+      unawaited(_settingsListener?.cancel());
+      _settingsListener = null;
+    } else {
+      unawaited(_listeners.remove(target)?.cancel());
+    }
+    _deadListeners.add(target);
+    _listenerFailures++;
+    final delay = _backoff(_listenerFailures);
+    _reattachTimer ??= Timer(delay, _reattachDead);
+    _lastError =
+        code == null ? '$e' : '$code: ${(e as FirebaseException).message}';
+    _setStatus(
+      CloudSyncStatus.offline,
+      code == 'resource-exhausted'
+          ? 'Cloud quota reached. Retrying in ${_formatDelay(delay)}.'
+          : 'Connection problem. Retrying in ${_formatDelay(delay)}.',
+    );
+    notifyListeners();
+  }
+
+  void _reattachDead() {
+    _reattachTimer = null;
+    if (!_running || _blockedByShopMismatch) return;
+    final gen = _generation;
+    final dead = Set<String>.of(_deadListeners);
+    _deadListeners.clear();
+    for (final target in dead) {
+      if (target == _settingsTarget) {
+        _attachSettings(gen);
+      } else {
+        unawaited(_attachCollection(target, gen));
+      }
+    }
+  }
+
+  // ======================= STATE / HELPERS =======================
+
+  Duration _backoff(int failures) {
+    final exp = math.min(failures - 1, 10);
+    final ms = _baseBackoff.inMilliseconds * math.pow(2, exp).toInt();
+    return Duration(milliseconds: math.min(ms, _maxBackoff.inMilliseconds));
+  }
+
+  String _formatDelay(Duration d) =>
+      d.inMinutes >= 1 ? '${d.inMinutes} min' : '${d.inSeconds} s';
+
+  void _schedulePersist(CloudSyncState state) {
+    _persistTimer?.cancel();
+    _persistTimer = Timer(_persistDelay, () {
+      _persistTimer = null;
+      unawaited(_saveState(state));
+    });
+  }
+
+  Future<void> _saveState(CloudSyncState state) async {
     try {
-      final db = FirebaseFirestore.instance;
-      final shopRef =
-          db.collection(FirestorePaths.shopsCollection).doc(shopId);
-      final deviceId = await _syncService.getDeviceId();
+      await state.save();
+    } catch (e) {
+      _addLog('Saving sync state failed: $e');
+    }
+  }
+
+  /// Whether the old full-snapshot sync ever ran on this phone.
+  Future<bool> _hasLegacyPrefs() async {
+    try {
       final prefs = await SharedPreferences.getInstance();
-      var maxCursor = Timestamp.fromMillisecondsSinceEpoch(0);
-
-      void trackCursor(Map<String, dynamic> data) {
-        final ts = data[CloudFieldKeys.cloudUpdatedAt];
-        if (ts is Timestamp && ts.compareTo(maxCursor) > 0) {
-          maxCursor = ts;
-        }
-      }
-
-      Future<List<T>> readLiveTracked<T>(
-        String collection,
-        T? Function(Map<String, dynamic> doc) decode,
-      ) async {
-        final snap = await shopRef.collection(collection).get();
-        final out = <T>[];
-        for (final doc in snap.docs) {
-          final data = doc.data();
-          trackCursor(data);
-          if (CloudEntityMapper.isDeleted(data)) {
-            continue;
-          }
-          final value = decode(data);
-          if (value != null) {
-            out.add(value);
-          }
-        }
-        return out;
-      }
-
-      Future<List<String>> readTombstonesTracked(String collection) async {
-        final snap = await shopRef.collection(collection).get();
-        final out = <String>[];
-        for (final doc in snap.docs) {
-          trackCursor(doc.data());
-          if (CloudEntityMapper.isDeleted(doc.data())) {
-            out.add(doc.id);
-          }
-        }
-        return out;
-      }
-
-      final products = await readLiveTracked(
-        FirestorePaths.productsSubcollection,
-        CloudEntityMapper.productFromDoc,
-      );
-      final categories = await readLiveTracked(
-        FirestorePaths.categoriesSubcollection,
-        CloudEntityMapper.categoryFromDoc,
-      );
-      final customers = await readLiveTracked(
-        FirestorePaths.customersSubcollection,
-        CloudEntityMapper.customerFromDoc,
-      );
-      final employees = await readLiveTracked(
-        FirestorePaths.employeesSubcollection,
-        CloudEntityMapper.employeeFromDoc,
-      );
-      final expenses = await readLiveTracked(
-        FirestorePaths.expensesSubcollection,
-        CloudEntityMapper.expenseFromDoc,
-      );
-      final sales = await readLiveTracked(
-        FirestorePaths.salesSubcollection,
-        CloudEntityMapper.saleFromDoc,
-      );
-      final stores = await readLiveTracked(
-        FirestorePaths.storesSubcollection,
-        CloudEntityMapper.storeFromDoc,
-      );
-      final inventoryMovements = await readLiveTracked(
-        FirestorePaths.inventoryMovementsSubcollection,
-        CloudEntityMapper.inventoryMovementFromDoc,
-      );
-      final customerCreditEntries = await readLiveTracked(
-        FirestorePaths.customerCreditEntriesSubcollection,
-        CloudEntityMapper.customerCreditEntryFromDoc,
-      );
-
-      final deletedProductIds =
-          await readTombstonesTracked(FirestorePaths.productsSubcollection);
-      final deletedCategoryIds =
-          await readTombstonesTracked(FirestorePaths.categoriesSubcollection);
-      final deletedCustomerIds =
-          await readTombstonesTracked(FirestorePaths.customersSubcollection);
-      final deletedEmployeeIds =
-          await readTombstonesTracked(FirestorePaths.employeesSubcollection);
-      final deletedExpenseIds =
-          await readTombstonesTracked(FirestorePaths.expensesSubcollection);
-      final deletedStoreIds =
-          await readTombstonesTracked(FirestorePaths.storesSubcollection);
-      final deletedCustomerCreditEntryIds = await readTombstonesTracked(
-        FirestorePaths.customerCreditEntriesSubcollection,
-      );
-      final deletedSaleIds =
-          await readTombstonesTracked(FirestorePaths.salesSubcollection);
-
-      final incoming = SyncData(
-        products: products,
-        categories: categories,
-        customers: customers,
-        employees: employees,
-        expenses: expenses,
-        sales: sales,
-        stores: stores,
-        inventoryMovements: inventoryMovements,
-        customerCreditEntries: customerCreditEntries,
-        deletedProductIds: deletedProductIds,
-        deletedCategoryIds: deletedCategoryIds,
-        deletedCustomerIds: deletedCustomerIds,
-        deletedEmployeeIds: deletedEmployeeIds,
-        deletedExpenseIds: deletedExpenseIds,
-        deletedStoreIds: deletedStoreIds,
-        deletedCustomerCreditEntryIds: deletedCustomerCreditEntryIds,
-        deletedSaleIds: deletedSaleIds,
-        deviceId: deviceId,
-      );
-
-      final result = await _syncService.importData(
-        incoming,
-        strategy: SyncStrategy.merge,
-      );
-
-      final cursorMs = maxCursor.toDate().millisecondsSinceEpoch;
-      if (cursorMs > 0) {
-        for (final collection in FirestorePaths.syncedEntityCollections) {
-          await prefs.setInt(_cursorKey(collection), cursorMs);
-        }
-      }
-
-      _initialPullDone = true;
-      SyncEventBus.instance.emit(reason: 'cloud_full_pull');
-      _addAction(
-        reason: 'pull_full_shop',
-        message: 'Loaded ${result.totalImported} shared shop records.',
-        success: result.success,
-      );
-      _addLog('Initial shop snapshot merged (${result.totalImported} updates).');
-    } catch (e) {
-      _addLog('Initial shop pull failed: $e');
+      return prefs.getKeys().any((k) => k.startsWith(_legacyCursorPrefix));
+    } catch (_) {
+      return false;
     }
   }
 
-  // ======================= PULL / LISTEN =======================
-
-  Future<void> _attachListeners() async {
-    final id = _shopId;
-    if (id == null || id.isEmpty) return;
-
-    for (final sub in _listeners.values) {
-      await sub.cancel();
-    }
-    _listeners.clear();
-
-    final prefs = await SharedPreferences.getInstance();
-    for (final collection in FirestorePaths.syncedEntityCollections) {
-      final cursor = _readCursor(prefs, collection);
-      final query = FirebaseFirestore.instance
-          .collection(FirestorePaths.shopsCollection)
-          .doc(id)
-          .collection(collection)
-          .where(CloudFieldKeys.cloudUpdatedAt, isGreaterThan: cursor);
-
-      _listeners[collection] = query.snapshots().listen(
-        (snap) => _handleSnapshot(collection, snap),
-        onError: (Object e) {
-          _addLog('Listener error ($collection): $e');
-          _lastError = e.toString();
-          if (_status == CloudSyncStatus.online) {
-            _setStatus(CloudSyncStatus.offline);
-            notifyListeners();
-          }
-        },
-      );
-    }
-
-    await _appSettingsListener?.cancel();
-    _appSettingsListener = FirebaseFirestore.instance
-        .collection(FirestorePaths.shopsCollection)
-        .doc(id)
-        .collection(FirestorePaths.settingsSubcollection)
-        .doc(ShopAppSettingsService.settingsDocId)
-        .snapshots()
-        .listen(
-      (snap) => unawaited(_handleAppSettingsSnapshot(snap)),
-      onError: (Object e) {
-        _addLog('Listener error (settings/app): $e');
-        _lastError = e.toString();
-      },
-    );
-
-    await _pinSettingsListener?.cancel();
-    _pinSettingsListener = FirebaseFirestore.instance
-        .collection(FirestorePaths.shopsCollection)
-        .doc(id)
-        .collection(FirestorePaths.settingsSubcollection)
-        .doc(ShopPinService.settingsDocId)
-        .snapshots()
-        .listen(
-      (snap) => unawaited(_handlePinSettingsSnapshot(snap)),
-      onError: (Object e) {
-        _addLog('Listener error (settings/pin): $e');
-        _lastError = e.toString();
-      },
-    );
-  }
-
-  Future<void> _handlePinSettingsSnapshot(
-    DocumentSnapshot<Map<String, dynamic>> snapshot,
-  ) async {
-    if (!snapshot.exists || snapshot.data() == null) {
-      return;
-    }
-    final account = AccountService().current;
-    if (!account.isStaff || account.shopId == null) {
-      return;
-    }
+  /// Drops cursors written by the old full-snapshot sync (not shop-scoped).
+  Future<void> _removeLegacyPrefs() async {
     try {
-      final loaded = await ShopPinService().loadForStaff(account.shopId!);
-      if (loaded == null) {
-        return;
-      }
-      await PinService().importShopOwnerPin(
-        pin: loaded.pin,
-        preferences: loaded.preferences,
-      );
-      SyncEventBus.instance.emit(reason: 'shop_pin_updated');
-      _addAction(
-        reason: 'pull_settings_pin',
-        message: 'Updated shop PIN from owner.',
-        success: true,
-      );
-    } catch (e) {
-      _addLog('Error handling settings/pin snapshot: $e');
-    }
-  }
-
-  Future<void> _handleAppSettingsSnapshot(
-    DocumentSnapshot<Map<String, dynamic>> snapshot,
-  ) async {
-    if (!snapshot.exists || snapshot.data() == null) {
-      return;
-    }
-    try {
-      final incoming = ShopAppSettings.fromJson(snapshot.data()!);
-      final merged = await ShopAppSettingsService().mergeIncoming(incoming);
-      if (merged) {
-        SyncEventBus.instance.emit(reason: 'cloud_app_settings');
-        _addAction(
-          reason: 'pull_settings_app',
-          message: 'Merged shop app settings.',
-          success: true,
-        );
-      }
-    } catch (e) {
-      _addLog('Error handling settings/app snapshot: $e');
-    }
-  }
-
-  Timestamp _readCursor(SharedPreferences prefs, String collection) {
-    final key = _cursorKey(collection);
-    final ms = prefs.getInt(key);
-    if (ms == null) {
-      return Timestamp.fromMillisecondsSinceEpoch(0);
-    }
-    return Timestamp.fromMillisecondsSinceEpoch(ms);
-  }
-
-  String _cursorKey(String collection) => 'cloud_last_pulled_$collection';
-
-  Future<void> _handleSnapshot(
-    String collection,
-    QuerySnapshot<Map<String, dynamic>> snapshot,
-  ) async {
-    if (snapshot.docChanges.isEmpty) return;
-
-    try {
-      final products = <Product>[];
-      final categories = <Category>[];
-      final customers = <Customer>[];
-      final employees = <Employee>[];
-      final expenses = <Expense>[];
-      final sales = <Sale>[];
-      final stores = <Store>[];
-      final movements = <InventoryMovement>[];
-      final creditEntries = <CustomerCreditEntry>[];
-      final deletedProductIds = <String>[];
-      final deletedCategoryIds = <String>[];
-      final deletedCustomerIds = <String>[];
-      final deletedEmployeeIds = <String>[];
-      final deletedExpenseIds = <String>[];
-      final deletedStoreIds = <String>[];
-      final deletedCreditEntryIds = <String>[];
-      final deletedSaleIds = <String>[];
-
-      Timestamp cursor = Timestamp.fromMillisecondsSinceEpoch(0);
-
-      for (final change in snapshot.docChanges) {
-        final data = change.doc.data();
-        if (data == null) continue;
-
-        final cloudTs = data[CloudFieldKeys.cloudUpdatedAt];
-        if (cloudTs is Timestamp && cloudTs.compareTo(cursor) > 0) {
-          cursor = cloudTs;
-        }
-
-        final deleted = CloudEntityMapper.isDeleted(data);
-        final id = change.doc.id;
-
-        switch (collection) {
-          case FirestorePaths.productsSubcollection:
-            if (deleted) {
-              deletedProductIds.add(id);
-            } else {
-              final v = CloudEntityMapper.productFromDoc(data);
-              if (v != null) products.add(v);
-            }
-            break;
-          case FirestorePaths.categoriesSubcollection:
-            if (deleted) {
-              deletedCategoryIds.add(id);
-            } else {
-              final v = CloudEntityMapper.categoryFromDoc(data);
-              if (v != null) categories.add(v);
-            }
-            break;
-          case FirestorePaths.customersSubcollection:
-            if (deleted) {
-              deletedCustomerIds.add(id);
-            } else {
-              final v = CloudEntityMapper.customerFromDoc(data);
-              if (v != null) customers.add(v);
-            }
-            break;
-          case FirestorePaths.employeesSubcollection:
-            if (deleted) {
-              deletedEmployeeIds.add(id);
-            } else {
-              final v = CloudEntityMapper.employeeFromDoc(data);
-              if (v != null) employees.add(v);
-            }
-            break;
-          case FirestorePaths.expensesSubcollection:
-            if (deleted) {
-              deletedExpenseIds.add(id);
-            } else {
-              final v = CloudEntityMapper.expenseFromDoc(data);
-              if (v != null) expenses.add(v);
-            }
-            break;
-          case FirestorePaths.salesSubcollection:
-            if (deleted) {
-              deletedSaleIds.add(id);
-            } else {
-              final v = CloudEntityMapper.saleFromDoc(data);
-              if (v != null) sales.add(v);
-            }
-            break;
-          case FirestorePaths.storesSubcollection:
-            if (deleted) {
-              deletedStoreIds.add(id);
-            } else {
-              final v = CloudEntityMapper.storeFromDoc(data);
-              if (v != null) stores.add(v);
-            }
-            break;
-          case FirestorePaths.inventoryMovementsSubcollection:
-            final v = CloudEntityMapper.inventoryMovementFromDoc(data);
-            if (v != null) movements.add(v);
-            break;
-          case FirestorePaths.customerCreditEntriesSubcollection:
-            if (deleted) {
-              deletedCreditEntryIds.add(id);
-            } else {
-              final v = CloudEntityMapper.customerCreditEntryFromDoc(data);
-              if (v != null) creditEntries.add(v);
-            }
-            break;
+      final prefs = await SharedPreferences.getInstance();
+      for (final key in prefs.getKeys().toList()) {
+        if (key.startsWith(_legacyCursorPrefix)) {
+          await prefs.remove(key);
         }
       }
-
-      final hasPayload = products.isNotEmpty ||
-          categories.isNotEmpty ||
-          customers.isNotEmpty ||
-          employees.isNotEmpty ||
-          expenses.isNotEmpty ||
-          sales.isNotEmpty ||
-          stores.isNotEmpty ||
-          movements.isNotEmpty ||
-          creditEntries.isNotEmpty ||
-          deletedProductIds.isNotEmpty ||
-          deletedCategoryIds.isNotEmpty ||
-          deletedCustomerIds.isNotEmpty ||
-          deletedEmployeeIds.isNotEmpty ||
-          deletedExpenseIds.isNotEmpty ||
-          deletedStoreIds.isNotEmpty ||
-          deletedCreditEntryIds.isNotEmpty ||
-          deletedSaleIds.isNotEmpty;
-
-      if (!hasPayload) return;
-
-      final deviceId = await _syncService.getDeviceId();
-      final incoming = SyncData(
-        products: products,
-        categories: categories,
-        customers: customers,
-        employees: employees,
-        expenses: expenses,
-        sales: sales,
-        stores: stores,
-        inventoryMovements: movements,
-        customerCreditEntries: creditEntries,
-        deletedProductIds: deletedProductIds,
-        deletedCategoryIds: deletedCategoryIds,
-        deletedCustomerIds: deletedCustomerIds,
-        deletedEmployeeIds: deletedEmployeeIds,
-        deletedExpenseIds: deletedExpenseIds,
-        deletedStoreIds: deletedStoreIds,
-        deletedCustomerCreditEntryIds: deletedCreditEntryIds,
-        deletedSaleIds: deletedSaleIds,
-        deviceId: deviceId,
-      );
-
-      final result = await _syncService.importData(
-        incoming,
-        strategy: SyncStrategy.merge,
-      );
-
-      if (cursor.toDate().millisecondsSinceEpoch > 0) {
-        final prefs = await SharedPreferences.getInstance();
-        await prefs.setInt(
-          _cursorKey(collection),
-          cursor.toDate().millisecondsSinceEpoch,
-        );
-      }
-
-      _addAction(
-        reason: 'pull_$collection',
-        message: 'Merged ${result.totalImported} items from $collection.',
-        success: result.success,
-      );
-      if (_status != CloudSyncStatus.online) {
-        _setStatus(CloudSyncStatus.online);
-        notifyListeners();
-      }
-    } catch (e) {
-      _addLog('Error handling $collection snapshot: $e');
-    }
+    } catch (_) {}
   }
 
-  // ======================= STATUS / LOGGING =======================
-
-  void _setStatus(CloudSyncStatus next) {
-    if (_status == next) return;
+  void _setStatus(CloudSyncStatus next, String detail) {
     _status = next;
+    _statusDetail = detail;
   }
 
   void _addLog(String message) {
@@ -952,12 +1105,4 @@ class CloudSyncService extends ChangeNotifier {
     }
     _addLog('[$reason] $message');
   }
-}
-
-class _PendingWrite {
-  final String collection;
-  final String docId;
-  final Map<String, dynamic> payload;
-
-  const _PendingWrite(this.collection, this.docId, this.payload);
 }

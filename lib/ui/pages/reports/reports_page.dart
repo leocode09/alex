@@ -70,6 +70,7 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
   bool _cloudHistoryAvailable = false;
   bool _cloudHistoryLoading = false;
   List<Sale> _cloudHistorySales = const [];
+  bool _cloudHistoryTruncated = false;
   String? _cloudHistoryRangeKey;
 
   @override
@@ -149,11 +150,14 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
     _cloudHistoryRangeKey = key;
     _cloudHistoryLoading = true;
     WidgetsBinding.instance.addPostFrameCallback((_) async {
-      final results = await CloudHistoryService.instance
-          .fetchSalesByDateRange(range.start, range.end);
+      // Bounded read (newest first, capped) and cached per range by the
+      // service, so long periods like "All" stay quota-cheap.
+      final result = await CloudHistoryService.instance
+          .fetchHistory(range.start, range.end);
       if (!mounted) return;
       setState(() {
-        _cloudHistorySales = results;
+        _cloudHistorySales = result.sales;
+        _cloudHistoryTruncated = result.truncated;
         _cloudHistoryLoading = false;
       });
     });
@@ -168,8 +172,8 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
         width: double.infinity,
         color: Theme.of(context).colorScheme.surfaceContainerHighest,
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-        child: Row(
-          children: const [
+        child: const Row(
+          children: [
             SizedBox(
               width: 16,
               height: 16,
@@ -192,8 +196,12 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
             const SizedBox(width: 8),
             Expanded(
               child: Text(
-                'Including ${_cloudHistorySales.length} archived sale(s) from '
-                'the cloud for this period.',
+                _cloudHistoryTruncated
+                    ? 'Including the latest ${_cloudHistorySales.length} '
+                        'archived sales from the cloud. Older sales in this '
+                        'period are not loaded.'
+                    : 'Including ${_cloudHistorySales.length} archived '
+                        'sale(s) from the cloud for this period.',
                 style: const TextStyle(fontSize: 12),
               ),
             ),

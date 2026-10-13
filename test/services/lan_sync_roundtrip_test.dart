@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -10,6 +9,49 @@ import 'package:alex/models/sync_data.dart';
 import 'package:alex/repositories/product_repository.dart';
 import 'package:alex/services/lan_sync_service.dart';
 
+import 'lan_fake_peer.dart';
+
+const _shopKey = 'test-shop-lan-key';
+
+// Port 0: any free port, so parallel test processes never collide.
+LanSyncService _newService() => LanSyncService.forTesting(
+      access: (_) async =>
+          const LanAccess.allow(shopId: 'test-shop', key: _shopKey),
+      deviceId: () async => 'service-device',
+      listenPort: 0,
+    );
+
+Future<LanSyncService> _startService() async {
+  SharedPreferences.setMockInitialValues(<String, Object>{});
+  final service = _newService();
+  await service.initialize();
+  await service.start();
+  expect(
+    service.isRunning,
+    isTrue,
+    reason: 'LAN service failed to start: '
+        'status=${service.status} error=${service.lastError}',
+  );
+  return service;
+}
+
+Future<LanFakePeer> _connectVerifiedPeer(
+  LanSyncService service, {
+  String id = 'fake_peer',
+}) async {
+  final peer = await LanFakePeer.connect(
+    id: id,
+    key: _shopKey,
+    port: service.listenPort,
+  );
+  await waitFor(
+    () => service.connectedPeerIds.contains(id) && peer.serviceProved,
+    timeout: const Duration(seconds: 10),
+    label: 'mutual handshake with $id',
+  );
+  return peer;
+}
+
 /// End-to-end LAN sync latency probe: talks to the real [LanSyncService]
 /// over a real loopback TCP socket and measures how long each direction of
 /// the pipeline takes. Exists to catch regressions where sync still "works"
@@ -18,55 +60,14 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   test('LAN sync round-trip stays realtime', () async {
-    SharedPreferences.setMockInitialValues(<String, Object>{});
-
-    final service = LanSyncService();
-    service.configureApprovedShopForTesting('test-shop');
-    await service.initialize();
-    await service.start();
-    expect(
-      service.isRunning,
-      isTrue,
-      reason: 'LAN service failed to start: '
-          'status=${service.status} error=${service.lastError}',
-    );
-
-    // ---- fake peer over a real socket ----
-    final socket = await Socket.connect(
-      InternetAddress.loopbackIPv4,
-      LanSyncService.tcpPort,
-    );
-    socket.setOption(SocketOption.tcpNoDelay, true);
-    final received = <String>[];
-    final subscription = socket
-        .cast<List<int>>()
-        .transform(utf8.decoder)
-        .transform(const LineSplitter())
-        .listen(received.add);
-
-    void sendLine(Map<String, dynamic> message) {
-      socket.add(utf8.encode(jsonEncode(message)));
-      socket.add(const [10]);
-    }
-
-    sendLine({
-      'type': 'lan_hello',
-      'id': 'fake_peer',
-      'name': 'FakePeer',
-      'protocolVersion': LanSyncService.protocolVersion,
-      'shopId': 'test-shop',
-    });
-
-    await _waitFor(
-      () async => service.connectedPeerIds.contains('fake_peer'),
-      timeout: const Duration(seconds: 10),
-      label: 'handshake registers peer',
-    );
+    final service = await _startService();
+    final peer = await _connectVerifiedPeer(service);
 
     // ---- inbound: peer pushes one product; measure until it is queryable ----
     final incoming = SyncData(
       products: [
-        Product(id: 'inbound-1', name: 'Inbound Product', price: 1000, stock: 5),
+        Product(
+            id: 'inbound-1', name: 'Inbound Product', price: 1000, stock: 5),
       ],
       categories: const [],
       customers: const [],
@@ -77,7 +78,7 @@ void main() {
       deviceId: 'fake_peer',
     );
     final inboundWatch = Stopwatch()..start();
-    sendLine({
+    peer.send({
       'type': 'sync_data',
       'messageId': 'fake_peer-inbound-1',
       'protocolVersion': 2,
@@ -86,7 +87,7 @@ void main() {
       'sentAt': DateTime.now().toIso8601String(),
       'data': incoming.toJson(),
     });
-    await _waitFor(
+    await waitFor(
       () async {
         final products = await ProductRepository().getAllProducts();
         return products.any((p) => p.id == 'inbound-1');
@@ -101,11 +102,9 @@ void main() {
       Product(id: 'outbound-1', name: 'Outbound Product', price: 500, stock: 3),
     );
     final outboundWatch = Stopwatch()..start();
-    unawaited(service.triggerSync(reason: 'test_mutation'));
-    await _waitFor(
-      () async => received.any(
-        (line) => line.contains('"sync_data"') && line.contains('outbound-1'),
-      ),
+    service.triggerSync(reason: 'test_mutation');
+    await waitFor(
+      () => peer.sawSyncContaining('outbound-1'),
       timeout: const Duration(seconds: 15),
       label: 'outbound frame reaches peer',
     );
@@ -116,16 +115,17 @@ void main() {
       Product(id: 'outbound-2', name: 'Second Product', price: 700, stock: 2),
     );
     final secondWatch = Stopwatch()..start();
-    unawaited(service.triggerSync(reason: 'test_mutation_2'));
-    await _waitFor(
-      () async => received.any((line) => line.contains('outbound-2')),
+    service.triggerSync(reason: 'test_mutation_2');
+    await waitFor(
+      () => peer.sawSyncContaining('outbound-2'),
       timeout: const Duration(seconds: 15),
       label: 'second outbound frame reaches peer',
     );
     secondWatch.stop();
 
     // ignore: avoid_print
-    print('LAN latency — inbound import: ${inboundWatch.elapsedMilliseconds}ms, '
+    print(
+        'LAN latency — inbound import: ${inboundWatch.elapsedMilliseconds}ms, '
         'outbound first: ${outboundWatch.elapsedMilliseconds}ms, '
         'outbound back-to-back: ${secondWatch.elapsedMilliseconds}ms');
 
@@ -139,55 +139,17 @@ void main() {
     expect(secondWatch.elapsedMilliseconds, lessThan(8000),
         reason: 'back-to-back outbound too slow');
 
-    await subscription.cancel();
-    socket.destroy();
+    await peer.close();
     await service.stop();
   }, timeout: const Timeout(Duration(minutes: 2)));
 
   // Same probe with a realistic multi-megabyte dataset: exercises the chunked
   // transport (split → N frames → reassembly → isolate parse → merge import)
   // and proves follow-up mutations ship as small deltas instead of another
-  // full snapshot. Lives in this file so the two socket tests never run
-  // concurrently (they share the fixed LAN ports).
+  // full snapshot, while a newly connected peer still gets the full catalog.
   test('LAN sync stays realtime with a large chunked payload', () async {
-    SharedPreferences.setMockInitialValues(<String, Object>{});
-
-    final service = LanSyncService();
-    service.configureApprovedShopForTesting('test-shop');
-    await service.initialize();
-    await service.start();
-    expect(service.isRunning, isTrue,
-        reason: 'status=${service.status} error=${service.lastError}');
-
-    final socket = await Socket.connect(
-      InternetAddress.loopbackIPv4,
-      LanSyncService.tcpPort,
-    );
-    socket.setOption(SocketOption.tcpNoDelay, true);
-    final received = <String>[];
-    final subscription = socket
-        .cast<List<int>>()
-        .transform(utf8.decoder)
-        .transform(const LineSplitter())
-        .listen(received.add);
-
-    void sendLine(Map<String, dynamic> message) {
-      socket.add(utf8.encode(jsonEncode(message)));
-      socket.add(const [10]);
-    }
-
-    sendLine({
-      'type': 'lan_hello',
-      'id': 'fake_peer',
-      'name': 'FakePeer',
-      'protocolVersion': LanSyncService.protocolVersion,
-      'shopId': 'test-shop',
-    });
-    await _waitFor(
-      () async => service.connectedPeerIds.contains('fake_peer'),
-      timeout: const Duration(seconds: 10),
-      label: 'handshake',
-    );
+    final service = await _startService();
+    final peer = await _connectVerifiedPeer(service);
 
     // ~6000 products with descriptions — a few MB of JSON, forcing chunking.
     // Backdated so a later delta export can prove it excludes them.
@@ -244,7 +206,7 @@ void main() {
       final end = (start + chunkRawBytes < payloadBytes.length)
           ? start + chunkRawBytes
           : payloadBytes.length;
-      sendLine({
+      peer.send({
         'type': 'sync_chunk',
         'messageId': 'fake_peer-big-1',
         'protocolVersion': 3,
@@ -258,7 +220,7 @@ void main() {
       });
     }
 
-    await _waitFor(
+    await waitFor(
       () async {
         final products = await ProductRepository().getAllProducts();
         return products.length >= 6000;
@@ -268,59 +230,22 @@ void main() {
     );
     inboundWatch.stop();
 
-    // Outbound at scale: the snapshot is chunked, so reassemble frames the
-    // way a real peer does instead of grepping raw lines.
-    bool peerSawOutboundProduct() {
-      final chunksByMessage = <String, Map<int, String>>{};
-      final countsByMessage = <String, int>{};
-      for (final line in received) {
-        Map<String, dynamic>? frame;
-        try {
-          frame = jsonDecode(line) as Map<String, dynamic>?;
-        } catch (_) {
-          continue;
-        }
-        if (frame == null) continue;
-        if (frame['type'] == 'sync_data') {
-          final data = jsonEncode(frame['data']);
-          if (data.contains('outbound-big')) return true;
-        }
-        if (frame['type'] == 'sync_chunk') {
-          final id = frame['messageId']?.toString() ?? '';
-          chunksByMessage.putIfAbsent(id, () => <int, String>{})[
-                  (frame['chunkIndex'] as num).toInt()] =
-              frame['payload'] as String;
-          countsByMessage[id] = (frame['chunkCount'] as num).toInt();
-        }
-      }
-      for (final entry in chunksByMessage.entries) {
-        final expected = countsByMessage[entry.key] ?? -1;
-        if (entry.value.length != expected) continue;
-        final bytes = <int>[];
-        for (var i = 0; i < expected; i++) {
-          bytes.addAll(base64Decode(entry.value[i]!));
-        }
-        if (utf8.decode(bytes).contains('outbound-big')) return true;
-      }
-      return false;
-    }
-
     await ProductRepository().insertProduct(
       Product(
           id: 'outbound-big', name: 'Post-import product', price: 1, stock: 1),
     );
     final outboundWatch = Stopwatch()..start();
-    unawaited(service.triggerSync(reason: 'test_mutation'));
-    await _waitFor(
-      () async => peerSawOutboundProduct(),
+    service.triggerSync(reason: 'test_mutation');
+    await waitFor(
+      () => peer.sawSyncContaining('outbound-big'),
       timeout: const Duration(seconds: 60),
-      label: 'outbound snapshot reaches peer',
+      label: 'outbound change reaches peer',
     );
     outboundWatch.stop();
 
     // ignore: avoid_print
     print('LAN scale latency — inbound (chunked, $chunkCount chunks): '
-        '${inboundWatch.elapsedMilliseconds}ms, outbound snapshot: '
+        '${inboundWatch.elapsedMilliseconds}ms, outbound: '
         '${outboundWatch.elapsedMilliseconds}ms');
 
     expect(inboundWatch.elapsedMilliseconds, lessThan(20000),
@@ -330,16 +255,16 @@ void main() {
 
     // ---- delta path: the next mutation must go out as a small single
     // sync_data frame (not another multi-chunk snapshot), and quickly. ----
-    final framesBeforeDelta = received.length;
+    final framesBeforeDelta = peer.received.length;
     await ProductRepository().insertProduct(
       Product(id: 'delta-product', name: 'Delta product', price: 2, stock: 2),
     );
     final deltaWatch = Stopwatch()..start();
-    unawaited(service.triggerSync(reason: 'test_delta'));
+    service.triggerSync(reason: 'test_delta');
     String? deltaFrame;
-    await _waitFor(
-      () async {
-        for (final line in received.skip(framesBeforeDelta)) {
+    await waitFor(
+      () {
+        for (final line in peer.received.skip(framesBeforeDelta)) {
           if (line.contains('"sync_data"') && line.contains('delta-product')) {
             deltaFrame = line;
             return true;
@@ -352,7 +277,7 @@ void main() {
     );
     deltaWatch.stop();
 
-    final newChunkFrames = received
+    final newChunkFrames = peer.received
         .skip(framesBeforeDelta)
         .where((line) => line.contains('"sync_chunk"'))
         .length;
@@ -371,100 +296,216 @@ void main() {
     expect(deltaWatch.elapsedMilliseconds, lessThan(8000),
         reason: 'delta too slow');
 
-    await subscription.cancel();
-    socket.destroy();
+    // ---- a newly connected peer gets the whole catalog (chunked full
+    // snapshot), not just recent deltas. ----
+    final second = await _connectVerifiedPeer(service, id: 'second_peer');
+    final fullWatch = Stopwatch()..start();
+    await waitFor(
+      () => second.sawSyncContaining('"bulk-5999"'),
+      timeout: const Duration(seconds: 60),
+      label: 'full snapshot reaches newly connected peer',
+    );
+    fullWatch.stop();
+    expect(
+      second.received.any((line) => line.contains('"sync_chunk"')),
+      isTrue,
+      reason: 'a multi-megabyte snapshot must travel as chunks',
+    );
+    // ignore: avoid_print
+    print('full snapshot to new peer: ${fullWatch.elapsedMilliseconds}ms');
+    expect(fullWatch.elapsedMilliseconds, lessThan(20000),
+        reason: 'full snapshot to a new peer too slow');
+
+    await second.close();
+    await peer.close();
     await service.stop();
   }, timeout: const Timeout(Duration(minutes: 3)));
 
-  test('LAN hello rejects peers from another shop', () async {
-    SharedPreferences.setMockInitialValues(<String, Object>{});
+  test('LAN handshake rejects devices without the shop key', () async {
+    final service = await _startService();
 
-    final service = LanSyncService();
-    service.configureApprovedShopForTesting('shop-alpha');
-    await service.initialize();
-    await service.start();
-    expect(service.isRunning, isTrue,
-        reason: 'status=${service.status} error=${service.lastError}');
-
-    final socket = await Socket.connect(
-      InternetAddress.loopbackIPv4,
-      LanSyncService.tcpPort,
+    // 1. Different key: its tag does not match, so the hello is refused.
+    final foreign = await LanFakePeer.connect(
+      id: 'foreign_peer',
+      key: 'another-shop-key',
+      port: service.listenPort,
     );
-    socket.setOption(SocketOption.tcpNoDelay, true);
-    final received = <String>[];
-    final subscription = socket
-        .cast<List<int>>()
-        .transform(utf8.decoder)
-        .transform(const LineSplitter())
-        .listen(received.add);
+    await waitFor(
+      () => service.logs.any((l) => l.contains('not part of this shop')),
+      timeout: const Duration(seconds: 5),
+      label: 'foreign tag rejected',
+    );
+    expect(service.connectedPeerIds, isNot(contains('foreign_peer')));
+    await foreign.close();
 
-    void sendLine(Map<String, dynamic> message) {
-      socket.add(utf8.encode(jsonEncode(message)));
-      socket.add(const [10]);
-    }
+    // 2. Copied the public tag but cannot answer the challenge.
+    final impostor = await LanFakePeer.connect(
+      id: 'impostor_peer',
+      key: _shopKey,
+      proofKey: 'guessed-key',
+      port: service.listenPort,
+    );
+    await waitFor(
+      () => service.logs.any((l) => l.contains('could not prove')),
+      timeout: const Duration(seconds: 5),
+      label: 'bad proof rejected',
+    );
+    expect(service.connectedPeerIds, isNot(contains('impostor_peer')));
+    await impostor.close();
 
-    sendLine({
-      'type': 'lan_hello',
-      'id': 'foreign_peer',
-      'name': 'ForeignPeer',
-      'protocolVersion': LanSyncService.protocolVersion,
-      'shopId': 'shop-other',
+    // 3. Pushes data before proving anything: dropped, never imported.
+    final pusher = await LanFakePeer.connect(
+      id: 'pusher_peer',
+      key: _shopKey,
+      sendHello: false,
+      answerChallenges: false,
+      port: service.listenPort,
+    );
+    pusher.send({
+      'type': 'sync_data',
+      'messageId': 'pusher-1',
+      'protocolVersion': 2,
+      'fromId': 'pusher_peer',
+      'sentAt': DateTime.now().toIso8601String(),
+      'data': SyncData(
+        products: [
+          Product(id: 'injected-1', name: 'Injected', price: 1, stock: 1),
+        ],
+        categories: const [],
+        customers: const [],
+        employees: const [],
+        expenses: const [],
+        sales: const [],
+        stores: const [],
+        deviceId: 'pusher_peer',
+      ).toJson(),
     });
-
-    await Future<void>.delayed(const Duration(milliseconds: 400));
-    expect(service.connectedPeerIds.contains('foreign_peer'), isFalse);
-    expect(
-      service.logs.any((line) => line.contains('outside this approved shop')),
-      isTrue,
+    await waitFor(
+      () => pusher.closed,
+      timeout: const Duration(seconds: 5),
+      label: 'unverified sender disconnected',
     );
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    final products = await ProductRepository().getAllProducts();
+    expect(products.any((p) => p.id == 'injected-1'), isFalse);
+    expect(pusher.received.any((l) => l.contains('"sync_')), isFalse,
+        reason: 'no data may be sent to an unverified socket');
+    await pusher.close();
 
-    // Same socket may already be closed by the reject path; open a fresh one.
-    await subscription.cancel();
-    socket.destroy();
+    // 4. A real member of the shop is accepted.
+    final member = await _connectVerifiedPeer(service, id: 'same_shop_peer');
+    expect(member.serviceProved, isTrue);
 
-    final okSocket = await Socket.connect(
-      InternetAddress.loopbackIPv4,
-      LanSyncService.tcpPort,
-    );
-    okSocket.setOption(SocketOption.tcpNoDelay, true);
-    final okSub = okSocket
-        .cast<List<int>>()
-        .transform(utf8.decoder)
-        .transform(const LineSplitter())
-        .listen((_) {});
-
-    okSocket.add(utf8.encode(jsonEncode({
-      'type': 'lan_hello',
-      'id': 'same_shop_peer',
-      'name': 'SameShopPeer',
-      'protocolVersion': LanSyncService.protocolVersion,
-      'shopId': 'shop-alpha',
-    })));
-    okSocket.add(const [10]);
-
-    await _waitFor(
-      () async => service.connectedPeerIds.contains('same_shop_peer'),
-      timeout: const Duration(seconds: 10),
-      label: 'same-shop peer accepted',
-    );
-
-    await okSub.cancel();
-    okSocket.destroy();
+    await member.close();
     await service.stop();
   }, timeout: const Timeout(Duration(minutes: 1)));
-}
 
-Future<void> _waitFor(
-  Future<bool> Function() predicate, {
-  required Duration timeout,
-  required String label,
-}) async {
-  final deadline = DateTime.now().add(timeout);
-  while (DateTime.now().isBefore(deadline)) {
-    if (await predicate()) {
-      return;
+  test('LAN handshake stores listen port for reconnect, not remotePort',
+      () async {
+    final service = await _startService();
+    final peer = await _connectVerifiedPeer(service);
+    try {
+      expect(
+        service.reconnectTargetPortForTesting('fake_peer'),
+        LanSyncService.tcpPort,
+      );
+      expect(
+        service.peers.singleWhere((p) => p.id == 'fake_peer').port,
+        LanSyncService.tcpPort,
+      );
+    } finally {
+      await peer.close();
+      await service.stop();
     }
+  }, timeout: const Timeout(Duration(minutes: 1)));
+
+  test('LAN prune keeps connected and reconnecting peers', () async {
+    final service = await _startService();
+    final peer = await _connectVerifiedPeer(service);
+    try {
+      final stale = DateTime.now().subtract(const Duration(minutes: 5));
+      service.setPeerLastSeenForTesting('fake_peer', stale);
+      service.pruneLanPeersForTesting();
+      expect(service.connectedPeerIds.contains('fake_peer'), isTrue);
+      expect(service.peers.any((p) => p.id == 'fake_peer'), isTrue);
+
+      await peer.close();
+      await waitFor(
+        () => !service.connectedPeerIds.contains('fake_peer'),
+        timeout: const Duration(seconds: 10),
+        label: 'socket drop unregisters peer',
+      );
+
+      service.setPeerLastSeenForTesting('fake_peer', stale);
+      service.pruneLanPeersForTesting();
+      expect(
+        service.peers.any((p) => p.id == 'fake_peer'),
+        isTrue,
+        reason: 'reconnecting peers must survive announce timeout prune',
+      );
+      expect(
+        service.reconnectTargetPortForTesting('fake_peer'),
+        LanSyncService.tcpPort,
+      );
+    } finally {
+      await peer.close();
+      await service.stop();
+    }
+  }, timeout: const Timeout(Duration(minutes: 1)));
+
+  test('stop during start wins and leaves nothing running', () async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    final gate = Completer<LanAccess>();
+    final service = LanSyncService.forTesting(
+      access: (_) => gate.future,
+      deviceId: () async => 'service-device',
+    );
+    final first = service.start();
+    final second = service.start();
+    expect(identical(first, second), isTrue,
+        reason: 'overlapping start() calls share one in-flight start');
+
+    await service.stop(status: LanSyncStatus.paused);
+    gate.complete(const LanAccess.allow(shopId: 'test-shop', key: _shopKey));
+    await first;
+    expect(service.isRunning, isFalse);
+    expect(service.status, LanSyncStatus.paused);
+
+    // A fresh start after the aborted one works and binds the port.
+    final restarted = _newService();
+    await restarted.start();
+    expect(restarted.isRunning, isTrue);
+    await restarted.stop();
+  });
+
+  test('triggerSync never starts a stopped service', () async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    var resolved = 0;
+    final service = LanSyncService.forTesting(
+      access: (_) async {
+        resolved++;
+        return const LanAccess.allow(shopId: 'test-shop', key: _shopKey);
+      },
+      deviceId: () async => 'service-device',
+    );
+    service.triggerSync(reason: 'sale_created');
     await Future<void>.delayed(const Duration(milliseconds: 50));
-  }
-  fail('Timed out after ${timeout.inSeconds}s waiting for: $label');
+    expect(service.isRunning, isFalse);
+    expect(resolved, 0);
+  });
+
+  test('missing key keeps LAN off with lan_key_missing', () async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    final service = LanSyncService.forTesting(
+      access: (_) async => const LanAccess.deny(
+        statusCode: LanSyncStatus.lanKeyMissing,
+        message: LanSyncStatus.lanKeyMissingMessage,
+      ),
+      deviceId: () async => 'service-device',
+    );
+    await service.start();
+    expect(service.isRunning, isFalse);
+    expect(service.status, LanSyncStatus.lanKeyMissing);
+    expect(service.statusMessage, LanSyncStatus.lanKeyMissingMessage);
+  });
 }

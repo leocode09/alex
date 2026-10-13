@@ -798,7 +798,7 @@ class _SalesPageState extends ConsumerState<SalesPage>
           if (!updated) {
             throw Exception('Failed to update receipt.');
           }
-          // Fan-out to LAN/Wi-Fi Direct/Cloud sync runs in the background so
+          // Fan-out to LAN/Cloud sync runs in the background so
           // network round-trips never block the checkout spinner.
           unawaited(DataSyncTriggers.trigger(reason: 'receipt_updated'));
 
@@ -866,7 +866,7 @@ class _SalesPageState extends ConsumerState<SalesPage>
               debugPrint('BonusEngine.applyForNewSale failed: $e');
             }
           }
-          // Fan-out to LAN/Wi-Fi Direct/Cloud sync runs in the background so
+          // Fan-out to LAN/Cloud sync runs in the background so
           // network round-trips never block the checkout spinner.
           unawaited(DataSyncTriggers.trigger(reason: 'sale_created'));
 

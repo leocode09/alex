@@ -4,9 +4,9 @@ import 'package:uuid/uuid.dart';
 /// Per-install stable UUID. Generated on first boot and never changes
 /// for the lifetime of the install.
 ///
-/// Used by the super admin to identify every device that has ever run
-/// the app, independent of the Firebase anonymous uid (which rotates if
-/// app data is cleared) and independent of shop membership.
+/// This is THE device id everywhere (`/devices/{installId}`, LAN peers,
+/// sync attribution), independent of the signed-in account and of shop
+/// membership. Clearing app data creates a new id.
 class InstallIdService {
   InstallIdService._();
 

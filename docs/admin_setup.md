@@ -1,8 +1,8 @@
 # Super admin setup
 
-This app ships a hidden super-admin panel that lets a single operator
-see every installation, view usage stats, limit license periods, and
-toggle individual features per shop or per device.
+This app ships a hidden super-admin panel that lets an operator approve
+businesses, manage each shop's licence (enabled, expiry, features, forced
+PINs, notice), see every installation and block a device.
 
 The panel is reached by **long-pressing the "About" row in Settings**.
 Only Firebase accounts listed in `/admins/{uid}` can sign in; everybody
@@ -94,15 +94,21 @@ If you are using the Firebase Console UI, paste the contents of
 
 ## What the admin can do
 
-Once signed in on any device:
+The panel has two tabs. Lists are read **once per admin session** with a
+one-shot `get()` (pull down to refresh); search and filters run on the
+cached list. Nothing in the panel keeps a live listener open.
 
-| Section   | Capability                                                              |
-| --------- | ----------------------------------------------------------------------- |
-| Dashboard | Total devices, active in 24h / 7d, total shops, recently active list.   |
-| Shops     | See every shop, its member devices, 14-day usage bars.                  |
-| Shop edit | Enable / disable, set license expiry, toggle every `FeatureKey`, force PIN on any feature, set `maxProducts` / `maxSalesPerDay`, publish a `notice` shown on the lock screen. |
-| Devices   | Global list of every install (with filter "only blocked").              |
-| Device edit | Per-device expiry override, per-feature override (on / off / inherit), and a hard **Block device** switch. |
+| Screen        | What it shows / does |
+| ------------- | -------------------- |
+| Shops         | Every shop, businesses awaiting review first. Search by name, code, owner or phone; filter All / Pending / Active / Expiring / Expired / Disabled / Rejected. |
+| Shop detail   | Approve / reject the business; enable / disable the shop; licence expiry (+30 d / +90 d / +1 year, set a date, remove); per-feature on/off and "force PIN"; a notice shown on the lock screen; members list; devices that reported this shop; totals of the last 7 days of usage. |
+| Devices       | Every install, most recently seen first (installs that never reported a time are listed last). Search by device, shop, user, model; filter All / Active (7 d) / Inactive / Blocked. |
+| Device detail | Last seen, first seen, app version, platform, model, user uid, shop (links to the shop), and **Block / Unblock**. |
+
+Licence extensions run in a transaction that reads the current server
+value: they add to the existing expiry while it is still in the future,
+otherwise they count from today. Expiries are stored as Firestore
+timestamps at 23:59:59 local time of the chosen day.
 
 ### Feature keys
 
@@ -112,28 +118,68 @@ Once signed in on any device:
 - `inventoryEdit` — creating / editing / deleting products
 - `reports` — reports & dashboard analytics routes
 - `printing` — receipt auto-print and manual reprint
-- `cloudSync` — Firestore cloud sync background service
-- `lanSync` — LAN & Wi-Fi Direct peer sync
+- `cloudSync` — Firestore cloud sync
+- `lanSync` — LAN sharing between the shop's devices
 
 When a feature is disabled:
 
 - UI actions show an "[Feature] has been disabled by the administrator" dialog.
-- Background services (cloud sync, LAN sync) refuse to start.
-- Blocked / expired devices are hard-routed to `/license-locked` until
-  the admin lifts the restriction.
+- Background services (cloud sync, LAN sharing) refuse to start.
 
-### Per-device vs per-shop precedence
+### How a device computes its licence
 
-The policy is merged in this order (first match wins):
+The app merges two docs into one `LicensePolicy`:
 
-1. **Device override** (`/devices/{installId}.featureOverrides.<key>`)
-   — explicit `true` or `false`.
-2. **Shop flag** (`/shops/{shopId}.featureFlags.<key>`).
-3. Default: enabled.
+1. `/shops/{shopId}` — `enabled`, `licenseExpiresAt`, `featureFlags.<key>`,
+   `pinForcedFlags.<key>`, `notice`.
+2. `/devices/{installId}` — `blocked`.
 
-Global kill-switches (shop-level `enabled=false`, `licenseExpiresAt` in
-the past, or device `blocked=true`) override every feature flag and
-route the device to `/license-locked`.
+Missing fields mean "allowed". A disabled shop, an expiry in the past, or
+a blocked device sends the app to `/license-locked` (the admin routes stay
+reachable). The app re-checks the lock by itself when a known expiry
+passes. If a listener fails (offline, quota, permissions) the last known
+policy is kept and the listener is re-attached with backoff, so an error
+never lifts or invents a block. Signed-out installs have no policy.
+
+Older per-device fields (`expiresAt`, `featureOverrides`) are no longer
+read by the app.
+
+## Data written by every install
+
+Each install reports itself to `/devices/{installId}` (`installId` is a
+random UUID stored on the device; clearing app data creates a new one):
+
+```text
+/devices/<installId>
+  uid, shopId, shopName, deviceName, platform, model, appVersion,
+  lastSeenAt (server time), firstSeenAt (server time, first report only)
+```
+
+The report is a single `set(merge)` without a read, sent on app start or
+resume only when the last report is older than 12 hours, and right away
+when the user, shop, display name or app version changes. Devices never
+write the admin fields: `blocked`, `expiresAt`, `featureOverrides`,
+`notice`.
+
+Usage counters go only to `/shops/{shopId}/usageDaily/{yyyy-MM-dd}`
+(`appOpens`, `salesCount`, `salesAmountCents`, `receiptsPrinted`,
+`productsEdited`, plus `day`, `shopId`, `lastUpdatedAt`) using
+`FieldValue.increment`. Events are buffered on the device and flushed at
+most every 30 minutes and when the app goes to the background (at most
+every 10 minutes), only once the user is approved for the shop. Buffered
+events older than 31 days are dropped.
+
+### Quota per device per day (typical shop)
+
+| Source               | Reads | Writes |
+| -------------------- | ----- | ------ |
+| Device report        | 0     | 1–3    |
+| Licence listeners    | ~2 + 1 per admin change | 0 |
+| Usage flush          | 0     | ~5–25 (one per flush that has events) |
+
+The admin panel costs one read per shop / device listed (once per
+session or refresh) plus, per opened shop, its members, its devices and
+up to 7 usage docs.
 
 ## Resetting a user's password
 
@@ -172,15 +218,14 @@ removed by the owner from the **Team** screen.
 ## Operational notes
 
 - Admin sign-in uses a **named Firebase app** (`"admin"`). This keeps
-  the device's user session intact while the admin is signed in, so
-  the heartbeat and usage tracking never point at the admin account.
+  the POS user's session intact while the admin is signed in, so device
+  reports and usage counters never point at the admin account.
+- An account that signs in but has no `/admins/{uid}` doc (rules answer
+  `permission-denied` for non-admins) is signed out immediately.
 - The admin session lives in memory only. Admins must re-authenticate
   on every app restart — this is intentional, since losing a device
   with an active admin session should not hand admin rights to its
   next holder.
-- Heartbeats run every 5 minutes. `lastSeenAtIso` is always updated
-  via `FieldValue.serverTimestamp()` as well, so clock skew cannot
-  trick the "active in last 24h" counter.
-- Usage counters are buffered in `SharedPreferences` and flushed every
-  30 seconds via `FieldValue.increment(...)`. A brief offline window
-  does not lose sales, prints, or edits.
+- `firestore.indexes.json` needs no composite indexes for the panel: it
+  only uses whole-collection reads, `devices where shopId ==` and
+  `usageDaily where day >=` (automatic single-field indexes).

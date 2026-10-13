@@ -5,7 +5,7 @@
 //       --project=alex-pos --platforms=android,web
 // Cloud sync is purely additive: if any platform here still throws
 // (e.g. iOS not configured), FirebaseInit catches it and the app keeps
-// working fully offline with LAN / Wi-Fi Direct sync intact.
+// working fully offline with LAN sync intact.
 // ignore_for_file: type=lint
 import 'package:firebase_core/firebase_core.dart' show FirebaseOptions;
 import 'package:flutter/foundation.dart'

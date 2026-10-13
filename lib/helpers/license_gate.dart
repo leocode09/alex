@@ -9,20 +9,15 @@ import '../services/admin/license_service.dart';
 ///   if (!LicenseGate.isAllowed(FeatureKey.cloudSync)) return;
 ///
 /// UI usage, with a blocking dialog shown to the user:
-///   if (!await LicenseGate.ensure(context, FeatureKey.createSale)) return;
+///   if (!await LicenseGate.ensure(context, FeatureKey.sales)) return;
 class LicenseGate {
   const LicenseGate._();
 
   /// Synchronous check against the latest known policy. Safe to call
   /// even before any stream subscription exists — returns true when the
   /// policy is not yet known so the app stays usable offline.
-  static bool isAllowed(FeatureKey feature) {
-    final policy = LicenseService().current;
-    if (policy.blockReason() != null) {
-      return false;
-    }
-    return policy.isFeatureEnabled(feature);
-  }
+  static bool isAllowed(FeatureKey feature) =>
+      LicenseService().current.isFeatureEnabled(feature);
 
   /// Returns the latest [LicensePolicy].
   static LicensePolicy get policy => LicenseService().current;
@@ -45,7 +40,7 @@ class LicenseGate {
     if (policy.isFeatureEnabled(feature)) {
       return true;
     }
-    final label = featureLabel ?? _defaultLabel(feature);
+    final label = featureLabel ?? LicenseGate.featureLabel(feature);
     if (context.mounted) {
       await _showBlockDialog(
         context,
@@ -79,7 +74,8 @@ class LicenseGate {
     );
   }
 
-  static String _defaultLabel(FeatureKey feature) {
+  /// Human-readable name of a gated feature.
+  static String featureLabel(FeatureKey feature) {
     switch (feature) {
       case FeatureKey.sales:
         return 'Sales';
@@ -92,7 +88,7 @@ class LicenseGate {
       case FeatureKey.cloudSync:
         return 'Cloud sync';
       case FeatureKey.lanSync:
-        return 'LAN sync';
+        return 'LAN sharing';
     }
   }
 }

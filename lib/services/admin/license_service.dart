@@ -1,54 +1,75 @@
 import 'dart:async';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
 
+import '../../models/account_state.dart';
 import '../../models/license_policy.dart';
+import '../cloud/account_service.dart';
 import '../cloud/firebase_init.dart';
 import '../cloud/firestore_paths.dart';
-import '../cloud/shop_service.dart';
 import 'install_id_service.dart';
 
-/// Live-subscribes to the device and shop docs and produces a merged
-/// [LicensePolicy] for the rest of the app.
+/// Retry delay for a license doc listener after its [failures]-th
+/// consecutive error. `permission-denied` usually needs an account change
+/// (or this install's device report landing), so it starts slower; transient
+/// errors (`unavailable`, `resource-exhausted`) start at 15 s. Both double
+/// per failure, capped at 10 minutes.
+@visibleForTesting
+Duration licenseRetryDelay(int failures, {String? code}) {
+  final base = code == 'permission-denied'
+      ? const Duration(minutes: 1)
+      : const Duration(seconds: 15);
+  const cap = Duration(minutes: 10);
+  final exponent = (failures - 1).clamp(0, 10);
+  final delay = base * (1 << exponent);
+  return delay > cap ? cap : delay;
+}
+
+/// Produces the merged [LicensePolicy] for the rest of the app.
 ///
-/// The stream emits:
-///   - [LicensePolicy.unrestricted] when Firebase is not available, the
-///     device has not joined a shop yet, or any read error occurs.
-///   - a merged policy whenever either the shop or device doc changes.
+/// It follows [AccountService.watch] for the signed-in uid and linked shop
+/// and listens to exactly two docs: `/shops/{shopId}` (licence fields) and
+/// `/devices/{installId}` (`blocked`). A listener that errors is nulled and
+/// re-attached with backoff; the last-known policy is kept meanwhile so an
+/// error never lifts (or invents) a block. When signed out, or without
+/// Firebase, the policy is [LicensePolicy.unrestricted].
 ///
-/// This service does not enforce the policy on its own — the [LicenseGate]
-/// helper and route-level [LicenseWatcher] consume the stream and decide
-/// what to do.
+/// The stream only emits when the policy changes, plus once when a known
+/// licence expiry passes so the router re-evaluates the lock.
+///
+/// This service does not enforce the policy on its own — the `LicenseGate`
+/// helper and the router redirect consume it.
 class LicenseService {
   LicenseService._internal();
   static final LicenseService _instance = LicenseService._internal();
   factory LicenseService() => _instance;
 
-  final ShopService _shopService = ShopService();
-
   StreamController<LicensePolicy>? _controller;
   LicensePolicy _current = LicensePolicy.unrestricted;
-  Map<String, dynamic>? _lastShopDoc;
-  Map<String, dynamic>? _lastDeviceDoc;
 
-  StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _shopSub;
-  StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _deviceSub;
+  late final _DocWatch _shopWatch = _DocWatch('shop', _emitMerged);
+  late final _DocWatch _deviceWatch = _DocWatch('device', _emitMerged);
 
-  String? _installId;
-  String? _shopId;
-  bool _attaching = false;
-  Timer? _retryTimer;
+  StreamSubscription<AccountState>? _accountSub;
+  String? _accountKey;
+  Timer? _expiryTimer;
+
+  Future<void>? _running;
+  bool _rerun = false;
 
   LicensePolicy get current => _current;
 
   Stream<LicensePolicy> watch() {
     _controller ??= StreamController<LicensePolicy>.broadcast(
-      onListen: _kickstart,
-      onCancel: _maybeDispose,
+      onListen: () {
+        _ensureStarted();
+        unawaited(_schedule());
+      },
     );
-    // Emit latest state on each new subscription so new listeners don't
-    // wait for the next change.
+    // Emit the latest state on each new subscription so new listeners
+    // don't wait for the next change.
     scheduleMicrotask(() {
       final c = _controller;
       if (c != null && !c.isClosed) {
@@ -58,105 +79,249 @@ class LicenseService {
     return _controller!.stream;
   }
 
-  void _kickstart() {
-    unawaited(_reattach());
+  /// Re-evaluates which docs to listen to. Account changes (uid / shop)
+  /// are followed automatically; calling this is only needed once Firebase
+  /// has finished initializing. Listeners waiting out an error backoff
+  /// keep waiting.
+  Future<void> refresh() {
+    _ensureStarted();
+    return _schedule();
   }
 
-  void _maybeDispose() {
-    // Keep the subscriptions alive for the lifetime of the app; UI
-    // widgets come and go but we always want the latest policy.
+  void _ensureStarted() {
+    if (_accountSub != null) {
+      return;
+    }
+    _accountSub = AccountService().watch().listen(
+      (state) {
+        final key = '${state.uid}|${state.linkedShopId}|'
+            '${state.firebaseUnavailable}|${state.allowsAppAccess}|'
+            '${state.stage == AccountStage.unknown}';
+        if (key == _accountKey) {
+          return;
+        }
+        _accountKey = key;
+        unawaited(_schedule());
+      },
+      onError: (Object e) {
+        if (kDebugMode) {
+          debugPrint('LicenseService account stream error: $e');
+        }
+      },
+    );
   }
 
-  /// Call after shop membership changes (create/join/leave) so the
-  /// listener reattaches to the new shop id.
-  Future<void> refresh() async {
-    await _reattach();
+  /// Serializes [_apply] runs. A request that arrives while one is running
+  /// is queued (coalesced into a single follow-up run), never dropped.
+  Future<void> _schedule() {
+    final running = _running;
+    if (running != null) {
+      _rerun = true;
+      return running;
+    }
+    final run = _drain();
+    _running = run;
+    return run;
   }
 
-  Future<void> _reattach() async {
-    if (_attaching) return;
-    _attaching = true;
+  Future<void> _drain() async {
     try {
-      if (!FirebaseInit.available) {
-        _emit(LicensePolicy.unrestricted);
-        return;
-      }
-
-      _installId ??= await InstallIdService.ensure();
-      await _shopService.loadCache();
-      final newShopId = _shopService.cachedShopId;
-
-      if (newShopId != _shopId) {
-        await _shopSub?.cancel();
-        _shopSub = null;
-        _lastShopDoc = null;
-        _shopId = newShopId;
-      }
-
-      if (_shopId != null && _shopId!.isNotEmpty && _shopSub == null) {
-        _shopSub = FirebaseFirestore.instance
-            .collection(FirestorePaths.shopsCollection)
-            .doc(_shopId)
-            .snapshots()
-            .listen(
-              (doc) {
-                _lastShopDoc = doc.data();
-                _emitMerged();
-              },
-              onError: (e) {
-                if (kDebugMode) {
-                  debugPrint('LicenseService shop listener error: $e');
-                }
-                _scheduleRetry();
-              },
-            );
-      }
-
-      if (_deviceSub == null && _installId != null) {
-        _deviceSub = FirebaseFirestore.instance
-            .collection(FirestorePaths.devicesCollection)
-            .doc(_installId)
-            .snapshots()
-            .listen(
-              (doc) {
-                _lastDeviceDoc = doc.data();
-                _emitMerged();
-              },
-              onError: (e) {
-                if (kDebugMode) {
-                  debugPrint('LicenseService device listener error: $e');
-                }
-                _scheduleRetry();
-              },
-            );
-      }
-
-      _emitMerged();
+      do {
+        _rerun = false;
+        try {
+          await _apply();
+        } catch (e, st) {
+          if (kDebugMode) {
+            debugPrint('LicenseService apply failed: $e\n$st');
+          }
+        }
+      } while (_rerun);
     } finally {
-      _attaching = false;
+      _running = null;
     }
   }
 
-  void _scheduleRetry() {
-    _retryTimer?.cancel();
-    _retryTimer = Timer(const Duration(seconds: 30), () {
-      unawaited(_reattach());
-    });
+  Future<void> _apply() async {
+    if (!FirebaseInit.available) {
+      _shopWatch.target(null);
+      _deviceWatch.target(null);
+      _emitMerged();
+      return;
+    }
+    final installId = await InstallIdService.ensure();
+    final account = AccountService().current;
+    // Listening requires a live Auth session; a cached account state
+    // alone would only produce permission-denied errors.
+    final uid = account.stage == AccountStage.signedOut
+        ? null
+        : FirebaseAuth.instance.currentUser?.uid;
+    final db = FirebaseFirestore.instance;
+
+    _deviceWatch.target(
+      uid == null
+          ? null
+          : db.collection(FirestorePaths.devicesCollection).doc(installId),
+      authKey: uid,
+    );
+    // While the account is still resolving, keep the shop listener as is
+    // so a disabled shop doesn't flicker unlocked.
+    if (account.stage != AccountStage.unknown || uid == null) {
+      // Only accounts that reach the POS need the shop licence; pending or
+      // rejected registrations are gated by the account screens anyway
+      // (and rejected staff can't read the shop doc).
+      final shopId = account.allowsAppAccess ? account.linkedShopId : null;
+      _shopWatch.target(
+        uid == null || shopId == null
+            ? null
+            : db.collection(FirestorePaths.shopsCollection).doc(shopId),
+        authKey: uid,
+      );
+    }
+    _emitMerged();
   }
 
   void _emitMerged() {
-    final merged = LicensePolicy.fromDocs(
-      shop: _lastShopDoc,
-      device: _lastDeviceDoc,
-    );
-    _emit(merged);
+    _emit(LicensePolicy.fromDocs(
+      shop: _shopWatch.data,
+      device: _deviceWatch.data,
+    ));
   }
 
-  void _emit(LicensePolicy policy) {
+  void _emit(LicensePolicy policy, {bool force = false}) {
+    if (policy == _current && !force) {
+      return;
+    }
     _current = policy;
     final c = _controller;
     if (c != null && !c.isClosed) {
       c.add(policy);
+    }
+    _scheduleExpiryCheck();
+  }
+
+  /// Re-emits the (unchanged) policy when its expiry passes so the router
+  /// redirect runs again and locks the app without waiting for a doc change.
+  void _scheduleExpiryCheck() {
+    _expiryTimer?.cancel();
+    _expiryTimer = null;
+    final at = _current.effectiveExpiresAt;
+    if (at == null) {
+      return;
+    }
+    final now = DateTime.now();
+    if (!at.isAfter(now)) {
+      return;
+    }
+    var wait = at.difference(now) + const Duration(seconds: 1);
+    // Long timers overflow on web and drift across device sleep; re-check
+    // at least twice a day instead.
+    const maxWait = Duration(hours: 12);
+    if (wait > maxWait) {
+      wait = maxWait;
+    }
+    _expiryTimer = Timer(wait, () {
+      _expiryTimer = null;
+      if (_current.isExpired) {
+        _emit(_current, force: true);
+      } else {
+        _scheduleExpiryCheck();
+      }
+    });
+  }
+}
+
+/// One self-healing doc listener. Keeps the last snapshot data across
+/// errors, nulls the dead subscription, and re-attaches with backoff.
+class _DocWatch {
+  _DocWatch(this.label, this.onChange);
+
+  static const int _maxPermissionDeniedRetries = 5;
+
+  final String label;
+  final VoidCallback onChange;
+
+  Map<String, dynamic>? data;
+
+  String? _path;
+  String? _authKey;
+  StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _sub;
+  Timer? _retry;
+  int _failures = 0;
+
+  /// Points the watch at [ref] (null = stop and forget). Re-listens when
+  /// the doc or the auth user changes; otherwise a live listener or a
+  /// pending backoff retry is left alone.
+  void target(
+    DocumentReference<Map<String, dynamic>>? ref, {
+    String? authKey,
+  }) {
+    final path = ref?.path;
+    final sameTarget = path == _path && authKey == _authKey;
+    if (sameTarget && (_sub != null || _retry != null || ref == null)) {
+      return;
+    }
+    if (path != _path) {
+      // Another shop's licence never applies to this one.
+      data = null;
+      _failures = 0;
+    }
+    _cancel();
+    _path = path;
+    _authKey = authKey;
+    if (ref != null) {
+      _listen(ref);
+    }
+  }
+
+  void _listen(DocumentReference<Map<String, dynamic>> ref) {
+    _sub = ref.snapshots().listen(
+      (snap) {
+        _failures = 0;
+        data = snap.data();
+        onChange();
+      },
+      onError: (Object e) {
+        _sub = null;
+        _failures++;
+        final code = e is FirebaseException ? e.code : null;
+        if (code == 'permission-denied' &&
+            _failures >= _maxPermissionDeniedRetries) {
+          // Rules keep saying no: stop until the next target() (account
+          // change or refresh) instead of retrying all day.
+          if (kDebugMode) {
+            debugPrint('LicenseService $label listener denied; giving up '
+                'until the account changes');
+          }
+          return;
+        }
+        final delay = licenseRetryDelay(_failures, code: code);
+        if (kDebugMode) {
+          debugPrint('LicenseService $label listener error ($code); '
+              'retrying in ${delay.inSeconds}s');
+        }
+        _retry?.cancel();
+        _retry = Timer(delay, () {
+          _retry = null;
+          // If the session changed meanwhile, wait for the next target()
+          // (driven by the account stream) instead of retrying blindly.
+          if (_path == ref.path &&
+              _sub == null &&
+              FirebaseAuth.instance.currentUser?.uid == _authKey) {
+            _listen(ref);
+          }
+        });
+      },
+      cancelOnError: true,
+    );
+  }
+
+  void _cancel() {
+    _retry?.cancel();
+    _retry = null;
+    final sub = _sub;
+    _sub = null;
+    if (sub != null) {
+      unawaited(sub.cancel());
     }
   }
 }
