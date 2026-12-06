@@ -77,94 +77,64 @@ release is signed with one permanent key:
 
 ---
 
-## Recommended hosting: GitHub Releases
+## Hosting: Cloudflare (Worker `alex-pos` + R2 bucket `alex-releases`)
 
-Free, public, CDN-backed, and both files get versioned for you.
+Releases live in R2 on the Leocode09 Cloudflare account and are served by the
+`alex-pos` Worker (`cloudflare/`), which also hosts the Flutter web app and the
+mobile download page:
 
-### One-time setup
+| URL | What |
+| --- | --- |
+| `https://alex-pos.dimerw.workers.dev/updates/manifest.json` | OTA manifest the app polls (`UpdateService.defaultManifestUrl`) |
+| `https://alex-pos.dimerw.workers.dev/download/` | Download page (QR target, `AppShareConfig.downloadUrl`) |
+| `https://alex-pos.dimerw.workers.dev/download/alex-pos.apk` | Latest APK |
+| `https://alex-pos.dimerw.workers.dev/releases/<tag>/alex-pos.apk` | Pinned APK per release (immutable) |
 
-1. Push this repo to GitHub.
-2. In the app (or in code), set the manifest URL to:
+`/manifest.json` (no `/updates/`) is the web app's PWA manifest, not the OTA
+one. A saved per-device override that still points at the old GitHub URL is
+ignored, so those phones follow the move too.
 
-   ```
-   https://github.com/leocode09/alex/releases/latest/download/manifest.json
-   ```
+### One-time setup on a new machine
 
-   Two ways to do it:
-
-   - **In code** (for everyone who installs a fresh APK): edit
-     `lib/services/update_service.dart` → `UpdateService.defaultManifestUrl`.
-   - **Per-device**: Settings → long-press **Check for Updates** → paste the
-     URL.
-
-### Cutting a release manually
-
-1. Bump `pubspec.yaml`:
-
-   ```yaml
-   version: 1.0.5+6   # name+code (code MUST increase every release)
-   ```
-
-2. Build the APK:
-
-   ```powershell
-   flutter build apk --release --build-name 1.0.5 --build-number 6
-   ```
-
-   Output is `build\app\outputs\flutter-apk\app-release.apk`.
-
-3. Generate `manifest.json`:
-
-   ```powershell
-   node scripts/make_update_manifest.mjs `
-     --version 1.0.5+6 `
-     --repo leocode09/alex `
-     --tag apk-v1.0.5-6 `
-     --android build/app/outputs/flutter-apk/app-release.apk `
-     --out dist/manifest.json
-   ```
-
-4. Create the GitHub Release:
-
-   ```powershell
-   gh release create apk-v1.0.5-6 `
-     build/app/outputs/flutter-apk/app-release.apk `
-     dist/manifest.json `
-     --latest `
-     --title "ALEX 1.0.5+6"
-   ```
-
-   `/releases/latest/download/manifest.json` now resolves to this file. Existing
-   installs will see the update on next launch.
-
-### GitHub Action shortcut
-
-Use **Actions → Build Latest APK → Run workflow** to build and publish without
-editing `pubspec.yaml` manually. The workflow reads the newest published
-`manifest.json`, increments the build number, builds with `--build-number`, and
-uploads:
-
-- `alex-pos.apk` — stable latest APK asset for QR/download redirects.
-- `alex-<versionName>-<versionCode>.apk` — versioned archive copy.
-- `manifest.json` — manifest consumed by the in-app updater.
-
-### Hotfix shortcut
-
-Same steps, smaller notes. Bump the `+N` build number even if `versionName`
-stays the same:
-
-```yaml
-version: 1.0.5+7   # same name, bumped code
+```powershell
+cd cloudflare
+npm install
+npx cf auth login   # Leocode09 account
 ```
 
----
+### Cutting a release
 
-## Alternatives to GitHub Releases
+1. Bump `pubspec.yaml` (`version: 1.0.17+18` — the `+N` code MUST increase).
+2. Build: `flutter build apk --release` (signed with the permanent key above).
+3. Publish to R2 from `main`:
 
-- **Firebase Storage** — upload `alex-pos.apk` and `manifest.json` to a public
-  bucket and point the manifest URL at the JSON file.
-- **Any static host** — S3, Cloudflare R2, your own VPS, etc. Anywhere that
-  serves `manifest.json` + the APK over HTTPS works.
+   ```powershell
+   node scripts/publish_release.mjs
+   ```
+
+   It reads the version from `pubspec.yaml`, tags it `apk-v1.0.17-18`, writes
+   the manifest with Cloudflare URLs, uploads the pinned APK + manifest, then
+   the latest APK, and the latest manifest **last**, and checks the live
+   manifest. `--dry-run` previews; `--force` re-publishes an existing tag.
+
+### Deploying the Worker / web app
+
+```powershell
+flutter build web --release          # the Worker's static assets are build/web
+cd cloudflare
+npx vp test run                      # Worker tests
+npx cf deploy
+```
+
+### Transition from GitHub Releases
+
+Phones on 1.0.16 or older poll the GitHub manifest. Publish the **first**
+Cloudflare-pointing build (1.0.17+) to both places — `publish_release.mjs`
+and, once, the old `gh release create … --latest` with a manifest from
+`make_update_manifest.mjs --base-url https://alex-pos.dimerw.workers.dev` —
+so they upgrade and from then on check Cloudflare. After that, GitHub Releases
+and the "Build Latest APK" Action are no longer used for OTA. Old QR codes
+pointing at `alex-pos.web.app` keep working while Firebase Hosting is up.
 
 ---
 

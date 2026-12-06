@@ -7,7 +7,7 @@ class AppShareConfig {
   AppShareConfig._();
 
   /// Public URL the QR code points at.
-  static const String downloadUrl = 'https://alex-pos.web.app/download/';
+  static const String downloadUrl = 'https://alex-pos.dimerw.workers.dev/download/';
 
   /// Friendly copy shown above the QR code.
   static const String appName = 'ALEX POS';

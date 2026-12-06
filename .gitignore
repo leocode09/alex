@@ -52,3 +52,6 @@ tool/firestore_rules_test/node_modules/
 firestore-debug.log
 firebase-debug.log
 ui-debug.log
+
+# Cloudflare CLI cache
+.wrangler/

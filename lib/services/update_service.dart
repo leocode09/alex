@@ -17,8 +17,9 @@ import 'package:shared_preferences/shared_preferences.dart';
 /// Install banner when ready. Failures at any step are swallowed — the app
 /// always keeps running the current build.
 ///
-/// Android only. The manifest lives on GitHub Releases as
-/// `releases/latest/download/manifest.json` (see scripts/make_update_manifest.mjs).
+/// Android only. The manifest is served by the `alex-pos` Cloudflare Worker
+/// at `/updates/manifest.json` from R2 (see cloudflare/ and
+/// scripts/publish_release.mjs).
 class UpdateService {
   UpdateService._();
   static final UpdateService instance = UpdateService._();
@@ -30,7 +31,13 @@ class UpdateService {
   static const _legacyManifestUrlPrefKey = 'apk_updater.manifest_url';
 
   static const String defaultManifestUrl =
-      'https://github.com/leocode09/alex/releases/latest/download/manifest.json';
+      'https://alex-pos.dimerw.workers.dev/updates/manifest.json';
+
+  /// Where releases lived before Cloudflare. A saved override equal to one
+  /// of these is treated as "use the default", so phones follow the move.
+  static const _retiredManifestUrls = {
+    'https://github.com/leocode09/alex/releases/latest/download/manifest.json',
+  };
 
   static const _reapplyCooldown = Duration(hours: 24);
 
@@ -46,7 +53,9 @@ class UpdateService {
     final prefs = await SharedPreferences.getInstance();
     final stored = prefs.getString(_manifestUrlPrefKey) ??
         prefs.getString(_legacyManifestUrlPrefKey);
-    if (stored != null && stored.trim().isNotEmpty) {
+    if (stored != null &&
+        stored.trim().isNotEmpty &&
+        !_retiredManifestUrls.contains(stored.trim())) {
       return stored.trim();
     }
     if (defaultManifestUrl.trim().isNotEmpty) {

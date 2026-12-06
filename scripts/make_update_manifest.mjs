@@ -8,7 +8,11 @@
 // compares `version` against its own, downloads the Android launchAsset from
 // the tag-pinned URL, and verifies `hash` before installing.
 //
-// Run by .github/workflows/build-latest-apk.yml; also works locally:
+// APK URLs point at Cloudflare (`--base-url https://…/` →
+// <base>/releases/<tag>/<file>, served from R2 by cloudflare/src/index.ts)
+// or, without --base-url, at the GitHub release of --repo.
+//
+// Run by scripts/publish_release.mjs and .github/workflows/build-latest-apk.yml:
 //   node scripts/make_update_manifest.mjs \
 //     --version 1.0.5+6 --repo leocode09/alex --tag apk-v1.0.5-6 \
 //     --android dist/alex-pos.apk \
@@ -22,9 +26,13 @@ const args = {};
 for (let i = 2; i < process.argv.length; i += 2) {
   args[process.argv[i].replace(/^--/, "")] = process.argv[i + 1];
 }
-for (const key of ["version", "repo", "tag", "out"]) {
+for (const key of ["version", "tag", "out"]) {
   if (!args[key]) throw new Error(`--${key} is required`);
 }
+if (!args.repo && !args["base-url"]) {
+  throw new Error("pass --base-url (Cloudflare) or --repo (GitHub)");
+}
+const baseUrl = args["base-url"]?.replace(/\/+$/, "");
 
 const base64url = (buf) =>
   createHash("sha256").update(buf).digest("base64")
@@ -49,7 +57,9 @@ const asset = (path) => {
     key: md5hex(bytes),
     contentType: CONTENT_TYPES[ext] ?? "application/octet-stream",
     fileExtension: ext,
-    url: `https://github.com/${args.repo}/releases/download/${args.tag}/${name}`,
+    url: baseUrl
+      ? `${baseUrl}/releases/${args.tag}/${name}`
+      : `https://github.com/${args.repo}/releases/download/${args.tag}/${name}`,
   };
 };
 

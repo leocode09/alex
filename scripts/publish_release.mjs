@@ -1,0 +1,84 @@
+#!/usr/bin/env node
+// Publishes a signed release APK to Cloudflare R2 (bucket `alex-releases`),
+// served by the `alex-pos` Worker (cloudflare/src/index.ts):
+//
+//   releases/<tag>/alex-pos.apk    pinned APK (the manifest's download URL)
+//   releases/<tag>/manifest.json   pinned copy of the manifest
+//   alex-pos.apk                   latest APK, for /download/alex-pos.apk
+//   manifest.json                  latest OTA manifest (/updates/manifest.json), uploaded LAST so phones
+//                                  never see a version whose APK isn't there
+//
+// Usage (from the repo root, after `flutter build apk --release`):
+//   node scripts/publish_release.mjs [--version 1.0.17+18] [--apk <path>] [--force] [--dry-run]
+//
+// --version defaults to pubspec.yaml; the tag is apk-v<version with + → ->.
+// Refuses to overwrite a tag that is already published unless --force.
+// Needs `npm install` in cloudflare/ and `cf auth login` to the account in
+// cloudflare/cloudflare.config.ts.
+
+import { execFileSync } from "node:child_process";
+import { copyFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+export const BASE_URL = "https://alex-pos.dimerw.workers.dev";
+const BUCKET = "alex-releases";
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const args = { flags: new Set() };
+for (let i = 2; i < process.argv.length; i++) {
+  const a = process.argv[i];
+  if (a === "--force" || a === "--dry-run") args.flags.add(a);
+  else args[a.replace(/^--/, "")] = process.argv[++i];
+}
+const dryRun = args.flags.has("--dry-run");
+
+const version =
+  args.version ??
+  /^version:\s*(\S+)/m.exec(readFileSync(join(root, "pubspec.yaml"), "utf8"))?.[1];
+if (!version) throw new Error("no --version and none found in pubspec.yaml");
+const tag = `apk-v${version.replace("+", "-")}`;
+const apk = resolve(args.apk ?? join(root, "build/app/outputs/flutter-apk/app-release.apk"));
+if (!existsSync(apk)) throw new Error(`APK not found: ${apk}`);
+
+const pinnedUrl = `${BASE_URL}/releases/${tag}/alex-pos.apk`;
+if (!args.flags.has("--force")) {
+  const res = await fetch(pinnedUrl, { method: "HEAD" });
+  if (res.ok) throw new Error(`${tag} is already published (${pinnedUrl}); pass --force to overwrite`);
+}
+
+// The manifest hashes the file named alex-pos.apk, so stage it under that name.
+const outDir = join(root, "build/cloudflare-release", tag);
+mkdirSync(outDir, { recursive: true });
+const stagedApk = join(outDir, "alex-pos.apk");
+copyFileSync(apk, stagedApk);
+const manifest = join(outDir, "manifest.json");
+execFileSync(process.execPath, [
+  join(root, "scripts/make_update_manifest.mjs"),
+  "--version", version, "--tag", tag, "--base-url", BASE_URL,
+  "--android", stagedApk, "--out", manifest,
+], { stdio: "inherit" });
+
+const put = (key, file, contentType) => {
+  console.log(`${dryRun ? "[dry run] " : ""}upload ${key}`);
+  const cfArgs = ["r2", "objects", "put", key, "--bucket-name", BUCKET,
+    "--file", file, "--content-type", contentType, "--quiet"];
+  if (dryRun) cfArgs.push("--dry-run");
+  // Run the project's pinned cf CLI through node (no shell, so no quoting issues).
+  execFileSync(process.execPath, [join(root, "cloudflare/node_modules/cf/bin/cf"), ...cfArgs], {
+    cwd: join(root, "cloudflare"),
+    stdio: ["ignore", "ignore", "inherit"],
+  });
+};
+const APK = "application/vnd.android.package-archive";
+const JSON_TYPE = "application/json";
+put(`releases/${tag}/alex-pos.apk`, stagedApk, APK);
+put(`releases/${tag}/manifest.json`, manifest, JSON_TYPE);
+put("alex-pos.apk", stagedApk, APK);
+put("manifest.json", manifest, JSON_TYPE);
+
+if (!dryRun) {
+  const live = await (await fetch(`${BASE_URL}/updates/manifest.json`, { cache: "no-store" })).json();
+  if (live.version !== version) throw new Error(`live manifest says ${live.version}, expected ${version}`);
+  console.log(`published ${version} → ${BASE_URL}/updates/manifest.json`);
+}

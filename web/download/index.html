@@ -128,10 +128,10 @@
     <p>The Android APK download should start automatically. If it does not, tap the button below and allow the APK install when Android asks.</p>
 
     <div class="actions">
-      <a class="button" id="download-apk" href="https://alex-pos.web.app/download/alex-pos.apk" download rel="noopener">
+      <a class="button" id="download-apk" href="/download/alex-pos.apk" download rel="noopener">
         Download now
       </a>
-      <a class="button secondary" href="https://alex-pos.web.app" rel="noopener">
+      <a class="button secondary" href="/" rel="noopener">
         Open web app
       </a>
     </div>
@@ -145,7 +145,7 @@
 
   <script>
     (function () {
-      var apkUrl = 'https://alex-pos.web.app/download/alex-pos.apk';
+      var apkUrl = '/download/alex-pos.apk';
       var downloadLink = document.getElementById('download-apk');
       var meta = document.getElementById('release-meta');
       var downloadStarted = false;
@@ -193,7 +193,14 @@
         return;
       }
 
-      setDownload(apkUrl, '1.0.4');
+      // The OTA manifest names the version that /download/alex-pos.apk serves.
+      fetch('/updates/manifest.json', { cache: 'no-cache' })
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (m) {
+          var v = m && typeof m.version === 'string' ? m.version.split('+')[0] : null;
+          setDownload(apkUrl, v);
+        })
+        .catch(function () { setDownload(apkUrl, null); });
     })();
   </script>
 </body>

@@ -902,7 +902,7 @@ class SettingsPage extends ConsumerWidget {
           children: [
             const Text(
               'URL of the JSON manifest describing the latest APK build. '
-              'Typically a GitHub Releases asset named manifest.json.',
+              'Leave the default to use the ALEX update server.',
               style: TextStyle(fontSize: 12),
             ),
             const SizedBox(height: 12),
