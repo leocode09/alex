@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -11,6 +13,7 @@ import '../../../services/pin_service.dart';
 import '../../../services/stock_sheet.dart';
 import '../../design_system/app_theme_extensions.dart';
 import '../../design_system/app_tokens.dart';
+import '../../design_system/widgets/app_search_field.dart';
 
 const double _rowHeight = 48;
 const double _headingHeight = 52;
@@ -36,6 +39,28 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
   /// Set once the PIN has been entered (or isn't needed) on this visit.
   bool _unlocked = false;
 
+  final TextEditingController _searchController = TextEditingController();
+  Timer? _searchDebounce;
+  String _query = '';
+
+  void _onSearchChanged(String value) {
+    _searchDebounce?.cancel();
+    _searchDebounce = Timer(const Duration(milliseconds: 220), () {
+      if (mounted) setState(() => _query = value.trim().toLowerCase());
+    });
+  }
+
+  /// Rows whose product name, barcode, SKU or category matches the search.
+  List<StockSheetRow> _filter(List<StockSheetRow> rows) {
+    if (_query.isEmpty) return rows;
+    bool has(String? value) =>
+        value != null && value.toLowerCase().contains(_query);
+    return rows.where((row) {
+      final p = row.product;
+      return has(p.name) || has(p.barcode) || has(p.sku) || has(p.category);
+    }).toList();
+  }
+
   /// One per product in today's column, so Enter can move down a row.
   final Map<String, FocusNode> _focusNodes = {};
 
@@ -44,6 +69,8 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
 
   @override
   void dispose() {
+    _searchDebounce?.cancel();
+    _searchController.dispose();
     for (final node in _focusNodes.values) {
       node.dispose();
     }
@@ -174,6 +201,7 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
       );
     }
 
+    final rows = _filter(sheet.rows);
     final low = sheet.rows
         .map((row) => row.product)
         .where((product) => product.stock <= _lowStockThreshold)
@@ -214,7 +242,26 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
                   ),
                 ),
                 if (low.isNotEmpty) _LowStockNotice(products: low),
-                _buildTable(sheet),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(AppTokens.space3, 0,
+                      AppTokens.space3, AppTokens.space3),
+                  child: AppSearchField(
+                    controller: _searchController,
+                    hintText: 'Search products…',
+                    onChanged: _onSearchChanged,
+                  ),
+                ),
+                if (rows.isEmpty)
+                  Padding(
+                    padding: const EdgeInsets.all(AppTokens.space3),
+                    child: Text(
+                      'No products match "${_searchController.text.trim()}".',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(color: context.appExtras.muted),
+                    ),
+                  )
+                else
+                  _buildTable(sheet, rows),
                 Padding(
                   padding: const EdgeInsets.fromLTRB(
                       AppTokens.space3, AppTokens.space3, AppTokens.space3, 0),
@@ -238,10 +285,9 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
     );
   }
 
-  Widget _buildTable(StockSheet sheet) {
+  Widget _buildTable(StockSheet sheet, List<StockSheetRow> rows) {
     final extras = context.appExtras;
     final nameWidth = MediaQuery.sizeOf(context).width >= 600 ? 240.0 : 130.0;
-    final rows = sheet.rows;
 
     Color? stripe(int index) => index.isEven ? extras.panelAlt : null;
 

@@ -269,7 +269,7 @@ class LanSyncService extends ChangeNotifier {
 
   /// Default access rule: license → [ShopPeerGate] → local data belongs to
   /// the shop ([SyncService.checkLocalDataShop], the rule cloud sync uses
-  /// too) → cached shop LAN key. Local only (never touches the network).
+  /// too) → the shop's derived LAN key. Local only (never touches the network).
   static Future<LanAccess> resolveAccess(AccountState? account) async {
     if (!LicenseGate.isAllowed(FeatureKey.lanSync)) {
       return const LanAccess.deny(
@@ -293,14 +293,10 @@ class LanSyncService extends ChangeNotifier {
         message: LanSyncStatus.shopMismatchMessage,
       );
     }
-    final key = await ShopLanKeyService.instance.cachedKey(gate.shopId!);
-    if (key == null || key.isEmpty) {
-      return const LanAccess.deny(
-        statusCode: LanSyncStatus.lanKeyMissing,
-        message: LanSyncStatus.lanKeyMissingMessage,
-      );
-    }
-    return LanAccess.allow(shopId: gate.shopId!, key: key);
+    return LanAccess.allow(
+      shopId: gate.shopId!,
+      key: ShopLanKeyService.keyForShop(gate.shopId!),
+    );
   }
 
   /// Loads the device id and display name. Local only.

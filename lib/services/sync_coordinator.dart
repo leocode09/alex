@@ -8,7 +8,6 @@ import '../models/license_policy.dart';
 import 'admin/license_service.dart';
 import 'cloud/account_service.dart';
 import 'cloud/cloud_sync_service.dart';
-import 'cloud/shop_lan_key_service.dart';
 import 'data_sync_triggers.dart';
 import 'lan_sync_service.dart';
 import 'pin_service.dart';
@@ -112,8 +111,6 @@ class SyncCoordinator {
   static final SyncCoordinator instance = SyncCoordinator._();
 
   static const String lanPreferenceKey = 'lan_sharing_enabled';
-  static const Duration _lanKeyRefreshInterval = Duration(minutes: 3);
-  static const Duration _maxLanKeyRetryDelay = Duration(hours: 1);
   // System dialogs (permissions, pickers) also fire "resumed"; only the
   // first resume in this window retries transports / refreshes the PIN.
   static const Duration _resumeRetryInterval = Duration(minutes: 1);
@@ -128,11 +125,6 @@ class SyncCoordinator {
   String? _cloudShopId;
   String? _lanShopId;
   String? _pinShopId;
-  String? _lanKeyRefreshShopId;
-  DateTime? _lanKeyRefreshAt;
-  bool _lanKeyRefreshInFlight = false;
-  Timer? _lanKeyRetryTimer;
-  Duration _lanKeyRetryDelay = _lanKeyRefreshInterval;
   DateTime? _lastResumeRetryAt;
   Future<void> _queue = Future.value();
 
@@ -185,14 +177,11 @@ class SyncCoordinator {
     } catch (e) {
       debugPrint('SyncCoordinator: could not save LAN preference: $e');
     }
-    await _schedule(retryLanKey: true);
+    await _schedule();
   }
 
-  Future<void> _schedule({bool resumed = false, bool retryLanKey = false}) {
-    final next = _queue.then((_) => _apply(
-          resumed: resumed,
-          retryLanKey: retryLanKey || resumed,
-        ));
+  Future<void> _schedule({bool resumed = false}) {
+    final next = _queue.then((_) => _apply(resumed: resumed));
     _queue = next.catchError((Object e, StackTrace st) {
       debugPrint('SyncCoordinator: apply failed: $e\n$st');
     });
@@ -213,10 +202,7 @@ class SyncCoordinator {
   /// Idempotent: safe to run on every input change. Starting a transport
   /// that already runs is a no-op, and retrying one that could not start
   /// (e.g. auth was still restoring) is cheap and local.
-  Future<void> _apply({
-    required bool resumed,
-    required bool retryLanKey,
-  }) async {
+  Future<void> _apply({required bool resumed}) async {
     await _loadPreference();
     final account = _account ?? AccountService().current;
     final plan = SyncPlan.decide(
@@ -227,7 +213,7 @@ class SyncCoordinator {
     _applied = plan;
 
     await _applyCloud(plan);
-    await _applyLan(plan, account, retryLanKey: retryLanKey);
+    await _applyLan(plan, account);
     _applyPin(plan, account, resumed: resumed);
   }
 
@@ -254,16 +240,11 @@ class SyncCoordinator {
     }
   }
 
-  Future<void> _applyLan(
-    SyncPlan plan,
-    AccountState account, {
-    required bool retryLanKey,
-  }) async {
+  Future<void> _applyLan(SyncPlan plan, AccountState account) async {
     final lan = LanSyncService();
     final target = plan.lanShopId;
     if (target == null) {
       _lanShopId = null;
-      _cancelLanKeyRetry();
       if (lan.isRunning ||
           lan.isStarting ||
           lan.status != plan.lanStatus ||
@@ -276,93 +257,9 @@ class SyncCoordinator {
       await lan.stop();
     }
     _lanShopId = target;
-    if (lan.isRunning && !await _runsWithCachedKey(lan, target)) {
-      // The shop key changed since sharing started (e.g. another phone of
-      // the owner created it first): peers with the current key could
-      // never connect, so restart with it.
-      await lan.stop();
-    }
     if (!lan.isRunning) {
       await lan.start(account: account);
     }
-    if (lan.status == LanSyncStatus.lanKeyMissing) {
-      _refreshLanKey(account, target, force: retryLanKey);
-    } else {
-      _cancelLanKeyRetry();
-      // Keep the cached key current (throttled to one read per interval).
-      if (lan.isRunning) _refreshLanKey(account, target, force: false);
-    }
-  }
-
-  static Future<bool> _runsWithCachedKey(
-      LanSyncService lan, String shopId) async {
-    final cached = await ShopLanKeyService.instance.cachedKey(shopId);
-    if (cached == null || cached.isEmpty) return true;
-    return lan.activeKeyTag == ShopLanKeyService.tagFor(cached);
-  }
-
-  void _cancelLanKeyRetry() {
-    _lanKeyRetryTimer?.cancel();
-    _lanKeyRetryTimer = null;
-    _lanKeyRetryDelay = _lanKeyRefreshInterval;
-  }
-
-  /// No key yet (offline, or the owner's phone has not created it): look
-  /// again later with exponential backoff (3 min → 1 h) instead of waiting
-  /// for the next account change or app resume.
-  void _scheduleLanKeyRetry(String shopId) {
-    _lanKeyRetryTimer?.cancel();
-    final delay = _lanKeyRetryDelay;
-    final doubled = delay * 2;
-    _lanKeyRetryDelay =
-        doubled > _maxLanKeyRetryDelay ? _maxLanKeyRetryDelay : doubled;
-    _lanKeyRetryTimer = Timer(delay, () {
-      _lanKeyRetryTimer = null;
-      if (_lanShopId == shopId) unawaited(_schedule());
-    });
-  }
-
-  /// Fetches the shop LAN key — when LAN is allowed but none is cached, and
-  /// to check that a running LAN uses the current one — at most once per
-  /// [_lanKeyRefreshInterval] per shop unless [force]d. Re-applies when a
-  /// key arrives or differs from the running one, so LAN (re)starts without
-  /// user action.
-  void _refreshLanKey(AccountState account, String shopId,
-      {required bool force}) {
-    if (_lanKeyRefreshInFlight) return;
-    final now = DateTime.now();
-    final last = _lanKeyRefreshAt;
-    if (!force &&
-        _lanKeyRefreshShopId == shopId &&
-        last != null &&
-        now.difference(last) < _lanKeyRefreshInterval) {
-      return;
-    }
-    _lanKeyRefreshShopId = shopId;
-    _lanKeyRefreshAt = now;
-    _lanKeyRefreshInFlight = true;
-    unawaited(() async {
-      try {
-        final key = await ShopLanKeyService.instance
-            .refresh(shopId, isOwner: account.isOwner);
-        _lanKeyRefreshInFlight = false;
-        if (_lanShopId != shopId) return;
-        if (key != null && key.isNotEmpty) {
-          final lan = LanSyncService();
-          if (!lan.isRunning ||
-              lan.activeKeyTag != ShopLanKeyService.tagFor(key)) {
-            await _schedule();
-          }
-        } else {
-          _scheduleLanKeyRetry(shopId);
-        }
-      } catch (e) {
-        debugPrint('SyncCoordinator: LAN key refresh failed: $e');
-        if (_lanShopId == shopId) _scheduleLanKeyRetry(shopId);
-      } finally {
-        _lanKeyRefreshInFlight = false;
-      }
-    }());
   }
 
   void _applyPin(SyncPlan plan, AccountState account, {required bool resumed}) {

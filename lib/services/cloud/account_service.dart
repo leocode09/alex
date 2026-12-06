@@ -229,7 +229,6 @@ class AccountService {
   int _attempt = 0;
   final Set<String> _goneShops = {};
   final Set<String> _repaired = {};
-  final Set<String> _lanRefreshed = {};
   final Set<String> _codeChecked = {};
 
   AccountState get current => _current;
@@ -246,13 +245,10 @@ class AccountService {
     });
   }
 
-  /// Re-attaches dead listeners now (skipping backoff) and re-fetches the
-  /// shop LAN key.
+  /// Re-attaches dead listeners now (skipping backoff).
   Future<void> refresh() async {
     await _ensureStarted();
     if (_uid == null) return;
-    _lanRefreshed.clear();
-    _refreshLanKey(_current);
     _retryTimer?.cancel();
     _retryTimer = null;
     _attempt = 0;
@@ -322,7 +318,7 @@ class AccountService {
     _attempt = 0;
     _uid = _profile = _adoptedShopId = null;
     _fallbackDone = _fallbackRunning = _fallbackPending = false;
-    for (final set in [_goneShops, _repaired, _lanRefreshed, _codeChecked]) {
+    for (final set in [_goneShops, _repaired, _codeChecked]) {
       set.clear();
     }
   }
@@ -612,7 +608,6 @@ class AccountService {
       unawaited(_shopCache.persistShopCache(
           id: shopId, code: code, name: name, uid: uid));
     }
-    _refreshLanKey(state);
     if (confirmed &&
         state.isOwner &&
         state.stage == AccountStage.approved &&
@@ -620,18 +615,6 @@ class AccountService {
         _codeChecked.add(shopId)) {
       unawaited(_backfillShopCode(shopId, code, name));
     }
-  }
-
-  /// Fetches (owner: creates) the shop LAN key once per session and shop.
-  void _refreshLanKey(AccountState state) {
-    final shopId = state.linkedShopId;
-    if (shopId == null ||
-        !state.canShareWithShopPeers ||
-        !_lanRefreshed.add(shopId)) {
-      return;
-    }
-    unawaited(
-        ShopLanKeyService.instance.refresh(shopId, isOwner: state.isOwner));
   }
 
   Future<AccountState?> _loadSavedState(String uid) async {

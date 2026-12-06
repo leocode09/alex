@@ -69,4 +69,28 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   }
+
+  testWidgets('search filters the products', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(420, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [stockSheetProvider.overrideWith((ref) async => sheet)],
+        child: MaterialApp(
+            theme: AppTheme.lightTheme, home: const StockSheetPage()),
+      ),
+    );
+    await tester.pump();
+
+    await tester.enterText(find.byType(TextField).first, 'ric');
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('Rice'), findsWidgets);
+    expect(find.text('Soap'), findsNothing);
+
+    await tester.enterText(find.byType(TextField).first, 'zzz');
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('No products match "zzz".'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
 }
