@@ -57,6 +57,26 @@ Generate manifests with `scripts/make_update_manifest.mjs`.
 
 ---
 
+## Signing (read before every release)
+
+Android only installs an update signed with the **same key** as the installed
+app. Releases up to 1.0.13+14 were each signed with a different throwaway debug
+key, so OTA updates failed with "App not installed". From 1.0.14+15 every
+release is signed with one permanent key:
+
+- Keystore: `%USERPROFILE%\.alex-signing\alex-release.jks` (alias `alex`),
+  credentials in `%USERPROFILE%\.alex-signing\key.properties`. **Back both up
+  somewhere safe. If they're lost, no installed phone can ever update again.**
+- Local builds read `android/key.properties` (git-ignored; copy it from
+  `.alex-signing`). CI reads the `ALEX_KEYSTORE_BASE64` and
+  `ALEX_KEYSTORE_PASSWORD` repository secrets and refuses to build without them.
+- Without either, `flutter build apk --release` falls back to the debug key.
+  Never publish such a build. Check with
+  `apksigner verify --print-certs <apk>`. The SHA-256 must be
+  `e76dee5b5b8299f2cc251ff754ffa3bd67be7e1e9dbcc0ead061558707f8319c`.
+
+---
+
 ## Recommended hosting: GitHub Releases
 
 Free, public, CDN-backed, and both files get versioned for you.

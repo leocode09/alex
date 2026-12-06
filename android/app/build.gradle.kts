@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("kotlin-android")
@@ -39,11 +41,31 @@ android {
         versionName = flutter.versionName
     }
 
+    // Release builds must always be signed with the same permanent key, or
+    // Android refuses OTA updates ("App not installed"). The key comes from
+    // android/key.properties (local, git-ignored) or ALEX_KEYSTORE_* env vars
+    // (CI). Without either, release falls back to the debug key, which is
+    // fine for local testing but must never be published.
+    signingConfigs {
+        val props = Properties()
+        val propsFile = rootProject.file("key.properties")
+        if (propsFile.exists()) {
+            propsFile.inputStream().use { props.load(it) }
+        }
+        val storePath = props.getProperty("storeFile") ?: System.getenv("ALEX_KEYSTORE_PATH")
+        if (storePath != null) {
+            create("release") {
+                storeFile = file(storePath)
+                storePassword = props.getProperty("storePassword") ?: System.getenv("ALEX_KEYSTORE_PASSWORD")
+                keyAlias = props.getProperty("keyAlias") ?: System.getenv("ALEX_KEY_ALIAS") ?: "alex"
+                keyPassword = props.getProperty("keyPassword") ?: System.getenv("ALEX_KEYSTORE_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
         }
     }
 }
