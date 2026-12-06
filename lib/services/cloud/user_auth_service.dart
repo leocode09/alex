@@ -217,6 +217,46 @@ class UserAuthService {
     }
   }
 
+  /// Changes the signed-in user's own password. Firebase requires a
+  /// recent sign-in, so the current password is checked first.
+  Future<AuthAttemptResult> changePassword({
+    required String currentPassword,
+    required String newPassword,
+  }) async {
+    final user = _user;
+    final email = user?.email;
+    if (user == null || email == null) {
+      return AuthAttemptResult.fail('Sign in to change your password.');
+    }
+    if (newPassword.length < minPasswordLength) {
+      return AuthAttemptResult.fail(
+        'New password must be at least $minPasswordLength characters.',
+      );
+    }
+    if (newPassword == currentPassword) {
+      return AuthAttemptResult.fail(
+        'The new password is the same as the current one.',
+      );
+    }
+    try {
+      await user.reauthenticateWithCredential(
+        EmailAuthProvider.credential(email: email, password: currentPassword),
+      );
+      await user.updatePassword(newPassword);
+      return AuthAttemptResult.ok(user.uid, 'Password changed.');
+    } on FirebaseAuthException catch (e) {
+      if (const {'wrong-password', 'invalid-credential'}.contains(e.code)) {
+        return AuthAttemptResult.fail('Current password is incorrect.');
+      }
+      return AuthAttemptResult.fail(_readableError(e));
+    } catch (e) {
+      if (kDebugMode) debugPrint('UserAuthService.changePassword error: $e');
+      return AuthAttemptResult.fail(
+        'Could not change the password. Check your connection and try again.',
+      );
+    }
+  }
+
   /// Updates the person label on `/users/{uid}` and the Auth profile.
   /// Fire-and-forget; returns false only when nobody is signed in.
   bool updateDisplayName(String displayName) {

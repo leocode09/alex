@@ -12,6 +12,8 @@ import '../../../services/database_helper.dart';
 import '../../../helpers/pin_protection.dart';
 import '../../../providers/account_provider.dart';
 import '../../../services/cloud/firestore_paths.dart';
+import '../../../services/cloud/user_auth_service.dart';
+import 'change_password_dialog.dart';
 import '../../../services/pin_service.dart';
 import '../../design_system/app_theme_extensions.dart';
 import '../../design_system/widgets/app_page_scaffold.dart';
@@ -250,38 +252,19 @@ class SettingsPage extends ConsumerWidget {
                     }
                   },
                 ),
-              if ((isVisible('settings') || isVisible('changePin')) &&
-                  !account.isStaff)
+              if (account.isStaff ||
+                  isVisible('settings') ||
+                  isVisible('changePin'))
                 _buildSettingTile(
                   context,
                   'Security',
-                  'PIN, passwords, and access logs',
+                  account.isStaff
+                      ? 'Your password. The PIN is set by your shop owner'
+                      : 'PIN and passwords',
                   Icons.lock_outline,
-                  onTap: () => _showSecurityOptions(context),
-                ),
-              if (account.isStaff)
-                AppPanel(
-                  margin: const EdgeInsets.only(bottom: 8),
-                  child: ListTile(
-                    leading: Icon(
-                      Icons.lock_outline,
-                      color: Theme.of(context).colorScheme.primary,
-                      size: 22,
-                    ),
-                    title: Text(
-                      'Security',
-                      style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                            fontWeight: FontWeight.w700,
-                          ),
-                    ),
-                    subtitle: Text(
-                      'PIN and access rules are managed by your shop owner',
-                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                            color: context.appExtras.muted,
-                            fontSize: 12,
-                          ),
-                    ),
-                  ),
+                  // Staff used to get an inert panel here: tapping it did
+                  // nothing. They now get their own (smaller) options.
+                  onTap: () => _showSecurityOptions(context, account),
                 ),
               const SizedBox(height: 24),
               _buildSectionHeader(context, 'App Preferences'),
@@ -457,38 +440,44 @@ class SettingsPage extends ConsumerWidget {
     final extras = context.appExtras;
     return AppPanel(
       margin: const EdgeInsets.only(bottom: 8),
-      child: ListTile(
-        leading: Icon(icon, color: theme.colorScheme.primary, size: 22),
-        title: Text(
-          title,
-          style: theme.textTheme.titleSmall?.copyWith(
-            fontWeight: FontWeight.w700,
-          ),
-        ),
-        subtitle: Text(
-          subtitle,
-          style: theme.textTheme.bodySmall?.copyWith(
-            color: extras.muted,
-            fontSize: 12,
-          ),
-        ),
-        trailing: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (badge != null) ...[
-              badge,
-              const SizedBox(width: 8),
-            ],
-            Icon(
-              Icons.arrow_forward_ios,
-              size: 14,
-              color: extras.muted,
+      // The panel's coloured box sits above the page's Material, so without
+      // this layer the tap ripple is hidden and taps feel unresponsive.
+      child: Material(
+        type: MaterialType.transparency,
+        child: ListTile(
+          leading: Icon(icon, color: theme.colorScheme.primary, size: 22),
+          title: Text(
+            title,
+            style: theme.textTheme.titleSmall?.copyWith(
+              fontWeight: FontWeight.w700,
             ),
-          ],
+          ),
+          subtitle: Text(
+            subtitle,
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: extras.muted,
+              fontSize: 12,
+            ),
+          ),
+          trailing: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (badge != null) ...[
+                badge,
+                const SizedBox(width: 8),
+              ],
+              Icon(
+                Icons.arrow_forward_ios,
+                size: 14,
+                color: extras.muted,
+              ),
+            ],
+          ),
+          onTap: onTap,
+          onLongPress: onLongPress,
+          contentPadding:
+              const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
         ),
-        onTap: onTap,
-        onLongPress: onLongPress,
-        contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
       ),
     );
   }
@@ -775,45 +764,78 @@ class SettingsPage extends ConsumerWidget {
     });
   }
 
-  void _showSecurityOptions(BuildContext context) {
+  void _showSecurityOptions(BuildContext context, AccountState account) {
     final parentContext = context;
+    final canChangePassword = UserAuthService().isSignedIn;
     showModalBottomSheet(
       context: parentContext,
-      builder: (sheetContext) => Container(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: const Icon(Icons.security),
-              title: const Text('PIN Preferences'),
-              subtitle: const Text('Choose where PIN is required'),
-              onTap: () {
-                Navigator.pop(sheetContext);
-                parentContext.push('/pin-preferences');
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.pin),
-              title: const Text('Change PIN'),
-              subtitle: const Text('Update your 4-digit PIN'),
-              onTap: () async {
-                Navigator.pop(sheetContext);
-                final verified = await PinProtection.requirePinIfNeeded(
-                  parentContext,
-                  isRequired: () => PinService().isPinRequiredForChangePin(),
-                  title: 'Change PIN',
-                  subtitle: 'Enter current PIN to change PIN',
-                );
-                if (verified && parentContext.mounted) {
-                  parentContext.push('/pin-setup?mode=change');
-                }
-              },
-            ),
-          ],
+      builder: (sheetContext) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (canChangePassword)
+                ListTile(
+                  leading: const Icon(Icons.password),
+                  title: const Text('Change my password'),
+                  subtitle: const Text('The password you sign in with'),
+                  onTap: () {
+                    Navigator.pop(sheetContext);
+                    showChangePasswordDialog(parentContext);
+                  },
+                ),
+              if (account.isStaff)
+                const ListTile(
+                  leading: Icon(Icons.info_outline),
+                  title: Text('Shop PIN and team'),
+                  subtitle: Text(
+                    'Only the shop owner can change the PIN or other '
+                    'members\' access.',
+                  ),
+                )
+              else ...[
+                ..._ownerPinOptions(parentContext, sheetContext),
+              ],
+            ],
+          ),
         ),
       ),
     );
+  }
+
+  List<Widget> _ownerPinOptions(
+    BuildContext parentContext,
+    BuildContext sheetContext,
+  ) {
+    return [
+      ListTile(
+        leading: const Icon(Icons.security),
+        title: const Text('PIN Preferences'),
+        subtitle: const Text('Choose where PIN is required'),
+        onTap: () {
+          Navigator.pop(sheetContext);
+          parentContext.push('/pin-preferences');
+        },
+      ),
+      ListTile(
+        leading: const Icon(Icons.pin),
+        title: const Text('Change PIN'),
+        subtitle: const Text('Update your 4-digit PIN'),
+        onTap: () async {
+          Navigator.pop(sheetContext);
+          final verified = await PinProtection.requirePinIfNeeded(
+            parentContext,
+            isRequired: () => PinService().isPinRequiredForChangePin(),
+            title: 'Change PIN',
+            subtitle: 'Enter current PIN to change PIN',
+          );
+          if (verified && parentContext.mounted) {
+            parentContext.push('/pin-setup?mode=change');
+          }
+        },
+      ),
+    ];
   }
 
   Future<void> _checkForUpdates(BuildContext context) async {
