@@ -46,3 +46,9 @@ app.*.map.json
 
 # Java heap dumps (large debug files)
 *.hprof
+
+# Firestore rules test harness
+tool/firestore_rules_test/node_modules/
+firestore-debug.log
+firebase-debug.log
+ui-debug.log

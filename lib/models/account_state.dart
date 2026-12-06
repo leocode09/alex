@@ -29,6 +29,9 @@ enum AccountStage {
 enum AccountRole { owner, staff }
 
 /// Snapshot of the device's current account/approval state.
+///
+/// Value type: equal states compare equal, so the account stream can
+/// skip duplicate emissions instead of re-running every listener.
 class AccountState {
   final AccountStage stage;
   final String? shopId;
@@ -47,6 +50,12 @@ class AccountState {
   /// instead of locking the user out.
   final bool firebaseUnavailable;
 
+  /// True when this state was restored from the last-known copy saved
+  /// on this device and has not been confirmed by the server yet this
+  /// session (offline / over quota / still loading). Gates treat it like
+  /// the live state; it only lets UI say "offline".
+  final bool fromCache;
+
   const AccountState({
     required this.stage,
     this.shopId,
@@ -58,6 +67,7 @@ class AccountState {
     this.rejectionReason,
     this.uid,
     this.firebaseUnavailable = false,
+    this.fromCache = false,
   });
 
   static const AccountState unknown =
@@ -77,7 +87,12 @@ class AccountState {
   /// Returns a copy of this state with the [uid] set. Used by the
   /// account service to tag lightweight states (e.g. `noAccount`) with
   /// the logged-in user's id.
-  AccountState copyWithUid(String? uid) => AccountState(
+  AccountState copyWithUid(String? uid) => _copy(uid: uid);
+
+  /// Returns a copy marked as restored-from-cache (or confirmed).
+  AccountState copyWithFromCache(bool fromCache) => _copy(fromCache: fromCache);
+
+  AccountState _copy({Object? uid = _keep, bool? fromCache}) => AccountState(
         stage: stage,
         shopId: shopId,
         shopName: shopName,
@@ -86,15 +101,43 @@ class AccountState {
         displayName: displayName,
         phone: phone,
         rejectionReason: rejectionReason,
-        uid: uid,
+        uid: identical(uid, _keep) ? this.uid : uid as String?,
         firebaseUnavailable: firebaseUnavailable,
+        fromCache: fromCache ?? this.fromCache,
       );
+
+  static const Object _keep = Object();
+
+  /// Trimmed shop id when this device is linked to a business.
+  String? get linkedShopId {
+    final id = shopId?.trim();
+    if (id == null || id.isEmpty) return null;
+    return id;
+  }
 
   /// Whether the POS is reachable. When Firebase is missing on this
   /// build the app degrades to local-only and the gate stays open
-  /// (mirrors the existing license behaviour).
+  /// (mirrors the existing license behaviour). Staff waiting for owner
+  /// approval also get in and can share over LAN; cloud sync and the
+  /// shop PIN still require [hasShopApproval].
   bool get allowsAppAccess =>
+      hasShopApproval || stage == AccountStage.staffPending;
+
+  /// Whether this member is approved for shop-scoped cloud data (sync,
+  /// team bootstrap, shop PIN). Firebase-down installs keep the
+  /// local-only fallback.
+  bool get hasShopApproval =>
       firebaseUnavailable || stage == AccountStage.approved;
+
+  /// Staff using the POS while the owner has not approved their join
+  /// request yet.
+  bool get isAwaitingOwnerApproval => stage == AccountStage.staffPending;
+
+  /// Whether this device may join shop-scoped LAN peers. Approved members
+  /// and staff awaiting owner approval can; peers additionally prove
+  /// they hold the shop's LAN key (see `ShopLanKeyService`).
+  bool get canShareWithShopPeers =>
+      linkedShopId != null && (hasShopApproval || isAwaitingOwnerApproval);
 
   bool get isPending =>
       stage == AccountStage.businessPending ||
@@ -106,6 +149,69 @@ class AccountState {
 
   bool get isOwner => role == AccountRole.owner;
   bool get isStaff => role == AccountRole.staff;
+
+  Map<String, dynamic> toJson() => {
+        'stage': stage.name,
+        if (shopId != null) 'shopId': shopId,
+        if (shopName != null) 'shopName': shopName,
+        if (shopCode != null) 'shopCode': shopCode,
+        if (role != null) 'role': role!.name,
+        if (displayName != null) 'displayName': displayName,
+        if (phone != null) 'phone': phone,
+        if (rejectionReason != null) 'rejectionReason': rejectionReason,
+        if (uid != null) 'uid': uid,
+      };
+
+  /// Restores a saved state; returns null for unreadable payloads.
+  static AccountState? fromJson(Map<String, dynamic> json) {
+    final stage = AccountStage.values
+        .where((s) => s.name == json['stage'])
+        .firstOrNull;
+    if (stage == null) return null;
+    final role =
+        AccountRole.values.where((r) => r.name == json['role']).firstOrNull;
+    String? str(String key) {
+      final v = json[key];
+      return v is String && v.isNotEmpty ? v : null;
+    }
+
+    return AccountState(
+      stage: stage,
+      shopId: str('shopId'),
+      shopName: str('shopName'),
+      shopCode: str('shopCode'),
+      role: role,
+      displayName: str('displayName'),
+      phone: str('phone'),
+      rejectionReason: str('rejectionReason'),
+      uid: str('uid'),
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is AccountState &&
+      other.stage == stage &&
+      other.shopId == shopId &&
+      other.shopName == shopName &&
+      other.shopCode == shopCode &&
+      other.role == role &&
+      other.displayName == displayName &&
+      other.phone == phone &&
+      other.rejectionReason == rejectionReason &&
+      other.uid == uid &&
+      other.firebaseUnavailable == firebaseUnavailable &&
+      other.fromCache == fromCache;
+
+  @override
+  int get hashCode => Object.hash(stage, shopId, shopName, shopCode, role,
+      displayName, phone, rejectionReason, uid, firebaseUnavailable, fromCache);
+
+  @override
+  String toString() =>
+      'AccountState(${stage.name}, shop: $shopId, role: ${role?.name}, '
+      'uid: $uid${fromCache ? ', cached' : ''}'
+      '${firebaseUnavailable ? ', firebaseDown' : ''})';
 }
 
 /// Outcome of an account-related action (register business, submit
@@ -121,45 +227,6 @@ class AccountActionResult {
 
   factory AccountActionResult.fail(String message) =>
       AccountActionResult._(success: false, message: message);
-}
-
-/// Lightweight summary of an approved business returned by the staff
-/// search lookup.
-class BusinessSummary {
-  final String id;
-  final String name;
-  final String code;
-  final String? ownerName;
-
-  const BusinessSummary({
-    required this.id,
-    required this.name,
-    required this.code,
-    this.ownerName,
-  });
-}
-
-/// Outcome of the approved-business directory search.
-///
-/// Distinguishes "nothing matched" from "search could not run" so the
-/// join-business UI does not show a false "no businesses" message when
-/// the directory query failed (offline, signed-out, permission, etc.).
-class BusinessSearchResult {
-  final List<BusinessSummary> businesses;
-  final String? error;
-
-  const BusinessSearchResult._({
-    required this.businesses,
-    this.error,
-  });
-
-  factory BusinessSearchResult.ok(List<BusinessSummary> businesses) =>
-      BusinessSearchResult._(businesses: businesses);
-
-  factory BusinessSearchResult.fail(String error) =>
-      BusinessSearchResult._(businesses: const [], error: error);
-
-  bool get hasError => error != null && error!.trim().isNotEmpty;
 }
 
 /// Constants shared between the service and the security rules /

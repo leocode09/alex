@@ -2,23 +2,38 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../../helpers/identity_labels.dart';
+import '../../../providers/account_provider.dart';
 import '../../design_system/app_theme_extensions.dart';
 import '../../design_system/app_tokens.dart';
 import '../../design_system/widgets/app_page_scaffold.dart';
 import '../../design_system/widgets/app_panel.dart';
 import '../../design_system/widgets/app_section_header.dart';
 
-/// Entry screen of the new account workflow. Lets a fresh install
-/// choose between registering a brand-new business or joining one that
-/// already exists. Reachable only when the device has no shop binding
-/// (the router redirects here automatically).
+/// Entry screen for a logged-in user who is not in a business yet:
+/// register a new business or join an existing one by its shop code.
+/// The router redirects here for `AccountStage.noAccount`.
 class OnboardingPage extends ConsumerWidget {
   const OnboardingPage({super.key});
+
+  Future<void> _logout(BuildContext context, WidgetRef ref) async {
+    final result = await ref.read(accountServiceProvider).logoutAccount();
+    if (!context.mounted || result.success) return;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(result.message)));
+  }
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final extras = context.appExtras;
     final theme = Theme.of(context);
+    final account = ref.watch(currentAccountStateProvider);
+    final who = [
+      if ((account.displayName ?? '').isNotEmpty) account.displayName!,
+      if ((account.phone ?? '').isNotEmpty)
+        IdentityLabels.formatPhoneForDisplay(account.phone),
+    ].join(' · ');
+    final notice = account.rejectionReason?.trim();
 
     return PopScope(
       canPop: false,
@@ -64,15 +79,28 @@ class OnboardingPage extends ConsumerWidget {
                       ),
                     ],
                   ),
+                  if (notice != null && notice.isNotEmpty) ...[
+                    const SizedBox(height: AppTokens.space3),
+                    AppPanel(
+                      padding: const EdgeInsets.all(AppTokens.space2),
+                      child: Row(
+                        children: [
+                          Icon(Icons.info_outline,
+                              size: 18, color: extras.warning),
+                          const SizedBox(width: AppTokens.space2),
+                          Expanded(child: Text(notice)),
+                        ],
+                      ),
+                    ),
+                  ],
                   const SizedBox(height: AppTokens.space4),
                   const AppSectionHeader(title: 'Choose how to start'),
                   _ChoiceTile(
                     icon: Icons.add_business_outlined,
                     title: 'Register a new business',
-                    description:
-                        'I am the business owner. I will submit my '
-                        'business name and phone number for system '
-                        'administrator approval.',
+                    description: 'I am the business owner. I will submit my '
+                        'business name for system administrator '
+                        'approval.',
                     actionLabel: 'Continue',
                     onTap: () => context.push('/onboarding/create-business'),
                   ),
@@ -80,14 +108,31 @@ class OnboardingPage extends ConsumerWidget {
                   _ChoiceTile(
                     icon: Icons.group_add_outlined,
                     title: 'Join an existing business',
-                    description:
-                        'I work for a business that is already on '
-                        'ALEX. I will look up the business and the '
-                        'owner will approve me.',
+                    description: 'I work for a business that is already on '
+                        'ALEX. I will enter the shop code the owner '
+                        'gives me, and the owner will approve me.',
                     actionLabel: 'Continue',
                     onTap: () => context.push('/onboarding/join-business'),
                   ),
                   const SizedBox(height: AppTokens.space4),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          who.isEmpty ? '' : 'Signed in as $who',
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: extras.muted,
+                          ),
+                        ),
+                      ),
+                      TextButton.icon(
+                        onPressed: () => _logout(context, ref),
+                        icon: const Icon(Icons.logout, size: 18),
+                        label: const Text('Log out'),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: AppTokens.space2),
                   Align(
                     alignment: Alignment.center,
                     child: GestureDetector(

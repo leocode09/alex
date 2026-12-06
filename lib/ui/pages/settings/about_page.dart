@@ -271,7 +271,7 @@ class _AboutPageState extends State<AboutPage> {
                   Text(
                     'ALEX stores your business data locally on this device. '
                     'Nothing leaves the device unless you explicitly enable '
-                    'Cloud Sync, LAN sync or Wi-Fi Direct sync in Settings. '
+                    'Cloud Sync or LAN sync in Settings. '
                     'When cloud sync is enabled, data is partitioned by your '
                     'shop code and transmitted over an encrypted connection '
                     'to Firestore.\n\n'

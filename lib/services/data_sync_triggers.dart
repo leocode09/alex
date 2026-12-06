@@ -2,36 +2,30 @@ import 'package:flutter/foundation.dart';
 
 import 'cloud/cloud_sync_service.dart';
 import 'lan_sync_service.dart';
-import 'wifi_direct_sync_service.dart';
 
+/// Fan-out for "local data changed" notifications.
+///
+/// Both transports only mark themselves dirty and debounce a push; neither
+/// starts or does network work inline (starting/stopping is the
+/// `SyncCoordinator`'s job), so awaiting [trigger] never blocks a mutation.
 class DataSyncTriggers {
-  static const Duration _triggerTimeout = Duration(seconds: 6);
+  const DataSyncTriggers._();
 
   static Future<void> trigger({required String reason}) async {
     final normalizedReason = reason.trim().isEmpty ? 'update' : reason.trim();
-    await Future.wait([
-      _safeTrigger(
-        label: 'wifi_direct',
-        run: () =>
-            WifiDirectSyncService().triggerSync(reason: normalizedReason),
-      ),
-      _safeTrigger(
-        label: 'lan',
-        run: () => LanSyncService().triggerSync(reason: normalizedReason),
-      ),
-      _safeTrigger(
-        label: 'cloud',
-        run: () => CloudSyncService().triggerSync(reason: normalizedReason),
-      ),
-    ]);
+    _safeTrigger(
+      'lan',
+      () => LanSyncService().triggerSync(reason: normalizedReason),
+    );
+    _safeTrigger(
+      'cloud',
+      () => CloudSyncService().triggerSync(reason: normalizedReason),
+    );
   }
 
-  static Future<void> _safeTrigger({
-    required String label,
-    required Future<void> Function() run,
-  }) async {
+  static void _safeTrigger(String label, void Function() run) {
     try {
-      await run().timeout(_triggerTimeout);
+      run();
     } catch (e) {
       if (kDebugMode) {
         debugPrint('DataSyncTriggers: $label trigger failed: $e');

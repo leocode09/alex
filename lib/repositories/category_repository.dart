@@ -22,8 +22,10 @@ class CategoryRepository {
     try {
       final jsonData = await _storage.getData(_categoriesKey);
       if (jsonData == null) {
-        _cache = <Category>[];
-        return _getDefaultCategories();
+        // First run: persist the seed once so it is ordinary stored data.
+        final defaults = _getDefaultCategories();
+        await _saveCategories(defaults);
+        return List<Category>.of(defaults);
       }
 
       final List<dynamic> decoded = await decodeJson(jsonData);
@@ -44,9 +46,16 @@ class CategoryRepository {
     }
   }
 
+  /// Version of the seeded default categories. Fixed (never "now"), so the
+  /// seed is identical on every read and every phone: it never looks like a
+  /// fresh edit to sync (no endless re-push / echo), and any real edit — an
+  /// owner's rename on another phone — always wins over it.
+  static final DateTime defaultsVersion =
+      DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
+
   // Get default categories
   List<Category> _getDefaultCategories() {
-    final now = DateTime.now();
+    final now = defaultsVersion;
     return [
       Category(
         id: 'cat_beverages',

@@ -51,44 +51,29 @@ class _LoginPageState extends ConsumerState<LoginPage>
   Future<void> _continueToApp() async {
     final pinService = PinService();
     final account = ref.read(currentAccountStateProvider);
+    // Local-only: adopts a cached shop PIN if one is on this device.
     await pinService.ensurePinReady(account: account);
-    final isPinSet = await pinService.isPinSet();
 
     if (!mounted) {
       return;
     }
 
-    if (!isPinSet) {
+    final pin = pinService.current;
+    if (!pin.isPinSet) {
+      if (account.isAwaitingOwnerApproval) {
+        // No PIN until the owner approves and the shop PIN is imported.
+        context.go('/sales');
+        return;
+      }
       if (account.isStaff) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text(
-              'Waiting for your shop owner to set up the business PIN.',
-            ),
-          ),
-        );
+        context.go('/shop-pin-waiting');
         return;
       }
       context.go('/pin-setup');
       return;
     }
 
-    final requireLoginPin = await pinService.isPinRequiredForLogin();
-
-    if (!mounted) {
-      return;
-    }
-
-    if (requireLoginPin) {
-      context.go('/pin-entry');
-      return;
-    }
-
-    if (!mounted) {
-      return;
-    }
-
-    context.go('/sales');
+    context.go(pin.requireLoginPin ? '/pin-entry' : '/sales');
   }
 
   @override

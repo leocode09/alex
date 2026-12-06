@@ -8,8 +8,8 @@ import '../../design_system/app_tokens.dart';
 import '../../design_system/widgets/app_page_scaffold.dart';
 import '../../design_system/widgets/app_panel.dart';
 
-/// Sign-in form for the super admin. Reached via a hidden long-press
-/// gesture on the version label in Settings.
+/// Sign-in form for the super admin. Reached via a hidden long-press on
+/// Settings → About (and the About page logo).
 class AdminLoginPage extends ConsumerStatefulWidget {
   const AdminLoginPage({super.key});
 
@@ -55,7 +55,7 @@ class _AdminLoginPageState extends ConsumerState<AdminLoginPage> {
     ref.read(adminUidProvider.notifier).state = result.uid;
     setState(() => _submitting = false);
     if (mounted) {
-      context.go('/admin/dashboard');
+      context.go('/admin/shops');
     }
   }
 
@@ -80,7 +80,7 @@ class _AdminLoginPageState extends ConsumerState<AdminLoginPage> {
                 children: [
                   Text(
                     'Sign in with an authorized admin account to manage '
-                    'devices and shop licenses.',
+                    'shops, licences and devices.',
                     style: theme.textTheme.bodyMedium
                         ?.copyWith(color: extras.muted),
                   ),
@@ -119,8 +119,9 @@ class _AdminLoginPageState extends ConsumerState<AdminLoginPage> {
                     obscureText: _obscurePassword,
                     textInputAction: TextInputAction.done,
                     onFieldSubmitted: (_) => _submit(),
-                    validator: (v) =>
-                        (v == null || v.isEmpty) ? 'Password is required' : null,
+                    validator: (v) => (v == null || v.isEmpty)
+                        ? 'Password is required'
+                        : null,
                   ),
                   if (_error != null) ...[
                     const SizedBox(height: AppTokens.space3),

@@ -1,124 +1,72 @@
-import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../../providers/admin_auth_provider.dart';
-import '../../../services/cloud/firestore_paths.dart';
+import '../../../services/admin/admin_data_service.dart';
 import '../../design_system/app_tokens.dart';
-import 'admin_dashboard_page.dart';
 import 'admin_devices_page.dart';
 import 'admin_heuristics.dart';
 import 'admin_shops_page.dart';
-import 'widgets/admin_global_search_sheet.dart';
 
-/// Sections of the admin panel. The shell renders one at a time and
-/// switches via the bottom-nav / tab bar.
-enum AdminShellSection { dashboard, shops, devices }
+/// The two sections of the admin panel.
+enum AdminShellSection { shops, devices }
 
-class AdminShellPage extends ConsumerStatefulWidget {
+/// Admin panel shell: Shops and Devices tabs. Each tab is its own route
+/// (`/admin/shops`, `/admin/devices`) so detail pages can link back.
+class AdminShellPage extends ConsumerWidget {
   final AdminShellSection section;
 
-  /// Optional filter query param forwarded from the route (e.g.
-  /// `?filter=offline` on `/admin/devices`).
+  /// Optional initial filter from the route query (`?filter=pending`).
   final String? filter;
 
   const AdminShellPage({super.key, required this.section, this.filter});
 
   @override
-  ConsumerState<AdminShellPage> createState() => _AdminShellPageState();
-}
-
-class _AdminShellPageState extends ConsumerState<AdminShellPage> {
-  @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final uid = ref.watch(adminUidProvider);
     if (uid == null) {
-      // Not signed in — redirect once the widget is laid out.
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted) return;
-        context.go('/admin-login');
+        if (context.mounted) context.go('/admin-login');
       });
-      return const Scaffold(
-        body: Center(child: CircularProgressIndicator()),
-      );
+      return const Scaffold(body: Center(child: CircularProgressIndicator()));
     }
 
-    final index = widget.section.index;
-    Widget body;
-    String title;
-    switch (widget.section) {
-      case AdminShellSection.dashboard:
-        title = 'Admin dashboard';
-        body = const AdminDashboardPage();
-        break;
-      case AdminShellSection.shops:
-        title = 'Shops';
-        body = AdminShopsPage.withQueryFilter(widget.filter);
-        break;
-      case AdminShellSection.devices:
-        title = 'Devices';
-        body = AdminDevicesPage.withQueryFilter(widget.filter);
-        break;
-    }
-
+    final isShops = section == AdminShellSection.shops;
     return Scaffold(
       appBar: AppBar(
-        title: Text(
-          title,
-          style: const TextStyle(fontWeight: FontWeight.w800),
-        ),
+        title: Text(isShops ? 'Shops' : 'Devices'),
         actions: [
-          IconButton(
-            tooltip: 'Global search',
-            icon: const Icon(Icons.search),
-            onPressed: () => showAdminGlobalSearchSheet(context),
-          ),
           IconButton(
             tooltip: 'Sign out',
             icon: const Icon(Icons.logout),
             onPressed: () async {
               await ref.read(adminAuthServiceProvider).signOut();
               ref.read(adminUidProvider.notifier).state = null;
-              if (context.mounted) {
-                context.go('/settings');
-              }
+              if (context.mounted) context.go('/settings');
             },
           ),
         ],
       ),
       body: Padding(
         padding: const EdgeInsets.all(AppTokens.space3),
-        child: body,
+        child: isShops
+            ? AdminShopsPage(initialFilter: filter)
+            : AdminDevicesPage(initialFilter: filter),
       ),
       bottomNavigationBar: NavigationBar(
-        selectedIndex: index,
+        selectedIndex: section.index,
         onDestinationSelected: (i) {
-          switch (i) {
-            case 0:
-              context.go('/admin/dashboard');
-              break;
-            case 1:
-              context.go('/admin/shops');
-              break;
-            case 2:
-              context.go('/admin/devices');
-              break;
-          }
+          if (i == section.index) return;
+          context.go(i == 0 ? '/admin/shops' : '/admin/devices');
         },
-        destinations: [
-          const NavigationDestination(
-            icon: Icon(Icons.dashboard_outlined),
-            selectedIcon: Icon(Icons.dashboard),
-            label: 'Dashboard',
-          ),
+        destinations: const [
           NavigationDestination(
-            icon: _ShopsNavIcon(selected: false, db: ref.watch(adminAuthServiceProvider).db),
-            selectedIcon:
-                _ShopsNavIcon(selected: true, db: ref.watch(adminAuthServiceProvider).db),
+            icon: _ShopsIcon(selected: false),
+            selectedIcon: _ShopsIcon(selected: true),
             label: 'Shops',
           ),
-          const NavigationDestination(
+          NavigationDestination(
             icon: Icon(Icons.devices_other_outlined),
             selectedIcon: Icon(Icons.devices_other),
             label: 'Devices',
@@ -129,28 +77,25 @@ class _AdminShellPageState extends ConsumerState<AdminShellPage> {
   }
 }
 
-class _ShopsNavIcon extends StatelessWidget {
+/// Shops icon with a badge counting pending businesses in the cached list
+/// (no extra reads).
+class _ShopsIcon extends StatelessWidget {
   final bool selected;
-  final FirebaseFirestore? db;
 
-  const _ShopsNavIcon({required this.selected, required this.db});
+  const _ShopsIcon({required this.selected});
 
   @override
   Widget build(BuildContext context) {
-    final icon = Icon(
-      selected ? Icons.storefront : Icons.storefront_outlined,
-    );
-    if (db == null) return icon;
-
-    return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-      stream: db!.collection(FirestorePaths.shopsCollection).snapshots(),
-      builder: (context, snap) {
-        final pending = (snap.data?.docs ?? const []).where(
-          (d) =>
-              AdminHeuristics.approvalStatus(d.data()) ==
-              ApprovalStatus.pendingSystemAdmin,
-        ).length;
-        if (pending <= 0) return icon;
+    final icon = Icon(selected ? Icons.storefront : Icons.storefront_outlined);
+    return ListenableBuilder(
+      listenable: AdminDataService.instance,
+      builder: (context, _) {
+        final pending = (AdminDataService.instance.shops ?? const [])
+            .where((d) =>
+                !AdminHeuristics.isDeleted(d.data) &&
+                AdminHeuristics.shopApproval(d.data) == ShopApproval.pending)
+            .length;
+        if (pending == 0) return icon;
         return Badge(
           label: Text(pending > 9 ? '9+' : '$pending'),
           child: icon,

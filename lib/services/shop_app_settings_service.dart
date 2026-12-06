@@ -1,16 +1,14 @@
 import 'dart:convert';
 
-import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/shop_app_settings.dart';
 import 'bonus_rule_service.dart';
 import 'cloud/account_service.dart';
-import 'cloud/firebase_init.dart';
-import 'cloud/firestore_paths.dart';
 
-/// Loads/saves shop settings locally first, then syncs to Firestore/LAN peers.
+/// Loads/saves shop settings locally first. Cloud upload happens in
+/// `CloudSyncService` (owner only, only when the stamped version changed);
+/// LAN peers receive the stamped copy inside sync payloads.
 class ShopAppSettingsService {
   ShopAppSettingsService._internal();
   static final ShopAppSettingsService _instance =
@@ -19,14 +17,6 @@ class ShopAppSettingsService {
 
   static const String settingsDocId = 'app';
   static const String _updatedAtKey = 'shop_app_settings_updated_at';
-
-  DocumentReference<Map<String, dynamic>> _doc(String shopId) {
-    return FirebaseFirestore.instance
-        .collection(FirestorePaths.shopsCollection)
-        .doc(shopId)
-        .collection(FirestorePaths.settingsSubcollection)
-        .doc(settingsDocId);
-  }
 
   /// Only the shop owner may publish shop-wide settings. Staff inherit
   /// the owner's values from cloud/LAN sync.
@@ -53,9 +43,10 @@ class ShopAppSettingsService {
       tax = Map<String, dynamic>.from(jsonDecode(taxJson) as Map);
     }
     bonus = {
-      'enabled': prefs.getBool('bonus_rule_enabled') ?? BonusRule.defaults.enabled,
-      'windowDays':
-          prefs.getInt('bonus_rule_window_days') ?? BonusRule.defaults.windowDays,
+      'enabled':
+          prefs.getBool('bonus_rule_enabled') ?? BonusRule.defaults.enabled,
+      'windowDays': prefs.getInt('bonus_rule_window_days') ??
+          BonusRule.defaults.windowDays,
       'thresholdAmount': prefs.getDouble('bonus_rule_threshold') ??
           BonusRule.defaults.thresholdAmount,
       'bonusAmount':
@@ -75,17 +66,23 @@ class ShopAppSettingsService {
     );
   }
 
-  Future<ShopAppSettings> snapshotForSync() async {
+  /// Settings to ship to peers / the cloud, or null when this device never
+  /// had a real (owner-stamped) version. Never invents a timestamp: an
+  /// unstamped copy stamped "now" would overwrite the owner's real settings
+  /// on every other device (new phones and staff devices did exactly that).
+  Future<ShopAppSettings?> snapshotForSync() async {
     final local = await loadLocal();
-    if (local.updatedAt.millisecondsSinceEpoch > 0) {
-      return local;
+    if (local.isEmpty || local.updatedAt.millisecondsSinceEpoch <= 0) {
+      return null;
     }
-    return ShopAppSettings(
-      receipt: local.receipt,
-      tax: local.tax,
-      bonus: local.bonus,
-      updatedAt: DateTime.now(),
-    );
+    return local;
+  }
+
+  /// Forget the local settings version so the next incoming copy (from the
+  /// shop's owner) wins. Used when this phone switches shops.
+  Future<void> resetLocalVersion() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_updatedAtKey);
   }
 
   Future<void> _writeLocal(ShopAppSettings settings) async {
@@ -151,48 +148,5 @@ class ShopAppSettingsService {
       _updatedAtKey,
       (updatedAt ?? DateTime.now()).toIso8601String(),
     );
-  }
-
-  Future<void> publishToCloud(String shopId) async {
-    if (!FirebaseInit.available || !await canEditShopSettings()) {
-      return;
-    }
-    final settings = await snapshotForSync();
-    try {
-      await _doc(shopId).set({
-        ...settings.toJson(),
-        'cloudUpdatedAt': FieldValue.serverTimestamp(),
-      }, SetOptions(merge: true));
-    } catch (e) {
-      if (kDebugMode) {
-        debugPrint('ShopAppSettingsService.publishToCloud error: $e');
-      }
-    }
-  }
-
-  Future<ShopAppSettings?> fetchFromCloud(String shopId) async {
-    if (!FirebaseInit.available) {
-      return null;
-    }
-    try {
-      final snap = await _doc(shopId).get();
-      if (!snap.exists || snap.data() == null) {
-        return null;
-      }
-      return ShopAppSettings.fromJson(snap.data()!);
-    } catch (e) {
-      if (kDebugMode) {
-        debugPrint('ShopAppSettingsService.fetchFromCloud error: $e');
-      }
-      return null;
-    }
-  }
-
-  Future<bool> pullFromCloud(String shopId) async {
-    final remote = await fetchFromCloud(shopId);
-    if (remote == null) {
-      return false;
-    }
-    return mergeIncoming(remote);
   }
 }

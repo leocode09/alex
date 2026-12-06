@@ -1,34 +1,59 @@
-import 'dart:convert';
-import 'dart:typed_data';
-import 'package:device_info_plus/device_info_plus.dart';
-import '../models/sync_data.dart';
-import '../models/product.dart';
+import 'dart:async';
+
+import 'package:flutter/foundation.dart' hide Category;
+import 'package:shared_preferences/shared_preferences.dart';
+
 import '../models/category.dart';
 import '../models/customer.dart';
 import '../models/customer_credit_entry.dart';
 import '../models/employee.dart';
 import '../models/expense.dart';
+import '../models/inventory_movement.dart';
 import '../models/sale.dart';
 import '../models/store.dart';
-import '../models/inventory_movement.dart';
-import '../repositories/product_repository.dart';
+import '../models/sync_data.dart';
 import '../repositories/category_repository.dart';
 import '../repositories/customer_credit_repository.dart';
 import '../repositories/customer_repository.dart';
 import '../repositories/employee_repository.dart';
 import '../repositories/expense_repository.dart';
+import '../repositories/inventory_movement_repository.dart';
+import '../repositories/product_repository.dart';
 import '../repositories/sale_repository.dart';
 import '../repositories/store_repository.dart';
-import '../repositories/inventory_movement_repository.dart';
+import 'admin/install_id_service.dart';
+import 'database_helper.dart';
 import 'shop_app_settings_service.dart';
 import 'sync_event_bus.dart';
 
-enum SyncStrategy {
-  replace, // Replace all data with incoming data
-  merge, // Merge data, keeping newer items based on timestamp
-  append, // Add new items without removing existing ones
+/// Imports always merge (by id, newest version wins). The enum only exists
+/// so existing `importData(..., strategy: SyncStrategy.merge)` call sites
+/// keep compiling; the old replace / append modes were removed.
+enum SyncStrategy { merge }
+
+/// Where an import came from.
+///  - [cloud]: the version is already in Firestore, so imported sales are
+///    marked backed up and nothing needs to be uploaded again.
+///  - [peer]: a LAN peer. Remembered for [SyncService.peerRelayWindow] so
+///    the cloud uploader leaves the upload to the originating device instead
+///    of writing the same docs twice.
+enum ImportOrigin { peer, cloud }
+
+/// Result of [SyncService.checkLocalDataShop].
+enum ShopDataCheck {
+  /// The local data already belongs to the shop.
+  ok,
+
+  /// The local data was unowned (first shop on this phone, or an upgrade
+  /// from before the marker existed) or empty, and now belongs to the shop.
+  adopted,
+
+  /// The phone holds another shop's data: nothing may be shared or synced
+  /// until the user clears it (Cloud Sync page).
+  mismatch,
 }
 
+/// Local export / import of the shop dataset, shared by LAN and cloud sync.
 class SyncService {
   final ProductRepository _productRepo = ProductRepository();
   final CategoryRepository _categoryRepo = CategoryRepository();
@@ -42,140 +67,220 @@ class SyncService {
       InventoryMovementRepository();
   final ShopAppSettingsService _shopSettingsService = ShopAppSettingsService();
 
-  static String? _cachedDeviceId;
+  /// Prefs key recording which shop the local business data belongs to.
+  static const String localDataShopIdKey = 'local_data_shop_id';
 
-  /// Get unique device identifier (cached — the platform-channel lookup is
-  /// paid once per session, not once per sync).
-  Future<String> getDeviceId() async {
-    final cached = _cachedDeviceId;
-    if (cached != null) {
-      return cached;
-    }
-    final resolved = await _resolveDeviceId();
-    _cachedDeviceId = resolved;
-    return resolved;
+  /// Set when the local data was adopted for a shop and the cloud uploader
+  /// has not started that shop from scratch yet (any transport may adopt).
+  static const String _adoptedShopIdKey = 'local_data_adopted_shop_id';
+
+  /// Tombstone keys that existed when the data was adopted from another
+  /// shop: they belong to that shop and must never be uploaded to this one.
+  static const String _inheritedTombstonesKey =
+      'local_data_inherited_tombstones';
+
+  /// `collection/id` keys of records imported from LAN peers that this
+  /// phone has not seen in the cloud yet (see [pendingCloudRelay]).
+  static const String _pendingRelayKey = 'cloud_pending_relay_keys';
+
+  /// How long a record received from a LAN peer is left for the peer to
+  /// upload before this device relays it to the cloud itself.
+  static const Duration peerRelayWindow = Duration(seconds: 45);
+
+  /// Stable per-install device id (a stored UUID). `androidInfo.id` is a
+  /// firmware build label shared by identical phones, so it is never used.
+  Future<String> getDeviceId() => InstallIdService.ensure();
+
+  // ======================= SERIALIZATION =======================
+
+  static Future<void> _importTail = Future<void>.value();
+
+  /// Runs [body] after every previously queued import finished, so LAN and
+  /// cloud imports never interleave their read-merge-write cycles.
+  static Future<T> runExclusive<T>(Future<T> Function() body) {
+    final result = _importTail.then((_) => body());
+    _importTail = result.then<void>((_) {}, onError: (_) {});
+    return result;
   }
 
-  Future<String> _resolveDeviceId() async {
+  // ======================= PEER IMPORT TRACKING =======================
+
+  static final Map<String, DateTime> _peerImportedAt = <String, DateTime>{};
+
+  /// Whether `collection/id` [key] arrived from a LAN peer within
+  /// [peerRelayWindow].
+  static bool importedFromPeerRecently(String key, {DateTime? now}) {
+    final at = _peerImportedAt[key];
+    if (at == null) return false;
+    final current = now ?? DateTime.now();
+    if (current.difference(at) < peerRelayWindow) return true;
+    _peerImportedAt.remove(key);
+    return false;
+  }
+
+  static void _rememberPeerImports(Iterable<String> keys) {
+    final now = DateTime.now();
+    _peerImportedAt.removeWhere(
+      (_, at) => now.difference(at) >= peerRelayWindow,
+    );
+    for (final key in keys) {
+      _peerImportedAt[key] = now;
+    }
+  }
+
+  @visibleForTesting
+  static void debugRecordPeerImport(String key, DateTime at) {
+    _peerImportedAt[key] = at;
+  }
+
+  @visibleForTesting
+  static void debugResetPeerImports() => _peerImportedAt.clear();
+
+  // ======================= PENDING CLOUD RELAY =======================
+
+  static Set<String>? _pendingRelay;
+  static Future<void> _relayTail = Future<void>.value();
+
+  static Future<T> _relayExclusive<T>(Future<T> Function() body) {
+    final result = _relayTail.then((_) => body());
+    _relayTail = result.then<void>((_) {}, onError: (_) {});
+    return result;
+  }
+
+  static Future<Set<String>> _loadPendingRelay() async {
+    final cached = _pendingRelay;
+    if (cached != null) return cached;
+    final loaded = <String>{};
     try {
-      final deviceInfo = DeviceInfoPlugin();
-      String? deviceId;
-
-      try {
-        final androidInfo = await deviceInfo.androidInfo;
-        deviceId = androidInfo.id;
-      } catch (e) {
-        try {
-          final iosInfo = await deviceInfo.iosInfo;
-          deviceId = iosInfo.identifierForVendor;
-        } catch (e) {
-          deviceId = 'device_${DateTime.now().millisecondsSinceEpoch}';
-        }
+      final raw = await StorageHelper().getData(_pendingRelayKey);
+      if (raw != null) {
+        loaded.addAll((await decodeJson(raw) as List).map((e) => '$e'));
       }
+    } catch (_) {
+      // Corrupt list: the full LAN snapshot / cloud pull still converge.
+    }
+    return _pendingRelay ??= loaded;
+  }
 
-      return deviceId ?? 'unknown_device';
+  static Future<void> _savePendingRelay(Set<String> keys) async {
+    try {
+      await StorageHelper()
+          .saveData(_pendingRelayKey, await encodeJson(keys.toList()));
     } catch (e) {
-      print('Error getting device ID: $e');
-      return 'unknown_device';
+      debugPrint('SyncService: saving pending relay failed: $e');
     }
   }
 
-  /// Export all data (including inventory movements and tombstones)
-  Future<SyncData> exportAllData() async {
+  /// Non-sale records imported from LAN peers that the cloud has not
+  /// confirmed yet. The cloud uploader includes them in its next push
+  /// whatever their timestamps (a peer's record is usually older than this
+  /// phone's push watermark), then clears them via [clearPendingCloudRelay]
+  /// once the cloud holds that version or a newer one. Sales need no list:
+  /// peer-imported sales stay "not backed up" until the cloud confirms them.
+  static Future<Set<String>> pendingCloudRelay() =>
+      _relayExclusive(() async => Set<String>.of(await _loadPendingRelay()));
+
+  static Future<void> _addPendingCloudRelay(Iterable<String> keys) {
+    return _relayExclusive(() async {
+      final set = await _loadPendingRelay();
+      final before = set.length;
+      set.addAll(keys);
+      if (set.length != before) await _savePendingRelay(set);
+    });
+  }
+
+  static Future<void> clearPendingCloudRelay(Iterable<String> keys) {
+    return _relayExclusive(() async {
+      final set = await _loadPendingRelay();
+      final before = set.length;
+      set.removeAll(keys.toList());
+      if (set.length != before) await _savePendingRelay(set);
+    });
+  }
+
+  static Future<void> _resetPendingCloudRelay() {
+    return _relayExclusive(() async {
+      _pendingRelay = <String>{};
+      await StorageHelper().deleteData(_pendingRelayKey);
+    });
+  }
+
+  @visibleForTesting
+  static void debugForgetPendingRelayCache() => _pendingRelay = null;
+
+  /// The local non-sale records whose `collection/id` key is in [keys]
+  /// (missing / deleted records are simply absent).
+  Future<List<SyncRecord>> recordsForKeys(Set<String> keys) async {
+    if (keys.isEmpty) return const <SyncRecord>[];
+    final all = await _export(null, includeSales: false);
+    return [
+      for (final record in all.records())
+        if (keys.contains(record.key)) record,
+    ];
+  }
+
+  // ======================= EXPORT =======================
+
+  /// Full snapshot of local data, every tombstone and the shop settings.
+  Future<SyncData> exportAllData() => _export(null);
+
+  /// Records changed since [since] (plus all tombstones, which are tiny id
+  /// lists). One sale puts a few KB on the wire, not the whole dataset.
+  /// Set [includeSales] to false when the caller selects sales itself (the
+  /// cloud uploader uses the `backed_up` flag instead of timestamps).
+  Future<SyncData> exportChangedSince(
+    DateTime since, {
+    bool includeSales = true,
+  }) =>
+      _export(since, includeSales: includeSales);
+
+  /// Delta predicate shared by every export: changed when [updatedAt] or
+  /// [createdAt] is at or after [since].
+  static bool isChangedSince(
+    DateTime since,
+    DateTime? updatedAt, [
+    DateTime? createdAt,
+  ]) {
+    return (updatedAt != null && !updatedAt.isBefore(since)) ||
+        (createdAt != null && !createdAt.isBefore(since));
+  }
+
+  Future<SyncData> _export(DateTime? since, {bool includeSales = true}) async {
     try {
       final deviceId = await getDeviceId();
-
-      final products = await _productRepo.getAllProducts();
-      final categories = await _categoryRepo.getAllCategories();
-      final customers = await _customerRepo.getAllCustomers();
-      final employees = await _employeeRepo.getAllEmployees();
-      final expenses = await _expenseRepo.getAllExpenses();
-      final sales = await _saleRepo.getAllSales();
-      final stores = await _storeRepo.getAllStores();
-      final inventoryMovements = await _movementRepo.getAllMovements();
-      final customerCreditEntries = await _creditRepo.getAll();
-
-      final deletedProductIds = await _productRepo.getDeletedProductIds();
-      final deletedCategoryIds = await _categoryRepo.getDeletedCategoryIds();
-      final deletedCustomerIds = await _customerRepo.getDeletedCustomerIds();
-      final deletedEmployeeIds = await _employeeRepo.getDeletedEmployeeIds();
-      final deletedExpenseIds = await _expenseRepo.getDeletedExpenseIds();
-      final deletedStoreIds = await _storeRepo.getDeletedStoreIds();
-      final deletedCreditEntryIds = await _creditRepo.getDeletedIds();
-      final deletedSaleIds = await _saleRepo.getDeletedSaleIds();
-      final shopAppSettings = await _shopSettingsService.snapshotForSync();
-
-      return SyncData(
-        products: products,
-        categories: categories,
-        customers: customers,
-        employees: employees,
-        expenses: expenses,
-        sales: sales,
-        stores: stores,
-        inventoryMovements: inventoryMovements,
-        customerCreditEntries: customerCreditEntries,
-        deletedProductIds: deletedProductIds,
-        deletedCategoryIds: deletedCategoryIds,
-        deletedCustomerIds: deletedCustomerIds,
-        deletedEmployeeIds: deletedEmployeeIds,
-        deletedExpenseIds: deletedExpenseIds,
-        deletedStoreIds: deletedStoreIds,
-        deletedCustomerCreditEntryIds: deletedCreditEntryIds,
-        deletedSaleIds: deletedSaleIds,
-        shopAppSettings: shopAppSettings.isEmpty ? null : shopAppSettings,
-        deviceId: deviceId,
-      );
-    } catch (e) {
-      print('Error exporting data: $e');
-      rethrow;
-    }
-  }
-
-  /// Export only records changed since [since] (plus all tombstones, which
-  /// are tiny id lists). Used for delta syncs: one sale should put a few KB
-  /// on the wire, not the whole dataset. Deltas import through the same
-  /// merge path as full snapshots, so they are always safe to apply.
-  Future<SyncData> exportChangedSince(DateTime since) async {
-    try {
-      final deviceId = await getDeviceId();
-
-      bool changed(DateTime? updatedAt, DateTime? createdAt) {
-        return (updatedAt != null && !updatedAt.isBefore(since)) ||
-            (createdAt != null && !createdAt.isBefore(since));
-      }
+      bool keep(DateTime? updatedAt, [DateTime? createdAt]) =>
+          since == null || isChangedSince(since, updatedAt, createdAt);
 
       final products = (await _productRepo.getAllProducts())
-          .where((p) => changed(p.updatedAt, p.createdAt))
+          .where((p) => keep(p.updatedAt, p.createdAt))
           .toList();
       final categories = (await _categoryRepo.getAllCategories())
-          .where((c) => changed(c.updatedAt, null))
+          .where((c) => keep(c.updatedAt))
           .toList();
       final customers = (await _customerRepo.getAllCustomers())
-          .where((c) => changed(c.updatedAt, c.joinDate))
+          .where((c) => keep(c.updatedAt, c.joinDate))
           .toList();
       final employees = (await _employeeRepo.getAllEmployees())
-          .where((e) => changed(e.updatedAt, e.joinDate))
+          .where((e) => keep(e.updatedAt, e.joinDate))
           .toList();
       final expenses = (await _expenseRepo.getAllExpenses())
-          .where((e) => changed(e.updatedAt, null))
+          .where((e) => keep(e.updatedAt))
           .toList();
-      final sales = (await _saleRepo.getAllSales())
-          .where((s) => changed(s.updatedAt, s.createdAt))
-          .toList();
+      final sales = includeSales
+          ? (await _saleRepo.getAllSales())
+              .where((s) => keep(s.updatedAt, s.createdAt))
+              .toList()
+          : const <Sale>[];
       final stores = (await _storeRepo.getAllStores())
-          .where((s) => changed(s.updatedAt, s.createdAt))
+          .where((s) => keep(s.updatedAt, s.createdAt))
           .toList();
-      final inventoryMovements = (await _movementRepo.getAllMovements())
-          .where((m) => changed(null, m.createdAt))
+      final movements = (await _movementRepo.getAllMovements())
+          .where((m) => keep(null, m.createdAt))
           .toList();
-      final customerCreditEntries = (await _creditRepo.getAll())
-          .where((e) => changed(null, e.createdAt))
+      final creditEntries = (await _creditRepo.getAll())
+          .where((e) => keep(null, e.createdAt))
           .toList();
 
-      // Tombstones are always sent in full so deletes propagate even when
-      // the deletion happened before this delta window.
-      final shopAppSettings = await _shopSettingsService.snapshotForSync();
       return SyncData(
         products: products,
         categories: categories,
@@ -184,8 +289,10 @@ class SyncService {
         expenses: expenses,
         sales: sales,
         stores: stores,
-        inventoryMovements: inventoryMovements,
-        customerCreditEntries: customerCreditEntries,
+        inventoryMovements: movements,
+        customerCreditEntries: creditEntries,
+        // Tombstones always ship in full so deletes propagate even when the
+        // deletion happened before this delta window.
         deletedProductIds: await _productRepo.getDeletedProductIds(),
         deletedCategoryIds: await _categoryRepo.getDeletedCategoryIds(),
         deletedCustomerIds: await _customerRepo.getDeletedCustomerIds(),
@@ -194,586 +301,383 @@ class SyncService {
         deletedStoreIds: await _storeRepo.getDeletedStoreIds(),
         deletedCustomerCreditEntryIds: await _creditRepo.getDeletedIds(),
         deletedSaleIds: await _saleRepo.getDeletedSaleIds(),
-        shopAppSettings: shopAppSettings.isEmpty ? null : shopAppSettings,
+        // Null until the owner actually saved settings: an unstamped copy
+        // must never overwrite real settings on another device.
+        shopAppSettings: await _shopSettingsService.snapshotForSync(),
         deviceId: deviceId,
       );
     } catch (e) {
-      print('Error exporting delta data: $e');
+      debugPrint('Error exporting sync data: $e');
       rethrow;
     }
   }
 
-  String syncDataToJson(SyncData syncData) {
-    try {
-      return jsonEncode(syncData.toJson());
-    } catch (e) {
-      print('Error converting sync data to JSON: $e');
-      rethrow;
-    }
-  }
+  // ======================= IMPORT =======================
 
-  SyncData jsonToSyncData(String jsonString) {
-    try {
-      final Map<String, dynamic> json = jsonDecode(jsonString);
-      return SyncData.fromJson(json);
-    } catch (e) {
-      print('Error parsing JSON to sync data: $e');
-      rethrow;
-    }
-  }
-
-  Uint8List compressData(String jsonString) {
-    return Uint8List.fromList(utf8.encode(jsonString));
-  }
-
-  String decompressData(Uint8List compressedData) {
-    return utf8.decode(compressedData);
-  }
-
-  /// Import and merge data with specified strategy.
+  /// Upsert-merges [incomingData] into local storage: by id, newest version
+  /// wins, tombstones are applied first and never resurrected, nothing local
+  /// is dropped. Imports are serialized with [runExclusive].
   Future<SyncResult> importData(
     SyncData incomingData, {
     SyncStrategy strategy = SyncStrategy.merge,
-  }) async {
+    ImportOrigin origin = ImportOrigin.peer,
+  }) {
+    return runExclusive(() => _import(incomingData, origin));
+  }
+
+  Future<SyncResult> _import(SyncData data, ImportOrigin origin) async {
     try {
-      final syncResult = SyncResult();
-
-      // Apply all tombstones up-front so incoming records for deleted ids
-      // are filtered during the merge phase below.
-      final tombstonesRemoved = await _applyTombstones(incomingData);
-
-      switch (strategy) {
-        case SyncStrategy.replace:
-          syncResult.productsImported =
-              await _replaceProducts(incomingData.products);
-          syncResult.categoriesImported =
-              await _replaceCategories(incomingData.categories);
-          syncResult.customersImported =
-              await _replaceCustomers(incomingData.customers);
-          syncResult.employeesImported =
-              await _replaceEmployees(incomingData.employees);
-          syncResult.expensesImported =
-              await _replaceExpenses(incomingData.expenses);
-          syncResult.salesImported = await _replaceSales(incomingData.sales);
-          syncResult.storesImported = await _replaceStores(incomingData.stores);
-          syncResult.inventoryMovementsImported = await _replaceMovements(
-              incomingData.inventoryMovements);
-          syncResult.customerCreditEntriesImported =
-              await _replaceCreditEntries(
-                  incomingData.customerCreditEntries);
-          break;
-
-        case SyncStrategy.merge:
-          syncResult.productsImported =
-              await _mergeProducts(incomingData.products);
-          syncResult.categoriesImported =
-              await _mergeCategories(incomingData.categories);
-          syncResult.customersImported =
-              await _mergeCustomers(incomingData.customers);
-          syncResult.employeesImported =
-              await _mergeEmployees(incomingData.employees);
-          syncResult.expensesImported =
-              await _mergeExpenses(incomingData.expenses);
-          syncResult.salesImported = await _mergeSales(incomingData.sales);
-          syncResult.storesImported = await _mergeStores(incomingData.stores);
-          syncResult.inventoryMovementsImported =
-              await _mergeMovements(incomingData.inventoryMovements);
-          syncResult.customerCreditEntriesImported =
-              await _mergeCreditEntries(incomingData.customerCreditEntries);
-          break;
-
-        case SyncStrategy.append:
-          syncResult.productsImported =
-              await _appendProducts(incomingData.products);
-          syncResult.categoriesImported =
-              await _appendCategories(incomingData.categories);
-          syncResult.customersImported =
-              await _appendCustomers(incomingData.customers);
-          syncResult.employeesImported =
-              await _appendEmployees(incomingData.employees);
-          syncResult.expensesImported =
-              await _appendExpenses(incomingData.expenses);
-          syncResult.salesImported = await _appendSales(incomingData.sales);
-          syncResult.storesImported = await _appendStores(incomingData.stores);
-          syncResult.inventoryMovementsImported =
-              await _appendMovements(incomingData.inventoryMovements);
-          syncResult.customerCreditEntriesImported =
-              await _appendCreditEntries(incomingData.customerCreditEntries);
-          break;
+      final result = SyncResult();
+      final appliedKeys = <String>[];
+      final relayKeys = <String>[];
+      void track(String collection, List<String> ids) {
+        for (final id in ids) {
+          final key = SyncCollections.key(collection, id);
+          appliedKeys.add(key);
+          if (collection != SyncCollections.sales) relayKeys.add(key);
+        }
       }
+
+      final (tombstonesRemoved, freshTombstones) = await _applyTombstones(data);
+      appliedKeys.addAll(freshTombstones);
+
+      final products = await _productRepo.upsertFromSync(data.products);
+      result.productsImported = products.length;
+      track(SyncCollections.products, products);
+
+      final categories = await _mergeBlob<Category>(
+        incoming: data.categories,
+        load: _categoryRepo.getAllCategories,
+        deleted: _categoryRepo.getDeletedCategoryIds,
+        save: _categoryRepo.replaceAllCategories,
+        idOf: (c) => c.id,
+        versionOf: (c) => c.updatedAt,
+      );
+      result.categoriesImported = categories.length;
+      track(SyncCollections.categories, categories);
+
+      final customers = await _mergeBlob<Customer>(
+        incoming: data.customers,
+        load: _customerRepo.getAllCustomers,
+        deleted: _customerRepo.getDeletedCustomerIds,
+        save: _customerRepo.replaceAllCustomers,
+        idOf: (c) => c.id,
+        versionOf: (c) => c.updatedAt,
+      );
+      result.customersImported = customers.length;
+      track(SyncCollections.customers, customers);
+
+      final employees = await _mergeBlob<Employee>(
+        incoming: data.employees,
+        load: _employeeRepo.getAllEmployees,
+        deleted: _employeeRepo.getDeletedEmployeeIds,
+        save: _employeeRepo.replaceAllEmployees,
+        idOf: (e) => e.id,
+        versionOf: (e) => e.updatedAt,
+      );
+      result.employeesImported = employees.length;
+      track(SyncCollections.employees, employees);
+
+      final expenses = await _mergeBlob<Expense>(
+        incoming: data.expenses,
+        load: _expenseRepo.getAllExpenses,
+        deleted: _expenseRepo.getDeletedExpenseIds,
+        save: _expenseRepo.replaceAllExpenses,
+        idOf: (e) => e.id,
+        versionOf: (e) => e.updatedAt,
+      );
+      result.expensesImported = expenses.length;
+      track(SyncCollections.expenses, expenses);
+
+      final sales = await _saleRepo.upsertSalesFromSync(
+        data.sales,
+        fromCloud: origin == ImportOrigin.cloud,
+      );
+      result.salesImported = sales.length;
+      track(SyncCollections.sales, sales);
+
+      final stores = await _mergeBlob<Store>(
+        incoming: data.stores,
+        load: _storeRepo.getAllStores,
+        deleted: _storeRepo.getDeletedStoreIds,
+        save: _storeRepo.replaceAllStores,
+        idOf: (s) => s.id,
+        versionOf: (s) => s.updatedAt,
+      );
+      result.storesImported = stores.length;
+      track(SyncCollections.stores, stores);
+
+      final movements = await _mergeBlob<InventoryMovement>(
+        incoming: data.inventoryMovements,
+        load: _movementRepo.getAllMovements,
+        deleted: () async => const <String>[],
+        save: _movementRepo.replaceAllMovements,
+        idOf: (m) => m.id,
+        versionOf: (m) => m.createdAt,
+        appendOnly: true,
+      );
+      result.inventoryMovementsImported = movements.length;
+      track(SyncCollections.inventoryMovements, movements);
+
+      final creditEntries = await _mergeBlob<CustomerCreditEntry>(
+        incoming: data.customerCreditEntries,
+        load: _creditRepo.getAll,
+        deleted: _creditRepo.getDeletedIds,
+        save: _creditRepo.replaceAll,
+        idOf: (e) => e.id,
+        versionOf: (e) => e.createdAt,
+        appendOnly: true,
+      );
+      result.customerCreditEntriesImported = creditEntries.length;
+      track(SyncCollections.customerCreditEntries, creditEntries);
 
       var settingsChanged = false;
-      if (incomingData.shopAppSettings != null &&
-          !incomingData.shopAppSettings!.isEmpty) {
-        settingsChanged =
-            await _shopSettingsService.mergeIncoming(incomingData.shopAppSettings!);
+      final settings = data.shopAppSettings;
+      if (settings != null && !settings.isEmpty) {
+        settingsChanged = await _shopSettingsService.mergeIncoming(settings);
       }
 
-      syncResult.success = true;
-      syncResult.message = 'Sync completed successfully';
-      // Only wake up the rest of the app (which reloads every list from disk and
-      // rebuilds the UI) when this sync actually changed local data. No-op
-      // re-syncs from reconnects/relays are common as device count grows, and
-      // emitting on every one of them is what makes the app lag with more peers.
-      if (syncResult.totalImported > 0 || tombstonesRemoved || settingsChanged) {
+      if (origin == ImportOrigin.peer) {
+        _rememberPeerImports(appliedKeys);
+        if (relayKeys.isNotEmpty) await _addPendingCloudRelay(relayKeys);
+      }
+
+      result.success = true;
+      result.message = 'Sync completed successfully';
+      result.changed = result.totalImported > 0 ||
+          tombstonesRemoved ||
+          freshTombstones.isNotEmpty ||
+          settingsChanged;
+      // Only wake up the rest of the app (which reloads lists from disk and
+      // rebuilds the UI) when this import actually changed local data.
+      if (result.totalImported > 0 || tombstonesRemoved || settingsChanged) {
         SyncEventBus.instance.emit(reason: 'import');
       }
-      return syncResult;
+      return result;
     } catch (e) {
-      print('Error importing data: $e');
-      return SyncResult(
-        success: false,
-        message: 'Sync failed: $e',
-      );
+      debugPrint('Error importing sync data: $e');
+      return SyncResult(success: false, message: 'Sync failed: $e');
     }
   }
 
-  /// Applies incoming tombstones and returns whether any local row was actually
-  /// removed (so callers can avoid a full UI refresh on no-op syncs).
-  Future<bool> _applyTombstones(SyncData incoming) async {
+  /// Read-merge-write for the blob repositories. The local list is read as
+  /// late as possible and written straight back (the repositories update
+  /// their in-memory cache synchronously on save), keeping the window for a
+  /// concurrent local edit to one microtask.
+  Future<List<String>> _mergeBlob<T>({
+    required List<T> incoming,
+    required Future<List<T>> Function() load,
+    required Future<List<String>> Function() deleted,
+    required Future<bool> Function(List<T>) save,
+    required String Function(T) idOf,
+    required DateTime Function(T) versionOf,
+    bool appendOnly = false,
+  }) async {
+    if (incoming.isEmpty) return const <String>[];
+    final deletedIds = (await deleted()).toSet();
+    final outcome = SyncMerge.newerWins<T>(
+      existing: await load(),
+      incoming: incoming,
+      idOf: idOf,
+      versionOf: versionOf,
+      deletedIds: deletedIds,
+      appendOnly: appendOnly,
+    );
+    if (!outcome.changed) return const <String>[];
+    if (!await save(outcome.merged)) {
+      throw StateError('Failed to save merged ${T.toString()} records.');
+    }
+    return outcome.applied.map(idOf).toList();
+  }
+
+  /// Applies the tombstones in [incoming] that are new to this device.
+  /// Returns whether any local row was actually removed (so callers can skip
+  /// a UI refresh on no-op syncs) and the `collection/id` keys of the new
+  /// tombstones.
+  Future<(bool, List<String>)> _applyTombstones(SyncData incoming) async {
+    final table = <(
+      String,
+      Future<List<String>> Function(),
+      Future<bool> Function(List<String>)
+    )>[
+      (
+        SyncCollections.products,
+        _productRepo.getDeletedProductIds,
+        _productRepo.applyDeletedProductIds,
+      ),
+      (
+        SyncCollections.categories,
+        _categoryRepo.getDeletedCategoryIds,
+        _categoryRepo.applyDeletedCategoryIds,
+      ),
+      (
+        SyncCollections.customers,
+        _customerRepo.getDeletedCustomerIds,
+        _customerRepo.applyDeletedCustomerIds,
+      ),
+      (
+        SyncCollections.employees,
+        _employeeRepo.getDeletedEmployeeIds,
+        _employeeRepo.applyDeletedEmployeeIds,
+      ),
+      (
+        SyncCollections.expenses,
+        _expenseRepo.getDeletedExpenseIds,
+        _expenseRepo.applyDeletedExpenseIds,
+      ),
+      (
+        SyncCollections.stores,
+        _storeRepo.getDeletedStoreIds,
+        _storeRepo.applyDeletedStoreIds,
+      ),
+      (
+        SyncCollections.customerCreditEntries,
+        _creditRepo.getDeletedIds,
+        _creditRepo.applyDeletedIds,
+      ),
+      (
+        SyncCollections.sales,
+        _saleRepo.getDeletedSaleIds,
+        _saleRepo.applyDeletedSaleIds,
+      ),
+    ];
+    final byCollection = incoming.tombstonesByCollection();
     var removed = false;
-    if (incoming.deletedProductIds.isNotEmpty) {
-      removed = await _productRepo
-              .applyDeletedProductIds(incoming.deletedProductIds) ||
-          removed;
+    final freshKeys = <String>[];
+    for (final (collection, current, apply) in table) {
+      final ids = byCollection[collection] ?? const <String>[];
+      if (ids.isEmpty) continue;
+      final known = (await current()).toSet();
+      final fresh = ids.where((id) => !known.contains(id)).toSet().toList();
+      if (fresh.isEmpty) continue;
+      removed = await apply(fresh) || removed;
+      freshKeys.addAll(fresh.map((id) => SyncCollections.key(collection, id)));
     }
-    if (incoming.deletedCategoryIds.isNotEmpty) {
-      removed = await _categoryRepo
-              .applyDeletedCategoryIds(incoming.deletedCategoryIds) ||
-          removed;
-    }
-    if (incoming.deletedCustomerIds.isNotEmpty) {
-      removed = await _customerRepo
-              .applyDeletedCustomerIds(incoming.deletedCustomerIds) ||
-          removed;
-    }
-    if (incoming.deletedEmployeeIds.isNotEmpty) {
-      removed = await _employeeRepo
-              .applyDeletedEmployeeIds(incoming.deletedEmployeeIds) ||
-          removed;
-    }
-    if (incoming.deletedExpenseIds.isNotEmpty) {
-      removed = await _expenseRepo
-              .applyDeletedExpenseIds(incoming.deletedExpenseIds) ||
-          removed;
-    }
-    if (incoming.deletedStoreIds.isNotEmpty) {
-      removed =
-          await _storeRepo.applyDeletedStoreIds(incoming.deletedStoreIds) ||
-              removed;
-    }
-    if (incoming.deletedCustomerCreditEntryIds.isNotEmpty) {
-      removed = await _creditRepo
-              .applyDeletedIds(incoming.deletedCustomerCreditEntryIds) ||
-          removed;
-    }
-    if (incoming.deletedSaleIds.isNotEmpty) {
-      removed =
-          await _saleRepo.applyDeletedSaleIds(incoming.deletedSaleIds) ||
-              removed;
-    }
-    return removed;
+    return (removed, freshKeys);
   }
 
-  // Replace strategies
-  Future<int> _replaceProducts(List<Product> products) async {
-    await _productRepo.replaceAllProducts(products);
-    return products.length;
+  // ======================= LOCAL DATA OWNERSHIP =======================
+
+  /// The shop the local business data belongs to (null on installs that
+  /// predate this marker or never synced).
+  Future<String?> localDataShopId() async {
+    final prefs = await SharedPreferences.getInstance();
+    final id = prefs.getString(localDataShopIdKey)?.trim();
+    return (id == null || id.isEmpty) ? null : id;
   }
 
-  Future<int> _replaceCategories(List<Category> categories) async {
-    await _categoryRepo.replaceAllCategories(categories);
-    return categories.length;
+  Future<void> setLocalDataShopId(String shopId) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(localDataShopIdKey, shopId);
   }
 
-  Future<int> _replaceCustomers(List<Customer> customers) async {
-    await _customerRepo.replaceAllCustomers(customers);
-    return customers.length;
+  static Future<void> _shopCheckTail = Future<void>.value();
+
+  /// The one rule LAN and cloud sync both apply before touching shop data:
+  ///  - marker == [shopId] → [ShopDataCheck.ok];
+  ///  - no marker (first shop on this phone / upgrade), or another shop's
+  ///    marker but no local business data → adopt for [shopId];
+  ///  - another shop's marker and local business data → mismatch (never
+  ///    send, import or upload until the user clears it).
+  /// Local only. Adoption is recorded for the cloud uploader
+  /// ([pendingAdoption]) whichever transport adopted first.
+  Future<ShopDataCheck> checkLocalDataShop(String shopId) {
+    final result = _shopCheckTail.then((_) => _checkLocalDataShop(shopId));
+    _shopCheckTail = result.then<void>((_) {}, onError: (_) {});
+    return result;
   }
 
-  Future<int> _replaceEmployees(List<Employee> employees) async {
-    await _employeeRepo.replaceAllEmployees(employees);
-    return employees.length;
-  }
-
-  Future<int> _replaceExpenses(List<Expense> expenses) async {
-    await _expenseRepo.replaceAllExpenses(expenses);
-    return expenses.length;
-  }
-
-  Future<int> _replaceSales(List<Sale> sales) async {
-    final watermark = await _saleRepo.getRetentionWatermark();
-    final kept =
-        sales.where((s) => !_isEvictedSale(s, watermark)).toList();
-    await _saleRepo.replaceAllSales(kept);
-    return kept.length;
-  }
-
-  /// A fully-paid sale older than the local retention watermark has been
-  /// intentionally evicted from this device (the full history is kept in the
-  /// cloud). Skipping it on import prevents sync from re-hydrating evicted
-  /// rows. Unpaid sales are never treated as evicted so outstanding balances
-  /// always come back.
-  bool _isEvictedSale(Sale sale, DateTime? watermark) {
-    if (watermark == null) return false;
-    if (!sale.isPaidInFull) return false;
-    return sale.createdAt.isBefore(watermark);
-  }
-
-  Future<int> _replaceStores(List<Store> stores) async {
-    await _storeRepo.replaceAllStores(stores);
-    return stores.length;
-  }
-
-  Future<int> _replaceMovements(List<InventoryMovement> movements) async {
-    await _movementRepo.replaceAllMovements(movements);
-    return movements.length;
-  }
-
-  Future<int> _replaceCreditEntries(
-      List<CustomerCreditEntry> entries) async {
-    await _creditRepo.replaceAll(entries);
-    return entries.length;
-  }
-
-  Future<int> _mergeCreditEntries(
-      List<CustomerCreditEntry> incoming) async {
-    final deletedIds = (await _creditRepo.getDeletedIds()).toSet();
-    final existing = await _creditRepo.getAll();
-    final Map<String, CustomerCreditEntry> map = {
-      for (final e in existing) e.id: e,
-    };
-    int imported = 0;
-    for (final e in incoming) {
-      if (deletedIds.contains(e.id)) continue;
-      if (!map.containsKey(e.id)) {
-        map[e.id] = e;
-        imported++;
-      }
+  Future<ShopDataCheck> _checkLocalDataShop(String shopId) async {
+    final owner = await localDataShopId();
+    if (owner == shopId) return ShopDataCheck.ok;
+    if (owner != null && await hasLocalBusinessData()) {
+      return ShopDataCheck.mismatch;
     }
-    if (imported > 0) {
-      await _creditRepo.replaceAll(map.values.toList());
-    }
-    return imported;
+    final prefs = await SharedPreferences.getInstance();
+    // Deletions recorded for a previous shop must not be uploaded here.
+    final inherited =
+        owner == null ? const <String>[] : await allTombstoneKeys();
+    await prefs.setStringList(_inheritedTombstonesKey, inherited);
+    await prefs.setString(_adoptedShopIdKey, shopId);
+    await setLocalDataShopId(shopId);
+    return ShopDataCheck.adopted;
   }
 
-  Future<int> _appendCreditEntries(
-      List<CustomerCreditEntry> incoming) async {
-    final existing = await _creditRepo.getAll();
-    final existingIds = existing.map((e) => e.id).toSet();
-    final newItems =
-        incoming.where((e) => !existingIds.contains(e.id)).toList();
-    if (newItems.isNotEmpty) {
-      existing.addAll(newItems);
-      await _creditRepo.replaceAll(existing);
-    }
-    return newItems.length;
+  /// When the local data was adopted for [shopId] since the cloud uploader
+  /// last started it from scratch: the tombstone keys inherited from the
+  /// previous shop (possibly empty). Null when there is nothing pending.
+  Future<List<String>?> pendingAdoption(String shopId) async {
+    final prefs = await SharedPreferences.getInstance();
+    if (prefs.getString(_adoptedShopIdKey) != shopId) return null;
+    return prefs.getStringList(_inheritedTombstonesKey) ?? const <String>[];
   }
 
-  // Merge strategies (keep newer items based on updatedAt/createdAt)
-  Future<int> _mergeProducts(List<Product> incomingProducts) async {
-    final deletedIds = (await _productRepo.getDeletedProductIds()).toSet();
-    final existingProducts = await _productRepo.getAllProducts();
-    final Map<String, Product> productMap = {
-      for (var p in existingProducts) p.id: p
-    };
-
-    int imported = 0;
-    for (var incoming in incomingProducts) {
-      if (deletedIds.contains(incoming.id)) continue;
-      final existing = productMap[incoming.id];
-      if (existing == null || incoming.updatedAt.isAfter(existing.updatedAt)) {
-        productMap[incoming.id] = incoming;
-        imported++;
-      }
-    }
-
-    if (imported > 0) {
-      await _productRepo.replaceAllProducts(productMap.values.toList());
-    }
-    return imported;
+  /// The cloud uploader handled the adoption of [shopId].
+  Future<void> completeAdoption(String shopId) async {
+    final prefs = await SharedPreferences.getInstance();
+    if (prefs.getString(_adoptedShopIdKey) != shopId) return;
+    await prefs.remove(_adoptedShopIdKey);
+    await prefs.remove(_inheritedTombstonesKey);
   }
 
-  Future<int> _mergeCategories(List<Category> incomingCategories) async {
-    final deletedIds = (await _categoryRepo.getDeletedCategoryIds()).toSet();
-    final existingCategories = await _categoryRepo.getAllCategories();
-    final Map<String, Category> categoryMap = {
-      for (var c in existingCategories) c.id: c
-    };
-
-    int imported = 0;
-    for (var incoming in incomingCategories) {
-      if (deletedIds.contains(incoming.id)) continue;
-      final existing = categoryMap[incoming.id];
-      if (existing == null || incoming.updatedAt.isAfter(existing.updatedAt)) {
-        categoryMap[incoming.id] = incoming;
-        imported++;
-      }
-    }
-
-    if (imported > 0) {
-      await _categoryRepo.replaceAllCategories(categoryMap.values.toList());
-    }
-    return imported;
+  /// Whether this phone holds any shop business data. Categories are
+  /// ignored because fresh installs seed default categories.
+  Future<bool> hasLocalBusinessData() async {
+    if ((await _productRepo.getAllProducts()).isNotEmpty) return true;
+    if ((await _customerRepo.getAllCustomers()).isNotEmpty) return true;
+    if ((await _expenseRepo.getAllExpenses()).isNotEmpty) return true;
+    if ((await _employeeRepo.getAllEmployees()).isNotEmpty) return true;
+    if ((await _storeRepo.getAllStores()).isNotEmpty) return true;
+    if ((await _creditRepo.getAll()).isNotEmpty) return true;
+    return await _saleRepo.getTotalSalesCount() > 0;
   }
 
-  Future<int> _mergeCustomers(List<Customer> incomingCustomers) async {
-    final deletedIds = (await _customerRepo.getDeletedCustomerIds()).toSet();
-    final existingCustomers = await _customerRepo.getAllCustomers();
-    final Map<String, Customer> customerMap = {
-      for (var c in existingCustomers) c.id: c
-    };
-
-    int imported = 0;
-    for (var incoming in incomingCustomers) {
-      if (deletedIds.contains(incoming.id)) continue;
-      final existing = customerMap[incoming.id];
-      if (existing == null ||
-          incoming.updatedAt.isAfter(existing.updatedAt) ||
-          incoming.joinDate.isAfter(existing.joinDate)) {
-        customerMap[incoming.id] = incoming;
-        imported++;
-      }
-    }
-
-    if (imported > 0) {
-      await _customerRepo.replaceAllCustomers(customerMap.values.toList());
-    }
-    return imported;
+  /// Wipes the local business data (catalog, sales, customers, ledgers) so
+  /// this phone can start clean for another shop. Tombstone lists are kept
+  /// (ids are unique, so they cannot affect another shop's records) and the
+  /// shop settings are marked unversioned so the new shop's copy wins.
+  Future<void> clearLocalBusinessData() {
+    return runExclusive(() async {
+      await _productRepo.replaceAllProducts(const []);
+      await _categoryRepo.replaceAllCategories(const []);
+      await _customerRepo.replaceAllCustomers(const []);
+      await _employeeRepo.replaceAllEmployees(const []);
+      await _expenseRepo.replaceAllExpenses(const []);
+      await _storeRepo.replaceAllStores(const []);
+      await _movementRepo.replaceAllMovements(const []);
+      await _creditRepo.replaceAll(const []);
+      await _saleRepo.clearAllLocalSales();
+      await _shopSettingsService.resetLocalVersion();
+      await _resetPendingCloudRelay();
+      SyncEventBus.instance.emit(reason: 'local_data_cleared');
+    });
   }
 
-  Future<int> _mergeEmployees(List<Employee> incomingEmployees) async {
-    final deletedIds = (await _employeeRepo.getDeletedEmployeeIds()).toSet();
-    final existingEmployees = await _employeeRepo.getAllEmployees();
-    final Map<String, Employee> employeeMap = {
-      for (var e in existingEmployees) e.id: e
-    };
-
-    int imported = 0;
-    for (var incoming in incomingEmployees) {
-      if (deletedIds.contains(incoming.id)) continue;
-      final existing = employeeMap[incoming.id];
-      if (existing == null ||
-          incoming.updatedAt.isAfter(existing.updatedAt) ||
-          incoming.joinDate.isAfter(existing.joinDate)) {
-        employeeMap[incoming.id] = incoming;
-        imported++;
-      }
-    }
-
-    if (imported > 0) {
-      await _employeeRepo.replaceAllEmployees(employeeMap.values.toList());
-    }
-    return imported;
-  }
-
-  Future<int> _mergeExpenses(List<Expense> incomingExpenses) async {
-    final deletedIds = (await _expenseRepo.getDeletedExpenseIds()).toSet();
-    final existingExpenses = await _expenseRepo.getAllExpenses();
-    final Map<String, Expense> expenseMap = {
-      for (var e in existingExpenses) e.id: e
-    };
-
-    int imported = 0;
-    for (var incoming in incomingExpenses) {
-      if (deletedIds.contains(incoming.id)) continue;
-      final existing = expenseMap[incoming.id];
-      if (existing == null || incoming.updatedAt.isAfter(existing.updatedAt)) {
-        expenseMap[incoming.id] = incoming;
-        imported++;
-      }
-    }
-
-    if (imported > 0) {
-      await _expenseRepo.replaceAllExpenses(expenseMap.values.toList());
-    }
-    return imported;
-  }
-
-  Future<int> _mergeSales(List<Sale> incomingSales) async {
-    final deletedIds = (await _saleRepo.getDeletedSaleIds()).toSet();
-    final watermark = await _saleRepo.getRetentionWatermark();
-    final existingSales = await _saleRepo.getAllSales();
-    final Map<String, Sale> saleMap = {for (var s in existingSales) s.id: s};
-
-    int imported = 0;
-    for (var incoming in incomingSales) {
-      if (deletedIds.contains(incoming.id)) continue;
-      if (_isEvictedSale(incoming, watermark)) continue;
-      final existing = saleMap[incoming.id];
-      if (existing == null ||
-          incoming.updatedAt.isAfter(existing.updatedAt)) {
-        saleMap[incoming.id] = incoming;
-        imported++;
-      }
-    }
-
-    if (imported > 0) {
-      await _saleRepo.replaceAllSales(saleMap.values.toList());
-    }
-    return imported;
-  }
-
-  Future<int> _mergeStores(List<Store> incomingStores) async {
-    final deletedIds = (await _storeRepo.getDeletedStoreIds()).toSet();
-    final existingStores = await _storeRepo.getAllStores();
-    final Map<String, Store> storeMap = {for (var s in existingStores) s.id: s};
-
-    int imported = 0;
-    for (var incoming in incomingStores) {
-      if (deletedIds.contains(incoming.id)) continue;
-      final existing = storeMap[incoming.id];
-      if (existing == null ||
-          incoming.updatedAt.isAfter(existing.updatedAt) ||
-          incoming.createdAt.isAfter(existing.createdAt)) {
-        storeMap[incoming.id] = incoming;
-        imported++;
-      }
-    }
-
-    if (imported > 0) {
-      await _storeRepo.replaceAllStores(storeMap.values.toList());
-    }
-    return imported;
-  }
-
-  Future<int> _mergeMovements(List<InventoryMovement> incoming) async {
-    // Inventory movements are immutable; merge is id-dedupe append.
-    final existing = await _movementRepo.getAllMovements();
-    final Map<String, InventoryMovement> map = {
-      for (var m in existing) m.id: m
-    };
-
-    int imported = 0;
-    for (var m in incoming) {
-      if (!map.containsKey(m.id)) {
-        map[m.id] = m;
-        imported++;
-      }
-    }
-
-    if (imported > 0) {
-      final merged = map.values.toList();
-      await _movementRepo.replaceAllMovements(merged);
-    }
-    return imported;
-  }
-
-  // Append strategies (only add new items)
-  Future<int> _appendProducts(List<Product> incomingProducts) async {
-    final existing = await _productRepo.getAllProducts();
-    final existingIds = existing.map((p) => p.id).toSet();
-    final newItems =
-        incomingProducts.where((p) => !existingIds.contains(p.id)).toList();
-    if (newItems.isNotEmpty) {
-      existing.addAll(newItems);
-      await _productRepo.replaceAllProducts(existing);
-    }
-    return newItems.length;
-  }
-
-  Future<int> _appendCategories(List<Category> incomingCategories) async {
-    final existing = await _categoryRepo.getAllCategories();
-    final existingIds = existing.map((c) => c.id).toSet();
-    final newItems =
-        incomingCategories.where((c) => !existingIds.contains(c.id)).toList();
-    if (newItems.isNotEmpty) {
-      existing.addAll(newItems);
-      await _categoryRepo.replaceAllCategories(existing);
-    }
-    return newItems.length;
-  }
-
-  Future<int> _appendCustomers(List<Customer> incomingCustomers) async {
-    final existing = await _customerRepo.getAllCustomers();
-    final existingIds = existing.map((c) => c.id).toSet();
-    final newItems =
-        incomingCustomers.where((c) => !existingIds.contains(c.id)).toList();
-    if (newItems.isNotEmpty) {
-      existing.addAll(newItems);
-      await _customerRepo.replaceAllCustomers(existing);
-    }
-    return newItems.length;
-  }
-
-  Future<int> _appendEmployees(List<Employee> incomingEmployees) async {
-    final existing = await _employeeRepo.getAllEmployees();
-    final existingIds = existing.map((e) => e.id).toSet();
-    final newItems =
-        incomingEmployees.where((e) => !existingIds.contains(e.id)).toList();
-    if (newItems.isNotEmpty) {
-      existing.addAll(newItems);
-      await _employeeRepo.replaceAllEmployees(existing);
-    }
-    return newItems.length;
-  }
-
-  Future<int> _appendExpenses(List<Expense> incomingExpenses) async {
-    final existing = await _expenseRepo.getAllExpenses();
-    final existingIds = existing.map((e) => e.id).toSet();
-    final newItems =
-        incomingExpenses.where((e) => !existingIds.contains(e.id)).toList();
-    if (newItems.isNotEmpty) {
-      existing.addAll(newItems);
-      await _expenseRepo.replaceAllExpenses(existing);
-    }
-    return newItems.length;
-  }
-
-  Future<int> _appendSales(List<Sale> incomingSales) async {
-    final watermark = await _saleRepo.getRetentionWatermark();
-    final existing = await _saleRepo.getAllSales();
-    final existingIds = existing.map((s) => s.id).toSet();
-    final newItems = incomingSales
-        .where((s) =>
-            !existingIds.contains(s.id) && !_isEvictedSale(s, watermark))
-        .toList();
-    if (newItems.isNotEmpty) {
-      existing.addAll(newItems);
-      await _saleRepo.replaceAllSales(existing);
-    }
-    return newItems.length;
-  }
-
-  Future<int> _appendStores(List<Store> incomingStores) async {
-    final existing = await _storeRepo.getAllStores();
-    final existingIds = existing.map((s) => s.id).toSet();
-    final newItems =
-        incomingStores.where((s) => !existingIds.contains(s.id)).toList();
-    if (newItems.isNotEmpty) {
-      existing.addAll(newItems);
-      await _storeRepo.replaceAllStores(existing);
-    }
-    return newItems.length;
-  }
-
-  Future<int> _appendMovements(List<InventoryMovement> incoming) async {
-    final existing = await _movementRepo.getAllMovements();
-    final existingIds = existing.map((m) => m.id).toSet();
-    final newItems =
-        incoming.where((m) => !existingIds.contains(m.id)).toList();
-    if (newItems.isNotEmpty) {
-      existing.addAll(newItems);
-      await _movementRepo.replaceAllMovements(existing);
-    }
-    return newItems.length;
-  }
-
-  /// Calculate estimated size of sync data in bytes
-  int calculateDataSize(SyncData syncData) {
-    final jsonString = syncDataToJson(syncData);
-    return utf8.encode(jsonString).length;
-  }
-
-  /// Format data size for display
-  String formatDataSize(int bytes) {
-    if (bytes < 1024) {
-      return '$bytes B';
-    } else if (bytes < 1024 * 1024) {
-      return '${(bytes / 1024).toStringAsFixed(2)} KB';
-    } else {
-      return '${(bytes / (1024 * 1024)).toStringAsFixed(2)} MB';
-    }
+  /// All local tombstones keyed `collection/id` (used to avoid uploading a
+  /// previous shop's deletions after a shop switch).
+  Future<List<String>> allTombstoneKeys() async {
+    final data = SyncData(
+      products: const [],
+      categories: const [],
+      customers: const [],
+      employees: const [],
+      expenses: const [],
+      sales: const [],
+      stores: const [],
+      deletedProductIds: await _productRepo.getDeletedProductIds(),
+      deletedCategoryIds: await _categoryRepo.getDeletedCategoryIds(),
+      deletedCustomerIds: await _customerRepo.getDeletedCustomerIds(),
+      deletedEmployeeIds: await _employeeRepo.getDeletedEmployeeIds(),
+      deletedExpenseIds: await _expenseRepo.getDeletedExpenseIds(),
+      deletedStoreIds: await _storeRepo.getDeletedStoreIds(),
+      deletedCustomerCreditEntryIds: await _creditRepo.getDeletedIds(),
+      deletedSaleIds: await _saleRepo.getDeletedSaleIds(),
+      deviceId: '',
+    );
+    return [
+      for (final entry in data.tombstonesByCollection().entries)
+        for (final id in entry.value) SyncCollections.key(entry.key, id),
+    ];
   }
 }
 
@@ -781,6 +685,10 @@ class SyncService {
 class SyncResult {
   bool success;
   String message;
+
+  /// Whether the import changed anything locally (records, tombstones or
+  /// shop settings).
+  bool changed = false;
   int productsImported;
   int categoriesImported;
   int customersImported;

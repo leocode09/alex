@@ -1,16 +1,21 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 
 import '../../../providers/cloud_sync_provider.dart';
 import '../../../services/cloud/cloud_sync_service.dart';
 import '../../../services/cloud/firebase_init.dart';
+import '../../../services/lan_sync_service.dart';
+import '../../../services/sync_coordinator.dart';
 import '../../design_system/app_theme_extensions.dart';
 import '../../design_system/app_tokens.dart';
 import '../../design_system/widgets/app_page_scaffold.dart';
 import '../../design_system/widgets/app_panel.dart';
 
+/// Cloud backup status: what the sync is doing, when it last synced, and
+/// the actions a user may need ("Sync now", resolving a shop mismatch).
+/// Shop creation / joining lives in onboarding, and starting / stopping the
+/// service is owned by the sync coordinator.
 class CloudSyncPage extends ConsumerStatefulWidget {
   const CloudSyncPage({super.key});
 
@@ -19,47 +24,29 @@ class CloudSyncPage extends ConsumerStatefulWidget {
 }
 
 class _CloudSyncPageState extends ConsumerState<CloudSyncPage> {
-  final TextEditingController _shopNameController = TextEditingController();
-  final TextEditingController _joinCodeController = TextEditingController();
-  bool _busy = false;
-
-  @override
-  void initState() {
-    super.initState();
-    unawaitedStart();
-  }
-
-  void unawaitedStart() async {
-    await ref.read(shopServiceProvider).loadCache();
-    if (!mounted) return;
-    await ref.read(cloudSyncServiceProvider).start();
-    if (mounted) setState(() {});
-  }
-
-  @override
-  void dispose() {
-    _shopNameController.dispose();
-    _joinCodeController.dispose();
-    super.dispose();
-  }
+  bool _clearing = false;
 
   @override
   Widget build(BuildContext context) {
     final service = ref.watch(cloudSyncServiceProvider);
+    final lan = LanSyncService();
     return AnimatedBuilder(
-      animation: service,
+      animation: Listenable.merge([service, lan]),
       builder: (context, _) {
+        // LAN sharing applies the same rule, and is the only one that finds
+        // the mismatch while cloud sync waits for approval.
+        final mismatch =
+            service.hasShopMismatch || lan.status == LanSyncStatus.shopMismatch;
         return AppPageScaffold(
           title: 'Cloud Sync',
           child: ListView(
             padding: const EdgeInsets.only(bottom: 32),
             children: [
               _statusCard(service),
-              const SizedBox(height: AppTokens.space3),
-              if (service.shopId == null || (service.shopId?.isEmpty ?? true))
-                _notJoinedCard(service)
-              else
-                _joinedCard(service),
+              if (mismatch) ...[
+                const SizedBox(height: AppTokens.space3),
+                _shopMismatchCard(service),
+              ],
               const SizedBox(height: AppTokens.space3),
               _actionsLogCard(service),
               const SizedBox(height: AppTokens.space3),
@@ -72,8 +59,13 @@ class _CloudSyncPageState extends ConsumerState<CloudSyncPage> {
   }
 
   Widget _statusCard(CloudSyncService service) {
+    final theme = Theme.of(context);
     final extras = context.appExtras;
     final (label, color) = _statusDisplay(service.status, extras);
+    final lastSync = service.lastSyncAt;
+    final shopName = service.shopName;
+    final canSync = service.isRunning && !service.hasShopMismatch;
+
     return AppPanel(
       padding: const EdgeInsets.all(AppTokens.space3),
       child: Column(
@@ -82,25 +74,25 @@ class _CloudSyncPageState extends ConsumerState<CloudSyncPage> {
           Row(
             children: [
               Icon(Icons.cloud_sync_outlined,
-                  size: 18, color: Theme.of(context).colorScheme.primary),
+                  size: 18, color: theme.colorScheme.primary),
               const SizedBox(width: 8),
-              Text('Status',
-                  style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                        fontWeight: FontWeight.w800,
-                      )),
-              const Spacer(),
+              Expanded(
+                child: Text(
+                  shopName ?? 'Status',
+                  style: theme.textTheme.titleSmall?.copyWith(
+                    fontWeight: FontWeight.w800,
+                  ),
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
               Container(
                 padding: const EdgeInsets.symmetric(
                   horizontal: 10,
                   vertical: 4,
                 ),
                 decoration: BoxDecoration(
-                  color: color.withValues(alpha: 0.12),
                   borderRadius: BorderRadius.circular(AppTokens.radiusS),
-                  border: Border.all(
-                    color: color.withValues(alpha: 0.35),
-                    width: AppTokens.border,
-                  ),
+                  border: Border.all(color: color, width: AppTokens.border),
                 ),
                 child: Text(
                   label,
@@ -114,139 +106,41 @@ class _CloudSyncPageState extends ConsumerState<CloudSyncPage> {
             ],
           ),
           const SizedBox(height: AppTokens.space2),
-          if (!FirebaseInit.available)
-            Text(
-              'Firebase is not configured on this build. Run '
-              '`flutterfire configure` in the project root and rebuild the app.',
-              style: TextStyle(color: extras.muted, fontSize: 12),
-            )
-          else if (service.lastError != null) ...[
+          Text(
+            FirebaseInit.available
+                ? service.statusDetail
+                : 'Firebase is not configured on this build.',
+            style: TextStyle(color: extras.muted, fontSize: 12),
+          ),
+          if (service.isInitialPullInProgress) ...[
+            const SizedBox(height: AppTokens.space2),
+            const LinearProgressIndicator(minHeight: 2),
+          ],
+          const SizedBox(height: AppTokens.space2),
+          _infoRow(
+            'Last sync',
+            lastSync == null
+                ? 'Never'
+                : DateFormat('d MMM yyyy, HH:mm').format(lastSync),
+          ),
+          if (service.pendingUploads > 0)
+            _infoRow('Waiting to upload', '${service.pendingUploads}'),
+          if (service.shopCode != null)
+            _infoRow('Shop code', service.shopCode!),
+          if (service.lastError != null) ...[
+            const SizedBox(height: AppTokens.space2),
             Text(
               service.lastError!,
               style: TextStyle(color: extras.danger, fontSize: 12),
             ),
-            const SizedBox(height: AppTokens.space2),
-            Align(
-              alignment: Alignment.centerLeft,
-              child: OutlinedButton.icon(
-                onPressed: _busy ? null : _onRetry,
-                icon: const Icon(Icons.refresh, size: 16),
-                label: const Text('Retry sign-in'),
-              ),
-            ),
-          ] else
-            Text(
-              service.shopId == null
-                  ? 'Sign in and join a shop to start backing up to the cloud.'
-                  : 'Live two-way sync active. Local is the source of truth; '
-                      'cloud changes from other devices merge in automatically.',
-              style: TextStyle(color: extras.muted, fontSize: 12),
-            ),
-        ],
-      ),
-    );
-  }
-
-  Future<void> _onRetry() async {
-    setState(() => _busy = true);
-    try {
-      await ref.read(cloudSyncServiceProvider).refresh();
-      if (!mounted) return;
-      _toast('Retrying sign-in…');
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
-  }
-
-  (String, Color) _statusDisplay(CloudSyncStatus status, AppThemeExtras extras) {
-    switch (status) {
-      case CloudSyncStatus.online:
-        return ('ONLINE', extras.success);
-      case CloudSyncStatus.offline:
-        return ('OFFLINE', extras.warning);
-      case CloudSyncStatus.connecting:
-        return ('CONNECTING', Theme.of(context).colorScheme.primary);
-      case CloudSyncStatus.notJoined:
-        return ('NOT JOINED', extras.muted);
-      case CloudSyncStatus.pendingApproval:
-        return ('PENDING APPROVAL', extras.warning);
-      case CloudSyncStatus.error:
-        return ('ERROR', extras.danger);
-      case CloudSyncStatus.disabled:
-        return ('DISABLED', extras.muted);
-    }
-  }
-
-  Widget _notJoinedCard(CloudSyncService service) {
-    final extras = context.appExtras;
-    final theme = Theme.of(context);
-
-    return AppPanel(
-      padding: const EdgeInsets.all(AppTokens.space3),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            'Create or Join a Shop',
-            style: theme.textTheme.titleSmall?.copyWith(
-              fontWeight: FontWeight.w800,
-            ),
-          ),
-          const SizedBox(height: 4),
-          Text(
-            'A shop groups devices that share the same catalog and sales.',
-            style: TextStyle(color: extras.muted, fontSize: 12),
-          ),
+          ],
           const SizedBox(height: AppTokens.space3),
-
-          // Create shop
-          TextField(
-            controller: _shopNameController,
-            enabled: FirebaseInit.available && !_busy,
-            decoration: const InputDecoration(
-              labelText: 'New shop name',
-              border: OutlineInputBorder(),
-              isDense: true,
-            ),
-          ),
-          const SizedBox(height: 8),
           SizedBox(
             width: double.infinity,
             child: FilledButton.icon(
-              onPressed: FirebaseInit.available && !_busy ? _onCreate : null,
-              icon: const Icon(Icons.add_business_outlined, size: 18),
-              label: const Text('Create shop'),
-            ),
-          ),
-
-          const SizedBox(height: AppTokens.space3),
-          Divider(color: extras.border, height: 1),
-          const SizedBox(height: AppTokens.space3),
-
-          // Join shop
-          TextField(
-            controller: _joinCodeController,
-            enabled: FirebaseInit.available && !_busy,
-            textCapitalization: TextCapitalization.characters,
-            inputFormatters: [
-              LengthLimitingTextInputFormatter(6),
-              FilteringTextInputFormatter.allow(RegExp(r'[A-Za-z0-9]')),
-              _UpperCaseFormatter(),
-            ],
-            decoration: const InputDecoration(
-              labelText: '6-character shop code',
-              border: OutlineInputBorder(),
-              isDense: true,
-              hintText: 'e.g. A7K3QZ',
-            ),
-          ),
-          const SizedBox(height: 8),
-          SizedBox(
-            width: double.infinity,
-            child: OutlinedButton.icon(
-              onPressed: FirebaseInit.available && !_busy ? _onJoin : null,
-              icon: const Icon(Icons.group_add_outlined, size: 18),
-              label: const Text('Join shop'),
+              onPressed: canSync ? _onSyncNow : null,
+              icon: const Icon(Icons.sync, size: 18),
+              label: const Text('Sync now'),
             ),
           ),
         ],
@@ -254,10 +148,31 @@ class _CloudSyncPageState extends ConsumerState<CloudSyncPage> {
     );
   }
 
-  Widget _joinedCard(CloudSyncService service) {
+  Widget _infoRow(String label, String value) {
     final extras = context.appExtras;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 2),
+      child: Row(
+        children: [
+          SizedBox(
+            width: 130,
+            child: Text(label,
+                style: TextStyle(color: extras.muted, fontSize: 12)),
+          ),
+          Expanded(
+            child: Text(
+              value,
+              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _shopMismatchCard(CloudSyncService service) {
     final theme = Theme.of(context);
-    final code = service.shopCode ?? '------';
+    final extras = context.appExtras;
     return AppPanel(
       padding: const EdgeInsets.all(AppTokens.space3),
       child: Column(
@@ -265,12 +180,12 @@ class _CloudSyncPageState extends ConsumerState<CloudSyncPage> {
         children: [
           Row(
             children: [
-              Icon(Icons.storefront_outlined,
-                  size: 18, color: theme.colorScheme.primary),
+              Icon(Icons.warning_amber_outlined,
+                  size: 18, color: extras.warning),
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  service.shopName ?? 'Your shop',
+                  'This phone has data from another shop',
                   style: theme.textTheme.titleSmall?.copyWith(
                     fontWeight: FontWeight.w800,
                   ),
@@ -279,61 +194,55 @@ class _CloudSyncPageState extends ConsumerState<CloudSyncPage> {
             ],
           ),
           const SizedBox(height: AppTokens.space2),
-          Row(
-            children: [
-              Text('Shop code:',
-                  style: TextStyle(color: extras.muted, fontSize: 12)),
-              const SizedBox(width: 6),
-              SelectableText(
-                code,
-                style: const TextStyle(
-                  fontFamily: 'IBMPlexMono',
-                  fontSize: 16,
-                  fontWeight: FontWeight.w700,
-                  letterSpacing: 2.5,
-                ),
-              ),
-              const SizedBox(width: 6),
-              IconButton(
-                tooltip: 'Copy code',
-                icon: const Icon(Icons.copy, size: 16),
-                onPressed: () async {
-                  await Clipboard.setData(ClipboardData(text: code));
-                  if (!mounted) return;
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('Shop code copied')),
-                  );
-                },
-              ),
-            ],
-          ),
           Text(
-            'Share this code with other devices to join the same shop.',
+            'Products, sales and customers on this phone belong to a '
+            'different shop, so nothing is uploaded, downloaded or shared '
+            'over LAN. To sync with ${service.shopName ?? 'your current shop'}, '
+            'clear the local data first. The other shop\'s cloud backup is '
+            'not affected.',
             style: TextStyle(color: extras.muted, fontSize: 12),
           ),
           const SizedBox(height: AppTokens.space3),
-          Row(
-            children: [
-              Expanded(
-                child: FilledButton.icon(
-                  onPressed: _busy ? null : _onForceSync,
-                  icon: const Icon(Icons.sync, size: 18),
-                  label: const Text('Force full resync'),
-                ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: OutlinedButton.icon(
-                  onPressed: _busy ? null : _onLeave,
-                  icon: const Icon(Icons.logout, size: 18),
-                  label: const Text('Leave shop'),
-                ),
-              ),
-            ],
+          SizedBox(
+            width: double.infinity,
+            child: OutlinedButton.icon(
+              style: OutlinedButton.styleFrom(foregroundColor: extras.danger),
+              onPressed: _clearing ? null : () => _onClearAndSync(service),
+              icon: _clearing
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.delete_sweep_outlined, size: 18),
+              label: const Text('Clear local data and sync'),
+            ),
           ),
         ],
       ),
     );
+  }
+
+  (String, Color) _statusDisplay(
+      CloudSyncStatus status, AppThemeExtras extras) {
+    switch (status) {
+      case CloudSyncStatus.online:
+        return ('ONLINE', extras.success);
+      case CloudSyncStatus.offline:
+        return ('OFFLINE', extras.warning);
+      case CloudSyncStatus.connecting:
+        return ('CONNECTING', Theme.of(context).colorScheme.primary);
+      case CloudSyncStatus.notJoined:
+        return ('NO SHOP', extras.muted);
+      case CloudSyncStatus.pendingApproval:
+        return ('PENDING APPROVAL', extras.warning);
+      case CloudSyncStatus.error:
+        return ('STOPPED', extras.danger);
+      case CloudSyncStatus.shopMismatch:
+        return ('PAUSED', extras.warning);
+      case CloudSyncStatus.disabled:
+        return ('OFF', extras.muted);
+    }
   }
 
   Widget _actionsLogCard(CloudSyncService service) {
@@ -379,7 +288,8 @@ class _CloudSyncPageState extends ConsumerState<CloudSyncPage> {
                         const SizedBox(width: 6),
                         Expanded(
                           child: Text(
-                            '${DateFormat('HH:mm:ss').format(a.at)} · ${a.reason} · ${a.message}',
+                            '${DateFormat('HH:mm:ss').format(a.at)} · '
+                            '${a.message}',
                             style: const TextStyle(fontSize: 12),
                           ),
                         ),
@@ -425,8 +335,8 @@ class _CloudSyncPageState extends ConsumerState<CloudSyncPage> {
               decoration: BoxDecoration(
                 color: extras.panelAlt,
                 borderRadius: BorderRadius.circular(AppTokens.radiusS),
-                border: Border.all(
-                    color: extras.border, width: AppTokens.border),
+                border:
+                    Border.all(color: extras.border, width: AppTokens.border),
               ),
               child: Scrollbar(
                 child: ListView.builder(
@@ -434,7 +344,7 @@ class _CloudSyncPageState extends ConsumerState<CloudSyncPage> {
                   itemBuilder: (context, index) => Text(
                     logs[index],
                     style: const TextStyle(
-                      fontFamily: 'IBMPlexMono',
+                      fontFamily: AppTokens.fontMono,
                       fontSize: 11,
                       height: 1.3,
                     ),
@@ -447,56 +357,22 @@ class _CloudSyncPageState extends ConsumerState<CloudSyncPage> {
     );
   }
 
-  Future<void> _onCreate() async {
-    final name = _shopNameController.text.trim();
-    if (name.isEmpty) {
-      _toast('Enter a shop name first.');
-      return;
-    }
-    setState(() => _busy = true);
-    try {
-      final shopService = ref.read(shopServiceProvider);
-      final result = await shopService.createShop(name: name);
-      if (!mounted) return;
-      _toast(result.message);
-      if (result.success) {
-        await ref.read(cloudSyncServiceProvider).refresh();
-        _shopNameController.clear();
-      }
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
+  void _onSyncNow() {
+    ref.read(cloudSyncServiceProvider).syncNow();
+    _toast('Syncing…');
   }
 
-  Future<void> _onJoin() async {
-    final code = _joinCodeController.text.trim().toUpperCase();
-    if (code.length != 6) {
-      _toast('Enter the 6-character shop code.');
-      return;
-    }
-    setState(() => _busy = true);
-    try {
-      final shopService = ref.read(shopServiceProvider);
-      final result = await shopService.joinShop(code: code);
-      if (!mounted) return;
-      _toast(result.message);
-      if (result.success) {
-        await ref.read(cloudSyncServiceProvider).refresh();
-        _joinCodeController.clear();
-      }
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
-  }
-
-  Future<void> _onLeave() async {
+  Future<void> _onClearAndSync(CloudSyncService service) async {
     final confirm = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Leave shop?'),
-        content: const Text(
-          'This device will stop syncing with the cloud. Local data stays on '
-          'this device. Cloud data stays intact for other members.',
+        title: const Text('Clear local data?'),
+        content: Text(
+          'This deletes the products, sales, customers, expenses and stock '
+          'history stored on this phone, then downloads '
+          '${service.shopName ?? 'your current shop'} from the cloud.\n\n'
+          'Data that was never backed up from the previous shop is lost. '
+          'This cannot be undone.',
         ),
         actions: [
           TextButton(
@@ -504,32 +380,23 @@ class _CloudSyncPageState extends ConsumerState<CloudSyncPage> {
             child: const Text('Cancel'),
           ),
           FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: context.appExtras.danger,
+            ),
             onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Leave'),
+            child: const Text('Clear and sync'),
           ),
         ],
       ),
     );
-    if (confirm != true) return;
-    setState(() => _busy = true);
+    if (confirm != true || !mounted) return;
+    setState(() => _clearing = true);
     try {
-      await ref.read(shopServiceProvider).leaveShop();
-      await ref.read(cloudSyncServiceProvider).refresh();
+      final done = await SyncCoordinator.instance.clearLocalDataFromOtherShop();
       if (!mounted) return;
-      _toast('Left shop.');
+      _toast(done ? 'Local data cleared. Syncing…' : 'Nothing to clear.');
     } finally {
-      if (mounted) setState(() => _busy = false);
-    }
-  }
-
-  Future<void> _onForceSync() async {
-    setState(() => _busy = true);
-    try {
-      await ref.read(cloudSyncServiceProvider).forceFullSync();
-      if (!mounted) return;
-      _toast('Full resync queued.');
-    } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) setState(() => _clearing = false);
     }
   }
 
@@ -537,15 +404,5 @@ class _CloudSyncPageState extends ConsumerState<CloudSyncPage> {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text(message)),
     );
-  }
-}
-
-class _UpperCaseFormatter extends TextInputFormatter {
-  @override
-  TextEditingValue formatEditUpdate(
-    TextEditingValue oldValue,
-    TextEditingValue newValue,
-  ) {
-    return newValue.copyWith(text: newValue.text.toUpperCase());
   }
 }

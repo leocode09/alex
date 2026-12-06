@@ -4,8 +4,8 @@ import 'package:firebase_auth/firebase_auth.dart';
 /// shared by the phone-identity flow (`UserAuthService`) and the admin
 /// flow (`AdminAuthService`).
 ///
-/// Named distinctly from `ShopService.AuthResult`, which represents a
-/// session-ensure outcome rather than a login attempt.
+/// Named distinctly from `AuthResult` (shop_service.dart), which represents
+/// a session-ensure outcome rather than a login attempt.
 class AuthAttemptResult {
   final bool success;
   final String message;
@@ -17,8 +17,7 @@ class AuthAttemptResult {
     this.uid,
   });
 
-  factory AuthAttemptResult.ok(String uid,
-          [String message = 'Signed in.']) =>
+  factory AuthAttemptResult.ok(String uid, [String message = 'Signed in.']) =>
       AuthAttemptResult._(success: true, message: message, uid: uid);
 
   factory AuthAttemptResult.fail(String message) =>
@@ -40,17 +39,23 @@ String readableFirebaseAuthError(
 }) {
   switch (e.code) {
     case 'user-not-found':
+      return 'No account found for this $credentialNoun. Create one first.';
     case 'wrong-password':
     case 'invalid-credential':
     case 'invalid-email':
+      // Firebase returns `invalid-credential` for both a wrong password
+      // and an unknown account when email enumeration protection is on.
       return 'Incorrect $credentialNoun or password.';
+    case 'email-already-in-use':
+      return 'An account already exists for this $credentialNoun. Log in '
+          'instead.';
     case 'user-disabled':
       return 'This account has been disabled. Contact support.';
     case 'too-many-requests':
       return 'Too many attempts. Try again later.';
     case 'network-request-failed':
-      return 'No internet connection reached Firebase. Check your '
-          'connection and try again.';
+      return 'No internet connection. Check your connection and try '
+          'again.';
     case 'operation-not-allowed':
       return 'Email/password sign-in is disabled in the Firebase '
           'project. Enable it in Authentication settings.';

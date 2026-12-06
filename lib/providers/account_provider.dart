@@ -8,9 +8,10 @@ final accountServiceProvider = Provider<AccountService>(
   (ref) => AccountService(),
 );
 
-/// Live stream of the device's [AccountState]. Always emits — starts
-/// with the cached state (or [AccountState.unknown]) and updates as the
-/// shop / member docs change in Firestore.
+/// Live stream of the device's [AccountState] (distinct values only).
+/// Starts with the current state — the last state saved on this device
+/// for the signed-in user (`fromCache`), or [AccountState.unknown] while
+/// Firebase initializes — then follows the users / shop / member docs.
 final accountStateProvider = StreamProvider<AccountState>((ref) {
   final service = ref.watch(accountServiceProvider);
   return service.watch();

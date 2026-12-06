@@ -8,9 +8,9 @@ final licenseServiceProvider = Provider<LicenseService>(
   (ref) => LicenseService(),
 );
 
-/// Live policy stream. Always emits — starts with either the cached
-/// policy or [LicensePolicy.unrestricted], then updates as the shop and
-/// device docs change in Firestore.
+/// Live policy stream. Starts with the current policy, then emits when
+/// the policy changes (shop / device doc, account switch) and once when a
+/// known licence expiry passes.
 final licensePolicyProvider = StreamProvider<LicensePolicy>((ref) {
   final service = ref.watch(licenseServiceProvider);
   return service.watch();

@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite/sqflite.dart';
 import '../models/sale.dart';
+import '../models/sync_data.dart';
 import '../services/admin/usage_recorder.dart';
 import '../services/database_helper.dart';
 import '../services/db/app_database.dart';
@@ -35,6 +37,7 @@ class SaleRepository {
 
   static const String _salesKey = 'sales';
   static const String _deletedSaleIdsKey = 'deleted_sale_ids';
+  static const String _unpaidReuploadFlag = 'sales_unpaid_reupload_v1';
   static const double _epsilon = 0.000001;
 
   // In-memory cache of the legacy SharedPreferences deleted-sale-id blob
@@ -184,41 +187,117 @@ class SaleRepository {
     return saved;
   }
 
-  /// Replace the entire local sales set (used by sync merge/replace/append).
+  /// Sync import: upsert [incoming] sales by id, newest `updatedAt` wins.
   ///
-  /// The `backed_up` flag is preserved per-id so the retention policy keeps
-  /// working across syncs.
-  Future<bool> replaceAllSales(List<Sale> sales) async {
+  /// Runs as one SQLite transaction that reads the current row versions
+  /// itself, so a checkout inserting a sale at the same time can never be
+  /// wiped by a stale snapshot (the old replace-all import did exactly that).
+  /// Tombstoned ids are skipped, and so are unknown paid sales older than the
+  /// retention watermark (evicted locally); a newer version of a row we still
+  /// hold always applies (e.g. a payment recorded on another device). Rows written from a cloud import are marked backed up (the
+  /// cloud already holds that version); when the cloud echoes the exact
+  /// version we already hold, the row is just marked backed up.
+  ///
+  /// Returns the ids that were inserted or replaced.
+  Future<List<String>> upsertSalesFromSync(
+    List<Sale> incoming, {
+    required bool fromCloud,
+  }) async {
+    if (incoming.isEmpty) return const [];
+    final watermark = await getRetentionWatermark();
+    bool evicted(Sale s) =>
+        watermark != null && s.isPaidInFull && s.createdAt.isBefore(watermark);
+
+    if (await _ready()) {
+      // Errors propagate so callers do not advance their sync cursor.
+      final db = await _appDb.database;
+      final applied = <String>[];
+      await db.transaction((txn) async {
+        final ids = incoming.map((s) => s.id).toSet().toList();
+        final deleted = <String>{};
+        final current = <String, (int, int)>{}; // id -> (updated_at, backed_up)
+        for (var i = 0; i < ids.length; i += 400) {
+          final chunk = ids.sublist(i, (i + 400).clamp(0, ids.length));
+          final marks = List.filled(chunk.length, '?').join(',');
+          final deadRows = await txn.query(
+            AppDatabase.tableDeletedSaleIds,
+            columns: ['id'],
+            where: 'id IN ($marks)',
+            whereArgs: chunk,
+          );
+          deleted.addAll(deadRows.map((r) => r['id'] as String));
+          final rows = await txn.query(
+            AppDatabase.tableSales,
+            columns: ['id', 'updated_at', 'backed_up'],
+            where: 'id IN ($marks)',
+            whereArgs: chunk,
+          );
+          for (final r in rows) {
+            current[r['id'] as String] = (
+              (r['updated_at'] as int?) ?? 0,
+              (r['backed_up'] as int?) ?? 0,
+            );
+          }
+        }
+
+        final batch = txn.batch();
+        for (final sale in incoming) {
+          if (deleted.contains(sale.id)) continue;
+          final version = sale.updatedAt.millisecondsSinceEpoch;
+          final existing = current[sale.id];
+          if (existing == null && evicted(sale)) continue;
+          if (existing == null || version > existing.$1) {
+            _appDb.writeSaleMapToBatch(batch, sale.toMap(),
+                backedUp: fromCloud);
+            current[sale.id] = (version, fromCloud ? 1 : 0);
+            applied.add(sale.id);
+          } else if (fromCloud && version == existing.$1 && existing.$2 == 0) {
+            batch.update(
+              AppDatabase.tableSales,
+              {'backed_up': 1},
+              where: 'id = ? AND updated_at = ?',
+              whereArgs: [sale.id, version],
+            );
+            current[sale.id] = (version, 1);
+          }
+        }
+        await batch.commit(noResult: true);
+      });
+      return applied;
+    }
+
+    // Legacy blob fallback (no SQLite): same newest-wins rules.
+    final deletedIds = (await getDeletedSaleIds()).toSet();
+    final outcome = SyncMerge.newerWins<Sale>(
+      existing: await _legacyGetAll(),
+      incoming: incoming,
+      idOf: (s) => s.id,
+      versionOf: (s) => s.updatedAt,
+      deletedIds: deletedIds,
+      skipInsert: evicted,
+    );
+    if (!outcome.changed) return const [];
+    final saved = await _legacySaveAll(outcome.merged);
+    return saved ? outcome.applied.map((s) => s.id).toList() : const [];
+  }
+
+  /// Drops every local sale row (not the tombstones). Used only when this
+  /// phone switches to a different shop and the user chose to clear the
+  /// previous shop's data before syncing.
+  Future<void> clearAllLocalSales() async {
     try {
       if (await _ready()) {
         final db = await _appDb.database;
-        final existing = await db.query(
-          AppDatabase.tableSales,
-          columns: ['id', 'backed_up'],
-        );
-        final backedUpById = <String, bool>{
-          for (final r in existing)
-            (r['id'] as String): ((r['backed_up'] as int?) ?? 0) == 1,
-        };
         await db.transaction((txn) async {
           await txn.delete(AppDatabase.tableSales);
           await txn.delete(AppDatabase.tableSaleItems);
-          final batch = txn.batch();
-          for (final sale in sales) {
-            _appDb.writeSaleMapToBatch(
-              batch,
-              sale.toMap(),
-              backedUp: backedUpById[sale.id] ?? false,
-            );
-          }
-          await batch.commit(noResult: true);
         });
-        return true;
+        return;
       }
     } catch (e) {
-      print('Error replacing all sales (sqlite): $e');
+      print('Error clearing local sales (sqlite): $e');
     }
-    return _legacySaveAll(sales);
+    await _legacySaveAll(const []);
   }
 
   // ======================= DATE RANGE / AGGREGATES =======================
@@ -707,22 +786,63 @@ class SaleRepository {
     );
   }
 
-  /// Mark every locally-stored sale as confirmed-backed-up. Called after a
-  /// successful full cloud push (which uploads all local sales).
-  Future<void> markAllLocalSalesBackedUp() async {
-    if (!await _ready()) return;
+  /// Sales whose current version has not been confirmed in the cloud yet
+  /// (oldest edit first, at most [limit]). Returns null when SQLite is
+  /// unavailable (no `backed_up` bookkeeping) so callers fall back to an
+  /// `updatedAt` delta.
+  Future<List<Sale>?> getSalesNotBackedUp({int limit = 900}) async {
+    if (!await _ready()) return null;
     final db = await _appDb.database;
-    await db.update(AppDatabase.tableSales, {'backed_up': 1});
+    final rows = await db.query(
+      AppDatabase.tableSales,
+      columns: ['data'],
+      where: 'backed_up = 0',
+      orderBy: 'updated_at ASC',
+      limit: limit,
+    );
+    return rows.map((r) => _decode(r['data'] as String)).toList();
   }
 
-  Future<void> markSalesBackedUp(List<String> ids) async {
-    if (ids.isEmpty || !await _ready()) return;
+  /// Marks sales as confirmed-backed-up after the cloud acknowledged the
+  /// push. Only rows still at the pushed version are marked, so an edit made
+  /// while the upload was in flight stays pending for the next push.
+  Future<void> markSalesBackedUp(Map<String, DateTime> pushedVersions) async {
+    if (pushedVersions.isEmpty || !await _ready()) return;
     final db = await _appDb.database;
-    final placeholders = List.filled(ids.length, '?').join(',');
-    await db.rawUpdate(
-      'UPDATE ${AppDatabase.tableSales} SET backed_up = 1 WHERE id IN ($placeholders)',
-      ids,
-    );
+    final batch = db.batch();
+    pushedVersions.forEach((id, version) {
+      batch.update(
+        AppDatabase.tableSales,
+        {'backed_up': 1},
+        where: 'id = ? AND updated_at <= ?',
+        whereArgs: [id, version.millisecondsSinceEpoch],
+      );
+    });
+    await batch.commit(noResult: true);
+  }
+
+  /// One-time migration (guarded by a prefs flag): older app versions
+  /// uploaded sales without the `amountDue` field, so a new device's first
+  /// sync (which queries `amountDue > 0` beyond the retention window) misses
+  /// them. Marks local unpaid sales as not backed up so the next push
+  /// re-uploads them with the field. Returns how many rows were re-queued.
+  Future<int> requeueUnpaidSalesOnce() async {
+    final prefs = await SharedPreferences.getInstance();
+    if (prefs.getBool(_unpaidReuploadFlag) == true) return 0;
+    var count = 0;
+    if (await _ready()) {
+      final db = await _appDb.database;
+      count = await db.update(
+        AppDatabase.tableSales,
+        {'backed_up': 0},
+        where: 'amount_due > ? AND backed_up = 1',
+        whereArgs: [_epsilon],
+      );
+    }
+    // Without SQLite the first push selects sales by timestamp and uploads
+    // every local sale anyway.
+    await prefs.setBool(_unpaidReuploadFlag, true);
+    return count;
   }
 
   /// Ids of paid, confirmed-backed-up sales created before [before].

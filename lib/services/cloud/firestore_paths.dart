@@ -38,6 +38,16 @@ class FirestorePaths {
       'customerCreditEntries';
   static const String settingsSubcollection = 'settings';
 
+  /// Member-only docs under /shops/{shopId}/private (e.g. `lan` holds the
+  /// shop's LAN pairing key). Readable by approved and pending members.
+  static const String privateSubcollection = 'private';
+  static const String lanKeyDoc = 'lan';
+
+  /// Top-level `/shopCodes/{CODE}` → `{shopId, name}` lookup used to join a
+  /// shop by its code. Readable by direct get only (no listing), so shop
+  /// owners' details are never exposed through a directory.
+  static const String shopCodesCollection = 'shopCodes';
+
   /// Collections that can receive live snapshot listeners for two-way sync.
   static const List<String> syncedEntityCollections = <String>[
     productsSubcollection,
@@ -50,22 +60,4 @@ class FirestorePaths {
     inventoryMovementsSubcollection,
     customerCreditEntriesSubcollection,
   ];
-}
-
-/// Entity types that support soft-delete via `{deleted: true}` on the
-/// remote doc (mirrors the existing `deleted_product_ids` tombstone pattern
-/// used by LAN sync).
-class SoftDeletable {
-  const SoftDeletable._();
-
-  static const Set<String> collections = {
-    FirestorePaths.productsSubcollection,
-    FirestorePaths.categoriesSubcollection,
-    FirestorePaths.customersSubcollection,
-    FirestorePaths.employeesSubcollection,
-    FirestorePaths.expensesSubcollection,
-    FirestorePaths.storesSubcollection,
-    FirestorePaths.customerCreditEntriesSubcollection,
-    FirestorePaths.salesSubcollection,
-  };
 }

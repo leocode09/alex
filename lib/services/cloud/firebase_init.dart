@@ -13,7 +13,7 @@ import '../../firebase_options.dart';
 class FirebaseInit {
   FirebaseInit._();
 
-  static bool _initialized = false;
+  static Future<void>? _future;
   static bool _available = false;
   static String? _lastError;
 
@@ -23,13 +23,13 @@ class FirebaseInit {
   /// The most recent init error, if any (for surfacing in the sync UI).
   static String? get lastError => _lastError;
 
-  /// Initialize Firebase. Safe to call multiple times.
-  static Future<void> ensureInitialized() async {
-    if (_initialized) {
-      return;
-    }
-    _initialized = true;
+  /// Initialize Firebase. Safe to call multiple times and concurrently:
+  /// every caller awaits the same in-flight init, so nobody can observe
+  /// [available] == false merely because init has not finished yet (that
+  /// race used to drop signed-out users into the local-only POS).
+  static Future<void> ensureInitialized() => _future ??= _init();
 
+  static Future<void> _init() async {
     try {
       await Firebase.initializeApp(
         options: DefaultFirebaseOptions.currentPlatform,

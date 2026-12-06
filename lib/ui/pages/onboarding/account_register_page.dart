@@ -27,6 +27,7 @@ class _AccountRegisterPageState extends ConsumerState<AccountRegisterPage> {
   final _confirmController = TextEditingController();
   bool _busy = false;
   bool _obscure = true;
+  String? _error;
 
   @override
   void dispose() {
@@ -38,22 +39,22 @@ class _AccountRegisterPageState extends ConsumerState<AccountRegisterPage> {
   }
 
   Future<void> _submit() async {
-    if (!(_formKey.currentState?.validate() ?? false)) return;
-    setState(() => _busy = true);
+    if (_busy || !(_formKey.currentState?.validate() ?? false)) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
     try {
       final result = await ref.read(accountServiceProvider).registerAccount(
             phone: _phoneController.text,
             password: _passwordController.text,
             displayName: _nameController.text,
           );
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(result.message)),
-      );
-      if (result.success) {
-        // Router redirect resolves the next screen (onboarding choice).
-        context.go('/onboarding');
-      }
+      // On success the router gate moves on (splash while the new
+      // account resolves, then onboarding); on failure show why, inline.
+      if (mounted && !result.success) setState(() => _error = result.message);
+    } catch (_) {
+      if (mounted) setState(() => _error = 'Sign-up failed. Please try again.');
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -171,8 +172,17 @@ class _AccountRegisterPageState extends ConsumerState<AccountRegisterPage> {
                   }
                   return null;
                 },
-                onFieldSubmitted: (_) => _busy ? null : _submit(),
+                onFieldSubmitted: (_) => _submit(),
               ),
+              if (_error != null) ...[
+                const SizedBox(height: AppTokens.space3),
+                Text(
+                  _error!,
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    color: extras.danger,
+                  ),
+                ),
+              ],
               const SizedBox(height: AppTokens.space4),
               FilledButton(
                 onPressed: _busy ? null : _submit,

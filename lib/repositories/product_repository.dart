@@ -3,6 +3,7 @@ import 'package:uuid/uuid.dart';
 import '../models/inventory_movement.dart';
 import '../models/product.dart';
 import '../models/sale.dart';
+import '../models/sync_data.dart';
 import '../services/admin/usage_recorder.dart';
 import '../services/database_helper.dart';
 import 'inventory_movement_repository.dart';
@@ -27,6 +28,43 @@ class ProductRepository {
   // In-memory caches (static: repositories are instantiated in many places).
   static List<Product>? _cache;
   static List<String>? _deletedIdsCache;
+
+  // Serializes every read-modify-write of the catalog (local edits, stock
+  // changes and sync imports) so an import can never overwrite a checkout's
+  // stock change with a stale copy, and vice versa. Re-entrant per zone.
+  static Future<void> _writeTail = Future<void>.value();
+  static final Object _lockZoneKey = Object();
+
+  static Future<T> _locked<T>(Future<T> Function() body) {
+    if (Zone.current[_lockZoneKey] == true) return body();
+    final result = _writeTail.then(
+      (_) => runZoned(body, zoneValues: {_lockZoneKey: true}),
+    );
+    _writeTail = result.then<void>((_) {}, onError: (_) {});
+    return result;
+  }
+
+  /// Sync import: upsert [incoming] products by id, newest `updatedAt`
+  /// wins, tombstoned ids are never resurrected. Runs under the catalog
+  /// write lock, so concurrent local edits are neither lost nor clobber the
+  /// import. Returns the ids that were inserted or replaced.
+  Future<List<String>> upsertFromSync(List<Product> incoming) =>
+      _locked(() async {
+        if (incoming.isEmpty) return const <String>[];
+        final deleted = (await getDeletedProductIds()).toSet();
+        final outcome = SyncMerge.newerWins<Product>(
+          existing: await getAllProducts(),
+          incoming: incoming,
+          idOf: (p) => p.id,
+          versionOf: (p) => p.updatedAt,
+          deletedIds: deleted,
+        );
+        if (!outcome.changed) return const <String>[];
+        if (!await _saveProducts(outcome.merged)) {
+          throw const StockOperationException('Failed to save synced products.');
+        }
+        return outcome.applied.map((p) => p.id).toList();
+      });
 
   // Get all products
   Future<List<Product>> getAllProducts() async {
@@ -134,7 +172,7 @@ class ProductRepository {
   }
 
   // Insert product
-  Future<int> insertProduct(Product product) async {
+  Future<int> insertProduct(Product product) => _locked(() async {
     if (product.stock < 0) {
       return 0;
     }
@@ -150,10 +188,10 @@ class ProductRepository {
       unawaited(UsageRecorder().recordProductEdited());
     }
     return success ? 1 : 0;
-  }
+  });
 
   // Update product
-  Future<int> updateProduct(Product product) async {
+  Future<int> updateProduct(Product product) => _locked(() async {
     if (product.stock < 0) {
       return 0;
     }
@@ -174,10 +212,10 @@ class ProductRepository {
       unawaited(UsageRecorder().recordProductEdited());
     }
     return success ? 1 : 0;
-  }
+  });
 
   // Delete product and record its ID as a tombstone for sync propagation
-  Future<int> deleteProduct(String id) async {
+  Future<int> deleteProduct(String id) => _locked(() async {
     final products = await getAllProducts();
     final initialLength = products.length;
     products.removeWhere((p) => p.id == id);
@@ -190,7 +228,7 @@ class ProductRepository {
       unawaited(UsageRecorder().recordProductEdited());
     }
     return success ? 1 : 0;
-  }
+  });
 
   Future<List<String>> getDeletedProductIds() async {
     final cached = _deletedIdsCache;
@@ -224,7 +262,7 @@ class ProductRepository {
   }
 
   /// Returns whether any local product was actually removed.
-  Future<bool> applyDeletedProductIds(List<String> ids) async {
+  Future<bool> applyDeletedProductIds(List<String> ids) => _locked(() async {
     if (ids.isEmpty) return false;
     final deletedSet = ids.toSet();
     final products = await getAllProducts();
@@ -235,7 +273,7 @@ class ProductRepository {
     }
     await addDeletedProductIds(ids);
     return removed;
-  }
+  });
 
   // Update stock
   Future<int> updateStock(
@@ -282,7 +320,7 @@ class ProductRepository {
     /// When true (default), adjusts [Product.looseStock] so bucket sum matches [Product.stock]
     /// after the delta. Set false for sales, then call [reconcilePackageBucketsAfterSale].
     bool absorbInventoryDrift = true,
-  }) async {
+  }) => _locked(() async {
     final changes = <String, int>{};
     stockChanges.forEach((productId, delta) {
       if (delta == 0) {
@@ -371,7 +409,7 @@ class ProductRepository {
             'Warning: stock changes were applied but movement logging failed.');
       }
     }
-  }
+  });
 
   Future<void> recordProductVariance(
     String productId, {
@@ -516,18 +554,18 @@ class ProductRepository {
   }
 
   // Batch insert products (useful for import)
-  Future<void> batchInsertProducts(List<Product> products) async {
+  Future<void> batchInsertProducts(List<Product> products) => _locked(() async {
     final existingProducts = await getAllProducts();
     existingProducts.addAll(products);
     await _saveProducts(existingProducts);
-  }
+  });
 
   /// After [applyStockChanges], keeps [Product.looseStock] and [ProductPackage.packageCount]
   /// consistent with each sale line. [reverseFirst] undoes a prior receipt; [deduct] applies the new sale.
   Future<void> reconcilePackageBucketsAfterSale({
     required List<SaleItem> deduct,
     List<SaleItem> reverseFirst = const [],
-  }) async {
+  }) => _locked(() async {
     if (reverseFirst.isEmpty && deduct.isEmpty) {
       return;
     }
@@ -616,7 +654,7 @@ class ProductRepository {
         'Failed to save package bucket reconciliation.',
       );
     }
-  }
+  });
 
   // Check if barcode exists (for validation)
   Future<bool> barcodeExists(String barcode, {String? excludeId}) async {
@@ -626,7 +664,7 @@ class ProductRepository {
   }
 
   // Replace all products (for sync)
-  Future<bool> replaceAllProducts(List<Product> products) async {
+  Future<bool> replaceAllProducts(List<Product> products) => _locked(() async {
     return await _saveProducts(products);
-  }
+  });
 }
