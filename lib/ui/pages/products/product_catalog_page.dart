@@ -80,6 +80,13 @@ class _ProductCatalogPageState extends ConsumerState<ProductCatalogPage> {
             style: TextStyle(fontWeight: FontWeight.w600)),
         centerTitle: false,
         actions: [
+          // Straight to the day-by-day stock counts (it used to be two
+          // screens deep: Restock Inventory → Daily Stock Sheet).
+          IconButton(
+            icon: const Icon(Icons.table_chart_outlined),
+            tooltip: 'Daily Stock Sheet',
+            onPressed: () => context.push('/inventory/stock-sheet'),
+          ),
           IconButton(
             icon: const Icon(Icons.add_box_outlined),
             tooltip: 'Restock Inventory',
