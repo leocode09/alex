@@ -4,10 +4,12 @@ import '../services/database_helper.dart';
 class InventoryMovementRepository {
   final StorageHelper _storage = StorageHelper();
   static const String _inventoryMovementsKey = 'inventory_movements';
-  static const int _maxEntries = 2000;
+  /// Oldest movements beyond this many are dropped, so history older than
+  /// the oldest kept movement is incomplete once the log is full.
+  static const int maxEntries = 2000;
 
   // In-memory cache (static: repositories are instantiated in many places).
-  // Kept sorted newest-first and capped at [_maxEntries].
+  // Kept sorted newest-first and capped at [maxEntries].
   static List<InventoryMovement>? _cache;
 
   Future<List<InventoryMovement>> getAllMovements() async {
@@ -91,7 +93,7 @@ class InventoryMovementRepository {
       existing.insertAll(0, newMovements);
 
       // Cap first (insertion order), then keep the cache newest-first.
-      final trimmed = existing.take(_maxEntries).toList()
+      final trimmed = existing.take(maxEntries).toList()
         ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
       _cache = trimmed;
       final jsonData =
@@ -115,7 +117,7 @@ class InventoryMovementRepository {
     try {
       final sorted = [...movements]
         ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
-      final trimmed = sorted.take(_maxEntries).toList();
+      final trimmed = sorted.take(maxEntries).toList();
       _cache = trimmed;
       final jsonData =
           await encodeJson(trimmed.map((movement) => movement.toMap()).toList());

@@ -1,0 +1,72 @@
+import 'package:alex/models/inventory_movement.dart';
+import 'package:alex/models/product.dart';
+import 'package:alex/providers/stock_sheet_provider.dart';
+import 'package:alex/services/stock_sheet.dart';
+import 'package:alex/ui/pages/inventory/stock_sheet_page.dart';
+import 'package:alex/ui/themes/app_theme.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  final now = DateTime.now();
+  final sheet = StockSheet.build(
+    products: [
+      Product(
+        id: 'p1',
+        name: 'Soap',
+        price: 2,
+        stock: 30,
+        createdAt: DateTime(2020),
+      ),
+      Product(
+        id: 'p2',
+        name: 'Rice',
+        price: 5,
+        stock: 0,
+        createdAt: DateTime(2020),
+      ),
+    ],
+    movements: [
+      InventoryMovement(
+        id: 'm1',
+        productId: 'p1',
+        productName: 'Soap',
+        delta: 4,
+        stockBefore: 26,
+        stockAfter: 30,
+        reason: stockSheetDeliveryReason,
+        createdAt: now,
+      ),
+    ],
+    now: now,
+  );
+
+  for (final theme in [AppTheme.lightTheme, AppTheme.darkTheme]) {
+    testWidgets('renders the sheet (${theme.brightness.name})', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(420, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            stockSheetProvider.overrideWith((ref) async => sheet),
+          ],
+          child: MaterialApp(theme: theme, home: const StockSheetPage()),
+        ),
+      );
+      await tester.pump();
+
+      expect(find.text('Daily Stock Sheet'), findsOneWidget);
+      expect(find.text('Today'), findsOneWidget);
+      expect(find.text('Soap'), findsOneWidget);
+      expect(find.text('+4'), findsOneWidget);
+      expect(find.text('Tap a product to record a delivery'), findsOneWidget);
+
+      await tester.tap(find.text('Soap'));
+      await tester.pump();
+      expect(find.text('Delivery for Soap'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  }
+}

@@ -50,6 +50,7 @@ import 'ui/pages/categories/category_management_page.dart';
 
 // Inventory
 import 'ui/pages/inventory/inventory_page.dart';
+import 'ui/pages/inventory/stock_sheet_page.dart';
 
 // Customers
 import 'ui/pages/customers/customer_list_page.dart';
@@ -804,6 +805,11 @@ final routerProvider = Provider<GoRouter>((ref) {
             path: '/inventory',
             name: 'inventory',
             builder: (context, state) => const InventoryPage(),
+          ),
+          _animatedRoute(
+            path: '/inventory/stock-sheet',
+            name: 'stock-sheet',
+            builder: (context, state) => const StockSheetPage(),
           ),
 
           // Categories Management

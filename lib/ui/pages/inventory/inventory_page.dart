@@ -44,6 +44,13 @@ class InventoryPage extends ConsumerWidget {
         title: const Text('Inventory',
             style: TextStyle(fontWeight: FontWeight.w600)),
         centerTitle: false,
+        actions: [
+          IconButton(
+            tooltip: 'Daily Stock Sheet',
+            icon: const Icon(Icons.table_chart_outlined),
+            onPressed: () => context.push('/inventory/stock-sheet'),
+          ),
+        ],
       ),
       body: productsAsync.when(
         data: (products) => _buildContent(
@@ -237,6 +244,13 @@ class InventoryPage extends ConsumerWidget {
         const Text('Actions',
             style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
         const SizedBox(height: 12),
+        _buildActionTile(
+          context,
+          'Daily Stock Sheet',
+          Icons.table_chart_outlined,
+          () => context.push('/inventory/stock-sheet'),
+        ),
+        const SizedBox(height: 8),
         _buildActionTile(
           context,
           'View All Products',
