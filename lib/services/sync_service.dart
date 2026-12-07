@@ -24,6 +24,8 @@ import '../repositories/store_repository.dart';
 import 'admin/install_id_service.dart';
 import 'database_helper.dart';
 import 'shop_app_settings_service.dart';
+import 'stock_baseline_store.dart';
+import 'stock_reconciler.dart';
 import 'sync_event_bus.dart';
 
 /// Imports always merge (by id, newest version wins). The enum only exists
@@ -341,8 +343,21 @@ class SyncService {
       final (tombstonesRemoved, freshTombstones) = await _applyTombstones(data);
       appliedKeys.addAll(freshTombstones);
 
+      final productIdsBefore = {
+        for (final p in await _productRepo.getAllProducts()) p.id,
+      };
       final products = await _productRepo.upsertFromSync(data.products);
       result.productsImported = products.length;
+      if (products.isNotEmpty) {
+        // Products new to this phone arrive with stock that already includes
+        // the movements made up to their updatedAt.
+        final applied = products.toSet();
+        await StockBaselineStore.instance.record({
+          for (final p in data.products)
+            if (applied.contains(p.id) && !productIdsBefore.contains(p.id))
+              p.id: p.updatedAt,
+        });
+      }
       track(SyncCollections.products, products);
 
       final categories = await _mergeBlob<Category>(
@@ -407,6 +422,15 @@ class SyncService {
       result.storesImported = stores.length;
       track(SyncCollections.stores, stores);
 
+      final movementsBefore = await _movementRepo.getAllMovements();
+      // A full log drops its oldest entries, so an old movement arriving now
+      // may already have been applied and dropped: never re-apply those.
+      final pruneHorizon = movementsBefore.length >=
+              InventoryMovementRepository.maxEntries
+          ? movementsBefore
+              .map((m) => m.createdAt)
+              .reduce((a, b) => a.isBefore(b) ? a : b)
+          : null;
       final movements = await _mergeBlob<InventoryMovement>(
         incoming: data.inventoryMovements,
         load: _movementRepo.getAllMovements,
@@ -418,6 +442,19 @@ class SyncService {
       );
       result.inventoryMovementsImported = movements.length;
       track(SyncCollections.inventoryMovements, movements);
+      if (movements.isNotEmpty) {
+        final newIds = movements.toSet();
+        final baselines = await StockBaselineStore.instance.load();
+        await _productRepo.reconcileStock(
+          (current) async => StockReconciler.reconcile(
+            currentStock: current,
+            allMovements: await _movementRepo.getAllMovements(),
+            newMovementIds: newIds,
+            baselines: baselines,
+            pruneHorizon: pruneHorizon,
+          ),
+        );
+      }
 
       final creditEntries = await _mergeBlob<CustomerCreditEntry>(
         incoming: data.customerCreditEntries,

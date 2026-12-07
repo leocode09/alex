@@ -20,6 +20,7 @@ import '../../../services/data_sync_triggers.dart';
 import '../../../services/lan_sync_service.dart';
 import '../../../services/pin_service.dart';
 import '../../../services/retention/local_retention_service.dart';
+import '../sales/receipt_preview_page.dart';
 
 enum SyncActionTimeRange {
   today,
@@ -41,6 +42,11 @@ class ReportsPage extends ConsumerStatefulWidget {
 class _ReportsPageState extends ConsumerState<ReportsPage>
     with TickerProviderStateMixin {
   static const String _allDevicesFilter = '__all_devices__';
+  static const int _tabSales = 0;
+  static const int _tabInvoices = 1;
+  static const int _tabInventory = 2;
+  static const int _tabStaff = 3;
+  static const int _tabSync = 4;
   late TabController _tabController;
   late AnimationController _chartController;
   late Animation<double> _chartAnimation;
@@ -76,7 +82,7 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
   @override
   void initState() {
     super.initState();
-    _tabController = TabController(length: 4, vsync: this);
+    _tabController = TabController(length: 5, vsync: this);
     _tabController.addListener(_handleTabChanged);
     _checkCloudHistory();
     _chartController = AnimationController(
@@ -164,8 +170,8 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
   }
 
   Widget _buildCloudHistoryBanner() {
-    final onSalesOrStaff =
-        _tabController.index == 0 || _tabController.index == 2;
+    final onSalesOrStaff = const {_tabSales, _tabInvoices, _tabStaff}
+        .contains(_tabController.index);
     if (!onSalesOrStaff) return const SizedBox.shrink();
     if (_cloudHistoryLoading) {
       return Container(
@@ -232,8 +238,11 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
           labelColor: Theme.of(context).colorScheme.primary,
           unselectedLabelColor: Colors.grey,
           indicatorColor: Theme.of(context).colorScheme.primary,
+          isScrollable: true,
+          tabAlignment: TabAlignment.start,
           tabs: const [
             Tab(text: 'Sales'),
+            Tab(text: 'Invoices'),
             Tab(text: 'Inventory'),
             Tab(text: 'Staff'),
             Tab(text: 'Sync'),
@@ -282,6 +291,7 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
               physics: const NeverScrollableScrollPhysics(),
               children: [
                 _buildSalesTab(),
+                _buildInvoicesTab(),
                 _buildInventoryTab(),
                 _buildStaffTab(),
                 _buildSyncTab(),
@@ -305,13 +315,15 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
 
   String _searchHintForTab(int index) {
     switch (index) {
-      case 0:
+      case _tabSales:
         return 'Search sales, products, payment, expenses';
-      case 1:
+      case _tabInvoices:
+        return 'Search invoices, customers, products';
+      case _tabInventory:
         return 'Search inventory, categories, variances';
-      case 2:
+      case _tabStaff:
         return 'Search employees';
-      case 3:
+      case _tabSync:
         return 'Search sync actions, devices';
       default:
         return 'Search...';
@@ -653,6 +665,178 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
       },
       loading: () => const Center(child: CircularProgressIndicator()),
       error: (err, stack) => Center(child: Text('Error: $err')),
+    );
+  }
+
+  bool _invoicesUnpaidOnly = false;
+
+  /// Every sale in the selected period as an invoice: number, customer,
+  /// total and what is paid or still due. Uses the Sales chips and search.
+  Widget _buildInvoicesTab() {
+    final salesAsync = ref.watch(salesProvider);
+    final products = ref.watch(productsProvider).maybeWhen(
+          data: (items) => items,
+          orElse: () => const <Product>[],
+        );
+    return salesAsync.when(
+      skipLoadingOnReload: true,
+      skipLoadingOnRefresh: true,
+      loading: () => const Center(child: CircularProgressIndicator()),
+      error: (error, _) => Center(child: Text('Error: $error')),
+      data: (allSales) {
+        final range = _getPeriodRange(_selectedPeriod);
+        _maybeLoadCloudHistory(range, allSales);
+        final periodSales = _filterSalesByRange(_mergeCloud(allSales), range);
+        final invoices = _filterSalesByQueryAndChips(periodSales, products)
+            .where((s) => !_invoicesUnpaidOnly || !s.isPaidInFull)
+            .toList()
+          ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
+        final total = invoices.fold<double>(0, (sum, s) => sum + s.total);
+        final paid = invoices.fold<double>(
+            0, (sum, s) => sum + (s.amountPaid < s.total ? s.amountPaid : s.total));
+        final due = invoices.fold<double>(0, (sum, s) => sum + s.amountDue);
+        final extras = context.appExtras;
+
+        return ListView.separated(
+          padding: const EdgeInsets.only(bottom: AppTokens.space4),
+          itemCount: invoices.length + 1,
+          separatorBuilder: (_, index) => index == 0
+              ? const SizedBox.shrink()
+              : Divider(height: 1, color: extras.border),
+          itemBuilder: (context, index) {
+            if (index == 0) {
+              return Padding(
+                padding: const EdgeInsets.all(AppTokens.space3),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        _invoiceStat('Invoices', _formatCount(invoices.length)),
+                        const SizedBox(width: AppTokens.space2),
+                        _invoiceStat('Total', _formatCurrency(total)),
+                        const SizedBox(width: AppTokens.space2),
+                        _invoiceStat('Paid', _formatCurrency(paid)),
+                        const SizedBox(width: AppTokens.space2),
+                        _invoiceStat('Due', _formatCurrency(due),
+                            color: due > 0 ? extras.danger : null),
+                      ],
+                    ),
+                    const SizedBox(height: AppTokens.space2),
+                    FilterChip(
+                      label: const Text('Unpaid only'),
+                      selected: _invoicesUnpaidOnly,
+                      onSelected: (value) =>
+                          setState(() => _invoicesUnpaidOnly = value),
+                    ),
+                    if (invoices.isEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(top: AppTokens.space4),
+                        child: Center(
+                          child: Text(
+                            'No invoices in this period.',
+                            style: TextStyle(color: extras.muted),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              );
+            }
+            return _invoiceTile(invoices[index - 1]);
+          },
+        );
+      },
+    );
+  }
+
+  Widget _invoiceStat(String label, String value, {Color? color}) {
+    final extras = context.appExtras;
+    return Expanded(
+      child: Container(
+        padding: const EdgeInsets.all(AppTokens.space2),
+        decoration: BoxDecoration(
+          color: extras.panel,
+          borderRadius: BorderRadius.circular(AppTokens.radiusM),
+          border: Border.all(color: extras.border, width: AppTokens.border),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(label, style: TextStyle(color: extras.muted, fontSize: 11)),
+            const SizedBox(height: 2),
+            FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.centerLeft,
+              child: Text(
+                value,
+                style: TextStyle(
+                  fontWeight: FontWeight.w600,
+                  fontSize: 14,
+                  color: color,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  static String invoiceNumber(Sale sale) {
+    final compact = sale.id.replaceAll('-', '');
+    return (compact.length > 8 ? compact.substring(0, 8) : compact)
+        .toUpperCase();
+  }
+
+  Widget _invoiceTile(Sale sale) {
+    final extras = context.appExtras;
+    final customer = sale.customerNameSnapshot?.trim();
+    final lines = sale.items.length;
+    final when = DateFormat('d MMM, HH:mm').format(sale.createdAt);
+    return ListTile(
+      title: Text(
+        'Invoice #${invoiceNumber(sale)}'
+        '${customer != null && customer.isNotEmpty ? ' · $customer' : ''}',
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: const TextStyle(fontWeight: FontWeight.w600),
+      ),
+      subtitle: Text(
+        '$when · $lines item${lines == 1 ? '' : 's'} · ${sale.paymentMethod}',
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(color: extras.muted, fontSize: 12),
+      ),
+      trailing: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: [
+          Text(_formatCurrency(sale.total),
+              style: const TextStyle(fontWeight: FontWeight.w600)),
+          Text(
+            sale.isPaidInFull
+                ? 'Paid'
+                : 'Due ${_formatCurrency(sale.amountDue)}',
+            style: TextStyle(
+              fontSize: 12,
+              color: sale.isPaidInFull ? extras.success : extras.danger,
+            ),
+          ),
+        ],
+      ),
+      onTap: () async {
+        final allowed = await PinProtection.requirePinIfNeeded(
+          context,
+          isRequired: () => PinService().isPinRequiredForViewSalesHistory(),
+          title: 'Sales History',
+          subtitle: 'Enter PIN to view invoice',
+        );
+        if (!allowed || !mounted) return;
+        await Navigator.of(context).push(MaterialPageRoute(
+          builder: (_) => ReceiptPreviewPage(sale: sale),
+        ));
+      },
     );
   }
 
@@ -1084,14 +1268,14 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
     }
 
     bool allowed = true;
-    if (index == 0) {
+    if (index == _tabSales || index == _tabInvoices) {
       allowed = await PinProtection.requirePinIfNeeded(
         context,
         isRequired: () => PinService().isPinRequiredForViewFinancialReports(),
         title: 'Financial Reports',
         subtitle: 'Enter PIN to view financial reports',
       );
-    } else if (index == 1) {
+    } else if (index == _tabInventory) {
       allowed = await PinProtection.requirePinIfNeeded(
         context,
         isRequired: () => PinService().isPinRequiredForViewInventoryReports(),
@@ -1385,11 +1569,12 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
 
   bool _hasActiveFilter(int tabIndex) {
     switch (tabIndex) {
-      case 0:
+      case _tabSales:
+      case _tabInvoices:
         return _hasActiveSalesFilter;
-      case 1:
+      case _tabInventory:
         return _hasActiveInventoryFilter;
-      case 3:
+      case _tabSync:
         return _hasActiveSyncFilter;
       default:
         return false;
@@ -1462,13 +1647,14 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
 
   List<Widget> _buildChipsForTab(int tabIndex) {
     switch (tabIndex) {
-      case 0:
+      case _tabSales:
+      case _tabInvoices:
         return _buildSalesFilterChips();
-      case 1:
+      case _tabInventory:
         return _buildInventoryFilterChips();
-      case 2:
+      case _tabStaff:
         return const <Widget>[];
-      case 3:
+      case _tabSync:
         return _buildSyncFilterChips();
       default:
         return const <Widget>[];
@@ -1691,16 +1877,17 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
   void _resetFiltersForActiveTab() {
     setState(() {
       switch (_tabController.index) {
-        case 0:
+        case _tabSales:
+        case _tabInvoices:
           _salesPaymentFilter = null;
           _salesCategoryFilter = null;
           break;
-        case 1:
+        case _tabInventory:
           _invCategoryFilter = null;
           _invStockState = _StockState.all;
           _invVarianceReasonFilter = null;
           break;
-        case 3:
+        case _tabSync:
           _selectedSyncDeviceFilter = _allDevicesFilter;
           _selectedSyncTimeRange = SyncActionTimeRange.today;
           break;

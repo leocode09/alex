@@ -144,6 +144,35 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
     return saved;
   }
 
+  /// Corrects today's delivered quantity for [product] (currently
+  /// [current]) by recording the difference as another delivery movement,
+  /// so the change syncs like any other stock change.
+  Future<void> _editDelivery(Product product, int current) async {
+    if (!await _ensureUnlocked() || !mounted) return;
+    final total = await showDialog<int>(
+      context: context,
+      builder: (_) => _EditDeliveryDialog(product: product, current: current),
+    );
+    if (total == null || total == current || !mounted) return;
+    final delta = total - current;
+    if (product.stock + delta < 0) {
+      _showMessage('Only ${product.stock} ${product.name} left in stock, '
+          "so today's delivery can't go below ${current - product.stock}.");
+      return;
+    }
+    final saved =
+        await ref.read(productNotifierProvider.notifier).applyStockChanges(
+      {product.id: delta},
+      syncReason: 'product_delivery_edited',
+      movementReason: stockSheetDeliveryReason,
+      referenceId: 'stock_sheet_${DateTime.now().millisecondsSinceEpoch}',
+      note: 'Delivery corrected from $current to $total',
+    );
+    _showMessage(saved
+        ? "${product.name}: today's delivery is now $total."
+        : 'Could not change the delivery for ${product.name}.');
+  }
+
   @override
   Widget build(BuildContext context) {
     final sheetAsync = ref.watch(stockSheetProvider);
@@ -279,7 +308,9 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
         ),
         _DeliveryBar(
           product: selected?.product,
+          deliveredToday: selected?.cells.last.delivered ?? 0,
           onAdd: (quantity) => _addDelivery(selected!.product, quantity),
+          onEdit: (current) => _editDelivery(selected!.product, current),
         ),
       ],
     );
@@ -833,9 +864,20 @@ class _TodayCellState extends State<_TodayCell> {
 
 /// Records a delivery for the selected product, dated now.
 class _DeliveryBar extends StatefulWidget {
-  const _DeliveryBar({required this.product, required this.onAdd});
+  const _DeliveryBar({
+    required this.product,
+    required this.deliveredToday,
+    required this.onAdd,
+    required this.onEdit,
+  });
 
   final Product? product;
+
+  /// Units delivered today for [product]; when positive it can be edited.
+  final int deliveredToday;
+
+  /// Opens the editor for today's delivered quantity.
+  final Future<void> Function(int current) onEdit;
 
   /// Completes with whether the delivery was saved.
   final Future<bool> Function(int quantity) onAdd;
@@ -926,10 +968,84 @@ class _DeliveryBarState extends State<_DeliveryBar> {
                       )
                     : const Text('Add'),
               ),
+              if (product != null && widget.deliveredToday > 0) ...[
+                const SizedBox(width: AppTokens.space1),
+                OutlinedButton.icon(
+                  onPressed: _saving
+                      ? null
+                      : () => widget.onEdit(widget.deliveredToday),
+                  icon: const Icon(Icons.edit_outlined, size: 16),
+                  label: Text('+${widget.deliveredToday}'),
+                ),
+              ],
             ],
           ),
         ),
       ),
+    );
+  }
+}
+
+class _EditDeliveryDialog extends StatefulWidget {
+  const _EditDeliveryDialog({required this.product, required this.current});
+
+  final Product product;
+  final int current;
+
+  @override
+  State<_EditDeliveryDialog> createState() => _EditDeliveryDialogState();
+}
+
+class _EditDeliveryDialogState extends State<_EditDeliveryDialog> {
+  late final TextEditingController _controller =
+      TextEditingController(text: '${widget.current}');
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _save() {
+    final value = int.tryParse(_controller.text.trim());
+    if (value == null || value < 0) return;
+    Navigator.of(context).pop(value);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Edit delivery'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            'Total ${widget.product.name} delivered today. '
+            'Stock changes by the difference.',
+            style: TextStyle(color: context.appExtras.muted, fontSize: 13),
+          ),
+          const SizedBox(height: AppTokens.space3),
+          TextField(
+            controller: _controller,
+            autofocus: true,
+            keyboardType: TextInputType.number,
+            inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+            onSubmitted: (_) => _save(),
+            decoration: const InputDecoration(
+              labelText: 'Delivered today',
+              border: OutlineInputBorder(),
+            ),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(onPressed: _save, child: const Text('Save')),
+      ],
     );
   }
 }

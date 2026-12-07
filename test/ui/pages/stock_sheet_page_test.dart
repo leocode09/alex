@@ -7,6 +7,7 @@ import 'package:alex/ui/themes/app_theme.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   final now = DateTime.now();
@@ -69,6 +70,37 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   }
+
+  testWidgets("today's delivery can be edited", (tester) async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    await tester.binding.setSurfaceSize(const Size(420, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [stockSheetProvider.overrideWith((ref) async => sheet)],
+        child: MaterialApp(
+            theme: AppTheme.lightTheme, home: const StockSheetPage()),
+      ),
+    );
+    await tester.pump();
+
+    // Rice had no delivery today: nothing to edit.
+    await tester.tap(find.text('Rice').last);
+    await tester.pump();
+    expect(find.widgetWithText(OutlinedButton, '+4'), findsNothing);
+
+    await tester.tap(find.text('Soap'));
+    await tester.pump();
+    await tester.tap(find.widgetWithText(OutlinedButton, '+4'));
+    await tester.pumpAndSettle();
+    expect(find.text('Edit delivery'), findsOneWidget);
+    expect(find.widgetWithText(TextField, 'Delivered today'), findsOneWidget);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(find.text('Edit delivery'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets('search filters the products', (tester) async {
     await tester.binding.setSurfaceSize(const Size(420, 900));

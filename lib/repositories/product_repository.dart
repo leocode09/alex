@@ -52,19 +52,92 @@ class ProductRepository {
       _locked(() async {
         if (incoming.isEmpty) return const <String>[];
         final deleted = (await getDeletedProductIds()).toSet();
+        final existing = await getAllProducts();
+        final localStock = {for (final p in existing) p.id: p.stock};
         final outcome = SyncMerge.newerWins<Product>(
-          existing: await getAllProducts(),
+          existing: existing,
           incoming: incoming,
           idOf: (p) => p.id,
           versionOf: (p) => p.updatedAt,
           deletedIds: deleted,
         );
         if (!outcome.changed) return const <String>[];
-        if (!await _saveProducts(outcome.merged)) {
+        // Stock converges through inventory movements (StockReconciler), not
+        // through product records: a product this phone already has keeps its
+        // own stock, with the winner's package buckets refitted to it.
+        final merged = [
+          for (final p in outcome.merged)
+            localStock.containsKey(p.id) && localStock[p.id] != p.stock
+                ? withStock(p, localStock[p.id]!)
+                : p,
+        ];
+        if (!await _saveProducts(merged)) {
           throw const StockOperationException('Failed to save synced products.');
         }
         return outcome.applied.map((p) => p.id).toList();
       });
+
+  /// Applies reconciled stock after a sync import (see StockReconciler).
+  /// [compute] gets the current stock by product id and returns the new
+  /// values; it runs inside the stock lock so a checkout can't slip in
+  /// between reading and writing. No movement is recorded (the movements
+  /// are the source) and `updatedAt` is kept, so this is not echoed back to
+  /// peers as a product edit. Returns the ids whose stock changed.
+  Future<List<String>> reconcileStock(
+    Future<Map<String, int>> Function(Map<String, int> currentStock) compute,
+  ) =>
+      _locked(() async {
+        final products = await getAllProducts();
+        final updates = await compute({for (final p in products) p.id: p.stock});
+        if (updates.isEmpty) return const <String>[];
+        final changed = <String>[];
+        final updated = <Product>[];
+        for (final p in products) {
+          final next = updates[p.id];
+          if (next != null && next != p.stock) {
+            changed.add(p.id);
+            updated.add(withStock(p, next));
+          } else {
+            updated.add(p);
+          }
+        }
+        if (changed.isNotEmpty && !await _saveProducts(updated)) {
+          throw const StockOperationException('Failed to save synced stock.');
+        }
+        return changed;
+      });
+
+  /// [product] with `stock` = [stock], keeping the invariant
+  /// `looseStock + Σ packageCount × unitsPerPackage = stock`: the difference
+  /// goes to loose units; when packages alone exceed [stock], whole packages
+  /// are opened (smallest first) and the remainder kept loose.
+  static Product withStock(Product product, int stock) {
+    final target = stock < 0 ? 0 : stock;
+    if (product.packages.isEmpty) {
+      return product.copyWith(stock: target, looseStock: target);
+    }
+    final packages = [for (final pkg in product.packages) pkg.copyWith()];
+    var inPackages = baseUnitsInPackages(packages);
+    if (inPackages > target) {
+      final order = List<int>.generate(packages.length, (i) => i)
+        ..sort((a, b) => packages[a]
+            .unitsPerPackage
+            .compareTo(packages[b].unitsPerPackage));
+      for (final i in order) {
+        while (inPackages > target && packages[i].packageCount > 0) {
+          packages[i] =
+              packages[i].copyWith(packageCount: packages[i].packageCount - 1);
+          inPackages -= packages[i].unitsPerPackage;
+        }
+        if (inPackages <= target) break;
+      }
+    }
+    return product.copyWith(
+      stock: target,
+      looseStock: target - inPackages,
+      packages: packages,
+    );
+  }
 
   // Get all products
   Future<List<Product>> getAllProducts() async {
@@ -201,15 +274,31 @@ class ProductRepository {
 
     if (index == -1) return 0;
 
-    // Update the updatedAt timestamp
-    final updatedProduct = product.copyWith(
-      updatedAt: DateTime.now(),
-    );
+    final previous = products[index];
+    final now = DateTime.now();
+    final updatedProduct = product.copyWith(updatedAt: now);
 
     products[index] = updatedProduct;
     final success = await _saveProducts(products);
     if (success) {
       unawaited(UsageRecorder().recordProductEdited());
+      // Other phones take stock only from movements (StockReconciler), so a
+      // stock typed into the product form is logged as an absolute set.
+      if (previous.stock != updatedProduct.stock) {
+        await _inventoryMovementRepo.addMovement(InventoryMovement(
+          id: _uuid.v4(),
+          productId: updatedProduct.id,
+          productName: updatedProduct.name,
+          delta: updatedProduct.stock - previous.stock,
+          stockBefore: previous.stock,
+          stockAfter: updatedProduct.stock,
+          reason: 'stock_set',
+          note: 'Edited on the product form',
+          unitPrice: updatedProduct.price,
+          unitCost: updatedProduct.costPrice,
+          createdAt: now,
+        ));
+      }
     }
     return success ? 1 : 0;
   });
