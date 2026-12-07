@@ -55,3 +55,6 @@ ui-debug.log
 
 # Cloudflare CLI cache
 .wrangler/
+
+# Built APKs (publish with scripts/publish_release.mjs)
+/dist/
