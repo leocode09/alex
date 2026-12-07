@@ -54,4 +54,43 @@ void main() {
       expect(UserAuthService.phoneKeyFromEmail('250781234567'), isNull);
     });
   });
+
+  group('country-aware normalization', () {
+    test('local numbers use the picked country', () {
+      for (final raw in ['0784712870', '784712870', '078 471 2870']) {
+        expect(UserAuthService.normalizePhone(raw, countryCode: '263'),
+            '263784712870',
+            reason: raw);
+      }
+    });
+
+    test('numbers typed with a country code ignore the picker', () {
+      expect(
+          UserAuthService.normalizePhone('+250 784 712 870',
+              countryCode: '263'),
+          '250784712870');
+      expect(
+          UserAuthService.normalizePhone('+263 0784712870',
+              countryCode: '250'),
+          '263784712870');
+      expect(UserAuthService.normalizePhone('00263784712870',
+          countryCode: '250'), '263784712870');
+    });
+
+    test('login falls back to the Rwanda key older versions created', () {
+      final chosen =
+          UserAuthService.normalizePhone('0784712870', countryCode: '263');
+      expect(UserAuthService.loginFallbackKeys('0784712870', chosen),
+          ['250784712870']);
+      expect(
+          UserAuthService.loginFallbackKeys('0781234567', '250781234567'),
+          isEmpty);
+    });
+
+    test('display groups the number after the country code', () {
+      expect(
+          UserAuthService.displayPhoneKey('263784712870', countryCode: '263'),
+          '+263 784 712 870');
+    });
+  });
 }

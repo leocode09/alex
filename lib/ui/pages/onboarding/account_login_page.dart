@@ -6,7 +6,9 @@ import 'package:package_info_plus/package_info_plus.dart';
 import '../../../models/account_state.dart';
 import '../../../providers/account_provider.dart';
 import '../../design_system/app_theme_extensions.dart';
+import '../../../config/phone_countries.dart';
 import '../../design_system/app_tokens.dart';
+import '../../design_system/widgets/phone_number_field.dart';
 import '../../design_system/widgets/app_page_scaffold.dart';
 import '../../design_system/widgets/app_panel.dart';
 import '../../design_system/widgets/app_section_header.dart';
@@ -25,6 +27,7 @@ class _AccountLoginPageState extends ConsumerState<AccountLoginPage> {
   final _formKey = GlobalKey<FormState>();
   final _phoneController = TextEditingController();
   final _passwordController = TextEditingController();
+  PhoneCountry _country = PhoneCountries.rwanda;
   bool _busy = false;
   bool _obscure = true;
   String? _error;
@@ -34,6 +37,12 @@ class _AccountLoginPageState extends ConsumerState<AccountLoginPage> {
   void initState() {
     super.initState();
     _loadVersion();
+    _loadCountry();
+  }
+
+  Future<void> _loadCountry() async {
+    final country = await PhoneCountries.preferred();
+    if (mounted) setState(() => _country = country);
   }
 
   Future<void> _loadVersion() async {
@@ -66,6 +75,7 @@ class _AccountLoginPageState extends ConsumerState<AccountLoginPage> {
     try {
       final result = await ref.read(accountServiceProvider).loginAccount(
             phone: _phoneController.text,
+            countryCode: _country.dialCode,
             password: _passwordController.text,
           );
       // On success the router redirect takes over once the account
@@ -156,21 +166,13 @@ class _AccountLoginPageState extends ConsumerState<AccountLoginPage> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
-                          TextFormField(
+                          PhoneNumberField(
                             controller: _phoneController,
-                            keyboardType: TextInputType.phone,
-                            textInputAction: TextInputAction.next,
-                            decoration: const InputDecoration(
-                              labelText: 'Phone number',
-                              prefixIcon: Icon(Icons.phone_outlined),
-                            ),
-                            validator: (v) {
-                              final t = v?.trim() ?? '';
-                              if (t.isEmpty) return 'Phone number is required';
-                              if (!RegExp(r'\d').hasMatch(t)) {
-                                return 'Enter a valid phone number';
-                              }
-                              return null;
+                            country: _country,
+                            previewLabel: 'Signs in as',
+                            onCountryChanged: (c) {
+                              setState(() => _country = c);
+                              PhoneCountries.remember(c);
                             },
                           ),
                           const SizedBox(height: AppTokens.space2),

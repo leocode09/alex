@@ -5,6 +5,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
 
 import 'auth_support.dart';
+import '../../config/phone_countries.dart';
 import 'firebase_init.dart';
 import 'firestore_paths.dart';
 
@@ -57,26 +58,69 @@ class UserAuthService {
   /// Emits on login / logout.
   Stream<User?> authStateChanges() => FirebaseAuth.instance.authStateChanges();
 
-  /// Normalizes a raw phone into the digits-only account key:
-  /// digits only; a leading `00` is stripped; a leading `0` becomes `250…`;
-  /// a bare 9-digit number starting with 7 gets `250`; `2500…` drops the
-  /// trunk 0 typed after the country code.
-  static String normalizePhone(String raw) {
+  /// Normalizes a raw phone into the digits-only account key, reading local
+  /// numbers as [countryCode] (the country picked on the sign-in screen):
+  /// digits only; `+`/`00` international numbers are kept as typed; a
+  /// leading `0` or a bare 9-digit number starting with 7 gets
+  /// [countryCode]; `<countryCode>0…` drops the trunk 0 typed after it.
+  static String normalizePhone(
+    String raw, {
+    String countryCode = defaultCountryCode,
+  }) {
+    final international = raw.trimLeft().startsWith('+');
     var digits = raw.replaceAll(RegExp(r'\D'), '');
     if (digits.isEmpty) return '';
     if (digits.startsWith('00')) {
       digits = digits.substring(2);
+    } else if (!international) {
+      if (digits.startsWith('0')) {
+        digits = '$countryCode${digits.substring(1)}';
+      } else if (digits.length == 9 && digits.startsWith('7')) {
+        digits = '$countryCode$digits';
+      }
     }
-    if (digits.startsWith('0')) {
-      digits = '$defaultCountryCode${digits.substring(1)}';
-    }
-    if (digits.length == 9 && digits.startsWith('7')) {
-      digits = '$defaultCountryCode$digits';
-    }
-    if (digits.startsWith('${defaultCountryCode}0')) {
-      digits = '$defaultCountryCode${digits.substring(4)}';
+    // Trunk 0 typed after a country code ("+250 078…"), for any country
+    // offered on the sign-in screen.
+    for (final code in {
+      countryCode,
+      defaultCountryCode,
+      for (final c in PhoneCountries.all) c.dialCode,
+    }) {
+      if (digits.startsWith('${code}0')) {
+        digits = '$code${digits.substring(code.length + 1)}';
+        break;
+      }
     }
     return digits;
+  }
+
+  /// "+263 784 712 870" for a phone key, to show which account a number
+  /// maps to before signing in.
+  static String displayPhoneKey(String phoneKey, {String? countryCode}) {
+    if (phoneKey.isEmpty) return '';
+    final code = countryCode != null && phoneKey.startsWith(countryCode)
+        ? countryCode
+        : null;
+    final rest = code == null ? phoneKey : phoneKey.substring(code.length);
+    final groups = <String>[];
+    for (var i = 0; i < rest.length; i += 3) {
+      groups.add(rest.substring(i, i + 3 > rest.length ? rest.length : i + 3));
+    }
+    return code == null ? '+${groups.join(' ')}' : '+$code ${groups.join(' ')}';
+  }
+
+  /// Other keys a failed login retries, in order: the key older versions
+  /// gave this number (local numbers were always read as Rwandan, so
+  /// accounts made that way keep working whatever country is picked), then
+  /// the pre-1.0.10 normalization.
+  static List<String> loginFallbackKeys(String raw, String chosenKey) {
+    final keys = <String>[];
+    for (final key in [normalizePhone(raw), legacyNormalizePhone(raw)]) {
+      if (key.length >= 9 && key != chosenKey && !keys.contains(key)) {
+        keys.add(key);
+      }
+    }
+    return keys;
   }
 
   /// The normalization used before the current rules (no bare-9-digit or
@@ -109,6 +153,7 @@ class UserAuthService {
     required String phone,
     required String password,
     required String displayName,
+    String countryCode = defaultCountryCode,
   }) async {
     if (!FirebaseInit.available) {
       return AuthAttemptResult.fail(
@@ -117,7 +162,7 @@ class UserAuthService {
       );
     }
     final rawPhone = phone.trim();
-    final phoneKey = normalizePhone(rawPhone);
+    final phoneKey = normalizePhone(rawPhone, countryCode: countryCode);
     final name = displayName.trim();
     if (phoneKey.length < 9) {
       return AuthAttemptResult.fail('Enter a valid phone number.');
@@ -163,31 +208,32 @@ class UserAuthService {
   Future<AuthAttemptResult> login({
     required String phone,
     required String password,
+    String countryCode = defaultCountryCode,
   }) async {
     if (!FirebaseInit.available) {
       return AuthAttemptResult.fail('Cloud is not configured on this device.');
     }
-    final phoneKey = normalizePhone(phone.trim());
+    final phoneKey = normalizePhone(phone.trim(), countryCode: countryCode);
     if (phoneKey.length < 9) {
       return AuthAttemptResult.fail('Enter a valid phone number.');
     }
     if (password.isEmpty) {
       return AuthAttemptResult.fail('Password is required.');
     }
-    final legacyKey = legacyNormalizePhone(phone.trim());
     try {
       return await _signIn(phoneKey, password);
     } on FirebaseAuthException catch (e) {
-      final retryLegacy = legacyKey != phoneKey &&
-          legacyKey.length >= 9 &&
+      final retryable =
           const {'user-not-found', 'invalid-credential', 'wrong-password'}
               .contains(e.code);
-      if (retryLegacy) {
-        try {
-          return await _signIn(legacyKey, password);
-        } on FirebaseAuthException catch (_) {
-          // Report the error for the canonical key below.
-        } catch (_) {}
+      if (retryable) {
+        for (final key in loginFallbackKeys(phone.trim(), phoneKey)) {
+          try {
+            return await _signIn(key, password);
+          } on FirebaseAuthException catch (_) {
+            // Report the error for the chosen country's key below.
+          } catch (_) {}
+        }
       }
       return AuthAttemptResult.fail(_readableError(e));
     } catch (e) {

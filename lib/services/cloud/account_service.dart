@@ -702,10 +702,14 @@ class AccountService {
     required String phone,
     required String password,
     required String displayName,
+    String countryCode = UserAuthService.defaultCountryCode,
   }) async {
     await _ensureStarted();
     final result = await _auth.register(
-        phone: phone, password: password, displayName: displayName);
+        phone: phone,
+        password: password,
+        displayName: displayName,
+        countryCode: countryCode);
     if (result.success) unawaited(IdentityLabel.update(displayName));
     return result;
   }
@@ -714,9 +718,11 @@ class AccountService {
   Future<AuthAttemptResult> loginAccount({
     required String phone,
     required String password,
+    String countryCode = UserAuthService.defaultCountryCode,
   }) async {
     await _ensureStarted();
-    return _auth.login(phone: phone, password: password);
+    return _auth.login(
+        phone: phone, password: password, countryCode: countryCode);
   }
 
   /// Signs out and forgets this device's shop link. The per-uid saved
