@@ -50,7 +50,7 @@ class _CustomerListPageState extends ConsumerState<CustomerListPage> {
         onPressed: () async {
           if (await PinProtection.requirePinIfNeeded(
             context,
-            isRequired: () => PinService().isPinRequiredForAddCustomer(),
+            isRequired: () => PinService().isPinRequired(PinKeys.addCustomer),
             title: 'Add Customer',
             subtitle: 'Enter PIN to add a customer',
           )) {
@@ -97,7 +97,7 @@ class _CustomerListPageState extends ConsumerState<CustomerListPage> {
                           if (await PinProtection.requirePinIfNeeded(
                             context,
                             isRequired: () =>
-                                PinService().isPinRequiredForViewCustomers(),
+                                PinService().isPinRequired(PinKeys.viewCustomers),
                             title: 'Customer Details',
                             subtitle: 'Enter PIN to view customer details',
                           )) {

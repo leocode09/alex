@@ -1,5 +1,6 @@
 import '../models/account_state.dart';
 import '../services/pin_state.dart';
+import '../services/pin_features.dart';
 
 /// Everything the router gate looks at, captured synchronously from
 /// in-memory state (account, license, PIN, session, time tamper).
@@ -12,7 +13,6 @@ class GateSnapshot {
     this.licenseBlocked = false,
     this.reportsEnabled = true,
     this.cloudSyncEnabled = true,
-    this.sessionUnlocked = false,
     this.timeTampered = false,
   });
 
@@ -28,13 +28,11 @@ class GateSnapshot {
   /// `LicensePolicy.isFeatureEnabled(FeatureKey.cloudSync)`.
   final bool cloudSyncEnabled;
 
-  /// The PIN was entered on the login PIN screen this session.
-  final bool sessionUnlocked;
-
   /// A device clock / time-zone change is flagged and not cleared yet.
   final bool timeTampered;
 
-  bool get unlocked => sessionUnlocked || pin.sessionVerified;
+  /// The PIN was entered correctly this session.
+  bool get unlocked => pin.sessionVerified;
   bool get canManagePin => canManagePinFor(account, pin);
   bool get isShopPinReady => isShopPinReadyFor(account, pin);
 
@@ -44,7 +42,6 @@ class GateSnapshot {
     bool? licenseBlocked,
     bool? reportsEnabled,
     bool? cloudSyncEnabled,
-    bool? sessionUnlocked,
     bool? timeTampered,
   }) {
     return GateSnapshot(
@@ -53,7 +50,6 @@ class GateSnapshot {
       licenseBlocked: licenseBlocked ?? this.licenseBlocked,
       reportsEnabled: reportsEnabled ?? this.reportsEnabled,
       cloudSyncEnabled: cloudSyncEnabled ?? this.cloudSyncEnabled,
-      sessionUnlocked: sessionUnlocked ?? this.sessionUnlocked,
       timeTampered: timeTampered ?? this.timeTampered,
     );
   }
@@ -61,7 +57,7 @@ class GateSnapshot {
   @override
   String toString() => 'GateSnapshot($account, $pin, '
       'blocked: $licenseBlocked, reports: $reportsEnabled, '
-      'cloudSync: $cloudSyncEnabled, unlocked: $sessionUnlocked, '
+      'cloudSync: $cloudSyncEnabled, unlocked: $unlocked, '
       'tampered: $timeTampered)';
 }
 
@@ -280,44 +276,16 @@ String? _contentRedirect(GateSnapshot s, String path) {
 // Visibility / policy
 // ---------------------------------------------------------------------------
 
-const List<String> _salesFeatureKeys = [
-  'createSale',
-  'viewSalesHistory',
-  'editReceipt',
-  'deleteReceipt',
-  'applyDiscount',
-  'issueRefund',
-];
+// Each page group hides together: the editor writes the `visible_*` flag
+// of every key in a group (see PinFeatures).
+List<String> _groupKeys(String key) =>
+    PinFeatures.groupOf(key).keys.toList(growable: false);
 
-const List<String> _productFeatureKeys = [
-  'addProduct',
-  'editProduct',
-  'deleteProduct',
-  'viewProductDetails',
-  'scanBarcode',
-  'adjustStock',
-];
-
-const List<String> _categoryFeatureKeys = [
-  'viewCategories',
-  'addCategory',
-  'editCategory',
-  'deleteCategory',
-];
-
-const List<String> _customerFeatureKeys = [
-  'viewCustomers',
-  'addCustomer',
-  'editCustomer',
-  'deleteCustomer',
-];
-
-const List<String> _reportFeatureKeys = [
-  'reports',
-  'viewFinancialReports',
-  'viewInventoryReports',
-  'exportReports',
-];
+final List<String> _salesFeatureKeys = _groupKeys(PinKeys.createSale);
+final List<String> _productFeatureKeys = _groupKeys(PinKeys.addProduct);
+final List<String> _categoryFeatureKeys = _groupKeys(PinKeys.viewCategories);
+final List<String> _customerFeatureKeys = _groupKeys(PinKeys.viewCustomers);
+final List<String> _reportFeatureKeys = _groupKeys(PinKeys.reports);
 
 bool _anyVisible(PinState pin, List<String> keys) =>
     keys.any(pin.isFeatureVisible);
@@ -373,11 +341,9 @@ bool _isHiddenByPreferences(String path, PinState pin) {
   if (_under(path, GatePaths.reports)) {
     return !_anyVisible(pin, _reportFeatureKeys);
   }
-  if (_under(path, GatePaths.settings)) {
-    return !pin.isFeatureVisible('settings');
-  }
+  // Settings is never hidden: it holds Security, Log Out and Updates.
   if (_under(path, '/inventory')) {
-    return !pin.isFeatureVisible('adjustStock');
+    return !_anyVisible(pin, _productFeatureKeys);
   }
   if (_under(path, '/categories')) {
     return !_anyVisible(pin, _categoryFeatureKeys);

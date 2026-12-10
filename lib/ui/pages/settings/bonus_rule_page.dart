@@ -54,6 +54,10 @@ class _BonusRulePageState extends ConsumerState<BonusRulePage> {
   void _hydrate(BonusRule rule) {
     if (_loaded) return;
     _loaded = true;
+    _apply(rule);
+  }
+
+  void _apply(BonusRule rule) {
     _enabled = rule.enabled;
     _thresholdCtrl.text = rule.thresholdAmount.toStringAsFixed(2);
     _bonusCtrl.text = rule.bonusAmount.toStringAsFixed(2);
@@ -94,6 +98,11 @@ class _BonusRulePageState extends ConsumerState<BonusRulePage> {
   Widget build(BuildContext context) {
     final rule = ref.watch(bonusRuleProvider);
     _hydrate(rule);
+    // The stored rule loads after the first frame (and sync can replace
+    // it): show it unless the user already started editing.
+    ref.listen<BonusRule>(bonusRuleProvider, (_, next) {
+      if (!_dirty) setState(() => _apply(next));
+    });
     final extras = context.appExtras;
 
     return AppPageScaffold(

@@ -38,7 +38,7 @@ class ProductDetailsPage extends ConsumerWidget {
             icon: const Icon(Icons.edit_outlined),
             onPressed: () async {
               final pinService = PinService();
-              final requirePin = await pinService.isPinRequiredForEditProduct();
+              final requirePin = await pinService.isPinRequired(PinKeys.editProduct);
 
               if (requirePin) {
                 final verified = await PinProtection.requirePin(context);
@@ -92,7 +92,7 @@ class ProductDetailsPage extends ConsumerWidget {
                 final verified = await PinProtection.requirePinIfNeeded(
                   context,
                   isRequired: () =>
-                      PinService().isPinRequiredForDeleteProduct(),
+                      PinService().isPinRequired(PinKeys.deleteProduct),
                   title: 'Delete Product',
                   subtitle: 'Enter PIN to delete a product',
                 );
@@ -792,7 +792,7 @@ class ProductDetailsPage extends ConsumerWidget {
   ) async {
     final allowed = await PinProtection.requirePinIfNeeded(
       context,
-      isRequired: () => PinService().isPinRequiredForAdjustStock(),
+      isRequired: () => PinService().isPinRequired(PinKeys.adjustStock),
       title: 'Add Stock',
       subtitle: 'Enter PIN to add stock',
     );
@@ -867,7 +867,7 @@ class ProductDetailsPage extends ConsumerWidget {
   ) async {
     final allowed = await PinProtection.requirePinIfNeeded(
       context,
-      isRequired: () => PinService().isPinRequiredForAdjustStock(),
+      isRequired: () => PinService().isPinRequired(PinKeys.adjustStock),
       title: 'Set Stock',
       subtitle: 'Enter PIN to set stock quantity',
     );
@@ -942,7 +942,7 @@ class ProductDetailsPage extends ConsumerWidget {
   ) async {
     final allowed = await PinProtection.requirePinIfNeeded(
       context,
-      isRequired: () => PinService().isPinRequiredForAdjustStock(),
+      isRequired: () => PinService().isPinRequired(PinKeys.adjustStock),
       title: 'Record Variance',
       subtitle: 'Enter PIN to record stock variance',
     );

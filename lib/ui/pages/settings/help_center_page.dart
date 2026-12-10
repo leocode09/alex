@@ -18,51 +18,63 @@ class _Faq {
 
 const List<_Faq> _faqs = [
   _Faq(
-    'How do I create a sale?',
-    'Open the Sales tab, tap any product card to add it to the cart, '
-        'adjust quantities in the Cart tab, then tap Charge to finish.',
+    'How do I make a sale?',
+    'Open the Sales tab and tap products to add them to the cart. Open the '
+        'Cart tab to change quantities, pick a customer or give a discount, '
+        'then tap Pay. Choose Pay Later or enter a part payment when the '
+        'customer pays later; the rest shows as amount due on the customer.',
   ),
   _Faq(
     'How do I add or edit a product?',
-    'Go to Inventory, tap the + button to add a new item, or tap any product '
-        'to edit it. You can also configure multi-pack packages with their own '
-        'price, cost and stock.',
+    'Open Inventory and tap + to add a product, or tap a product to edit '
+        'it. A product can have packages (for example a box of 12) with '
+        'their own price, cost and stock.',
   ),
   _Faq(
-    'Where is stock tracked?',
-    'Stock lives on each product as loose units plus any package boxes. Sales '
-        'automatically decrement the right pool, and you can adjust stock '
-        'manually from the product details screen.',
+    'How is stock counted?',
+    'Each product keeps its stock as loose units plus full packages. Sales '
+        'take stock off automatically. Deliveries, counts and corrections '
+        'are recorded on the Daily Stock Sheet or from the product, and '
+        'every change is kept in the stock history.',
   ),
   _Faq(
-    'How do I share data with another device?',
-    'Use Settings to open LAN Manager for offline Wi-Fi peers, or Cloud Sync '
-        'to mirror data through Firestore. Both use the same backup format and '
-        'can run together.',
+    'How do phones of the same shop share data?',
+    'Every phone signs in with its own phone number and password. Staff '
+        'join the shop with its code and the owner approves them on the '
+        'Team page. Approved phones sync through the cloud whenever they '
+        'are online, and phones on the same Wi-Fi also sync directly over '
+        'LAN, even without internet.',
   ),
   _Faq(
     'I forgot my PIN. What do I do?',
-    'Tap the device-admin icon during PIN entry to contact the owner, or '
-        'clear app data from system settings to reset. Cloud Sync will restore '
-        'your records after a fresh sign-in with the shop code.',
+    'The PIN belongs to the shop and is set by the owner. Staff: ask the '
+        'owner, your phone receives the PIN automatically. Owner: sign in '
+        'on another phone of the shop and change it in Settings → Security '
+        '→ Change PIN; your other phones receive the new PIN.',
   ),
   _Faq(
     'How do I update the app?',
-    'On Android, ALEX checks for updates on launch and downloads newer builds '
-        'in the background. When ready, a green Install banner appears at the '
-        'top of the screen. You can also use Settings → Check for Updates. '
-        'Long-press that tile to change the manifest URL.',
+    'ALEX checks for updates by itself and downloads them in the '
+        'background. When an update is ready, a banner with Install appears '
+        'at the top. You can also tap Settings → Check for Updates.',
   ),
   _Faq(
     'Does ALEX work offline?',
-    'Yes. Sales and inventory are stored locally as JSON. Cloud Sync '
-        'only activates when a network is available and resumes on its own.',
+    'Yes. Products, sales and customers are stored on the phone, so '
+        'selling never needs internet. Changes upload to the cloud when the '
+        'phone is online again.',
   ),
   _Faq(
-    'How do I protect sensitive actions with a PIN?',
-    'Go to Settings → Security → PIN Preferences and toggle which actions '
-        'require a PIN (discounts, deletes, reports, etc.). Admins can also '
-        'force these from the admin panel.',
+    'How do I protect actions with the PIN?',
+    'Owners open Settings → Security → PIN Preferences and choose which '
+        'actions ask for the PIN, such as discounts, deleting receipts or '
+        'opening reports. Staff phones follow the same settings.',
+  ),
+  _Faq(
+    'How do I connect a receipt printer?',
+    'Open Settings → Printer, turn on Bluetooth and pair the printer. '
+        'Print a test receipt to check it, and turn on automatic printing '
+        'if every sale should print.',
   ),
 ];
 

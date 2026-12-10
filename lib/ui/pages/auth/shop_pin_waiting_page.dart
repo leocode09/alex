@@ -7,7 +7,6 @@ import 'package:go_router/go_router.dart';
 
 import '../../../models/account_state.dart';
 import '../../../providers/account_provider.dart';
-import '../../../providers/pin_unlock_provider.dart';
 import '../../../services/pin_service.dart';
 import '../../../services/shop_pin_service.dart';
 import '../../design_system/app_theme_extensions.dart';
@@ -155,7 +154,6 @@ class _ShopPinWaitingPageState extends ConsumerState<ShopPinWaitingPage> {
     await _sub?.cancel();
     _sub = null;
     PinService().clearSessionVerified();
-    ref.read(pinUnlockedProvider.notifier).state = false;
     try {
       await ref
           .read(accountServiceProvider)

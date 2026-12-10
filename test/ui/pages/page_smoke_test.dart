@@ -15,7 +15,7 @@ import 'package:alex/ui/pages/hardware/hardware_setup_page.dart';
 import 'package:alex/ui/pages/inventory/inventory_page.dart';
 import 'package:alex/ui/pages/products/product_catalog_page.dart';
 import 'package:alex/ui/pages/reports/reports_page.dart';
-import 'package:alex/ui/pages/security/time_tamper_page.dart';
+import 'package:alex/ui/pages/security/time_lock_page.dart';
 import 'package:alex/ui/pages/settings/bonus_rule_page.dart';
 import 'package:alex/ui/pages/settings/help_center_page.dart';
 import 'package:alex/ui/pages/settings/settings_page.dart';
@@ -44,7 +44,7 @@ void main() {
     'PIN entry': () => const PinEntryPage(),
     'PIN setup': () => const PinSetupPage(),
     'PIN preferences': () => const PinPreferencesPage(),
-    'Time tamper': () => const TimeTamperPage(),
+    'Time tamper': () => const TimeLockPage(hasPin: true),
   };
 
   const owner = AccountState(

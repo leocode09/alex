@@ -30,7 +30,7 @@ class _CategoryManagementPageState
         onPressed: () async {
           if (await PinProtection.requirePinIfNeeded(
             context,
-            isRequired: () => PinService().isPinRequiredForAddCategory(),
+            isRequired: () => PinService().isPinRequired(PinKeys.addCategory),
             title: 'Add Category',
             subtitle: 'Enter PIN to add a category',
           )) {
@@ -86,7 +86,7 @@ class _CategoryManagementPageState
                       final allowed = await PinProtection.requirePinIfNeeded(
                         context,
                         isRequired: () =>
-                            PinService().isPinRequiredForEditCategory(),
+                            PinService().isPinRequired(PinKeys.editCategory),
                         title: 'Edit Category',
                         subtitle: 'Enter PIN to edit a category',
                       );
@@ -97,7 +97,7 @@ class _CategoryManagementPageState
                       final allowed = await PinProtection.requirePinIfNeeded(
                         context,
                         isRequired: () =>
-                            PinService().isPinRequiredForDeleteCategory(),
+                            PinService().isPinRequired(PinKeys.deleteCategory),
                         title: 'Delete Category',
                         subtitle: 'Enter PIN to delete a category',
                       );

@@ -73,8 +73,8 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
     // Check if PIN is required for this action
     final pinService = PinService();
     final requirePin = isEditing
-        ? await pinService.isPinRequiredForEditProduct()
-        : await pinService.isPinRequiredForAddProduct();
+        ? await pinService.isPinRequired(PinKeys.editProduct)
+        : await pinService.isPinRequired(PinKeys.addProduct);
 
     if (requirePin) {
       final pinValid = await PinProtection.requirePin(
@@ -402,7 +402,7 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
                   final allowed = await PinProtection.requirePinIfNeeded(
                     context,
                     isRequired: () =>
-                        PinService().isPinRequiredForScanBarcode(),
+                        PinService().isPinRequired(PinKeys.scanBarcode),
                     title: 'Scan Barcode',
                     subtitle: 'Enter PIN to scan barcode',
                   );

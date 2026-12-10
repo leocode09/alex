@@ -476,7 +476,7 @@ class _SalesPageState extends ConsumerState<SalesPage>
   Future<void> _showEditPriceDialog(BuildContext context, int index) async {
     final allowed = await PinProtection.requirePinIfNeeded(
       context,
-      isRequired: () => PinService().isPinRequiredForApplyDiscount(),
+      isRequired: () => PinService().isPinRequired(PinKeys.applyDiscount),
       title: 'Adjust Price',
       subtitle: 'Enter PIN to adjust item price',
     );
@@ -634,7 +634,7 @@ class _SalesPageState extends ConsumerState<SalesPage>
     if (_creditApplied > 0) {
       final allowed = await PinProtection.requirePinIfNeeded(
         context,
-        isRequired: () => PinService().isPinRequiredForApplyDiscount(),
+        isRequired: () => PinService().isPinRequired(PinKeys.applyDiscount),
         title: 'Apply Credit',
         subtitle: 'Enter PIN to apply customer credit',
       );
@@ -646,7 +646,7 @@ class _SalesPageState extends ConsumerState<SalesPage>
     if (isEditingMode) {
       final allowed = await PinProtection.requirePinIfNeeded(
         context,
-        isRequired: () => PinService().isPinRequiredForEditReceipt(),
+        isRequired: () => PinService().isPinRequired(PinKeys.editReceipt),
         title: 'Edit Receipt',
         subtitle: 'Enter PIN to update receipt',
       );
@@ -656,7 +656,7 @@ class _SalesPageState extends ConsumerState<SalesPage>
     } else {
       final allowed = await PinProtection.requirePinIfNeeded(
         context,
-        isRequired: () => PinService().isPinRequiredForCreateSale(),
+        isRequired: () => PinService().isPinRequired(PinKeys.createSale),
         title: 'Create Sale',
         subtitle: 'Enter PIN to create a sale',
       );
@@ -1562,7 +1562,7 @@ class _SalesPageState extends ConsumerState<SalesPage>
                                     await PinProtection.requirePinIfNeeded(
                                   context,
                                   isRequired: () =>
-                                      PinService().isPinRequiredForAddProduct(),
+                                      PinService().isPinRequired(PinKeys.addProduct),
                                   title: 'Add Product',
                                   subtitle: 'Enter PIN to add a product',
                                 );
@@ -2031,7 +2031,7 @@ class _SalesPageState extends ConsumerState<SalesPage>
     try {
       final allowed = await PinProtection.requirePinIfNeeded(
         context,
-        isRequired: () => PinService().isPinRequiredForViewSalesHistory(),
+        isRequired: () => PinService().isPinRequired(PinKeys.viewSalesHistory),
         title: 'Sales History',
         subtitle: 'Enter PIN to view receipts',
       );

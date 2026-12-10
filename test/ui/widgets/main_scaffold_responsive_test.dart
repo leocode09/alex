@@ -4,7 +4,6 @@ import 'package:alex/models/license_policy.dart';
 import 'package:alex/providers/license_provider.dart';
 import 'package:alex/routing/gate.dart';
 import 'package:alex/services/pin_service.dart';
-import 'package:alex/services/pin_state.dart';
 import 'package:alex/ui/themes/app_theme.dart';
 import 'package:alex/ui/widgets/main_scaffold.dart';
 import 'package:flutter/material.dart';
@@ -94,18 +93,23 @@ void main() {
 
   testWidgets('hidden tabs never show, not even on the first frame',
       (tester) async {
-    await loadPin(hidden: {'settings': true});
+    await loadPin(hidden: {'reports': true, 'viewFinancialReports': true, 'viewInventoryReports': true});
     await pump(tester);
     // No pumpAndSettle: the first frame already reflects the preferences.
-    expect(labels(tester), ['Sales', 'Inventory', 'Reports']);
+    expect(labels(tester), ['Sales', 'Inventory', 'More']);
   });
 
   testWidgets('drops the bar when only one tab is left', (tester) async {
-    // Inventory and More hidden by preferences, Reports off by policy:
-    // only Sales remains, and a one-item NavigationBar would assert.
+    // Sales and Inventory hidden by preferences, Reports off by policy:
+    // only More remains (it can never be hidden), and a one-item
+    // NavigationBar would assert.
     await loadPin(hidden: {
-      'settings': true,
       for (final key in [
+        'createSale',
+        'viewSalesHistory',
+        'editReceipt',
+        'deleteReceipt',
+        'applyDiscount',
         'addProduct',
         'editProduct',
         'deleteProduct',
@@ -132,8 +136,8 @@ void main() {
 
   testWidgets('highlights nothing when the current tab is hidden',
       (tester) async {
-    await loadPin(hidden: {'settings': true});
-    await pump(tester, size: const Size(900, 900), tab: ShellTab.more);
+    await loadPin(hidden: {'reports': true, 'viewFinancialReports': true, 'viewInventoryReports': true});
+    await pump(tester, size: const Size(900, 900), tab: ShellTab.reports);
     final rail = tester.widget<NavigationRail>(find.byType(NavigationRail));
     expect(rail.selectedIndex, isNull);
   });

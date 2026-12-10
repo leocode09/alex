@@ -79,7 +79,7 @@ class _CustomerManagementPageState
           onPressed: () async {
             if (await PinProtection.requirePinIfNeeded(
               context,
-              isRequired: () => PinService().isPinRequiredForAddCustomer(),
+              isRequired: () => PinService().isPinRequired(PinKeys.addCustomer),
               title: 'Add Customer',
               subtitle: 'Enter PIN to add a customer',
             )) {
@@ -279,7 +279,7 @@ class _CustomerManagementPageState
       BuildContext context, Customer customer) async {
     final allowed = await PinProtection.requirePinIfNeeded(
       context,
-      isRequired: () => PinService().isPinRequiredForViewCustomers(),
+      isRequired: () => PinService().isPinRequired(PinKeys.viewCustomers),
       title: 'Customer Details',
       subtitle: 'Enter PIN to view customer details',
     );
@@ -291,7 +291,7 @@ class _CustomerManagementPageState
       BuildContext context, CustomerSummary summary) async {
     final allowed = await PinProtection.requirePinIfNeeded(
       context,
-      isRequired: () => PinService().isPinRequiredForEditCustomer(),
+      isRequired: () => PinService().isPinRequired(PinKeys.editCustomer),
       title: 'Record Payment',
       subtitle: 'Enter PIN to record customer payment',
     );

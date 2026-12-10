@@ -260,7 +260,7 @@ class _ReceiptsTabState extends ConsumerState<ReceiptsTab> {
                         final allowed = await PinProtection.requirePinIfNeeded(
                           context,
                           isRequired: () =>
-                              PinService().isPinRequiredForViewSalesHistory(),
+                              PinService().isPinRequired(PinKeys.viewSalesHistory),
                           title: 'Sales History',
                           subtitle: 'Enter PIN to view receipt',
                         );
@@ -492,7 +492,7 @@ class _ReceiptsTabState extends ConsumerState<ReceiptsTab> {
   Future<void> _collectCustomerPayment() async {
     final allowed = await PinProtection.requirePinIfNeeded(
       context,
-      isRequired: () => PinService().isPinRequiredForEditCustomer(),
+      isRequired: () => PinService().isPinRequired(PinKeys.editCustomer),
       title: 'Receive Payment',
       subtitle: 'Enter PIN to record customer payment',
     );
@@ -524,7 +524,7 @@ class _ReceiptsTabState extends ConsumerState<ReceiptsTab> {
     if (customerId == null) return;
     final allowed = await PinProtection.requirePinIfNeeded(
       context,
-      isRequired: () => PinService().isPinRequiredForEditCustomer(),
+      isRequired: () => PinService().isPinRequired(PinKeys.editCustomer),
       title: 'Receive Payment',
       subtitle: 'Enter PIN to record customer payment',
     );

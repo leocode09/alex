@@ -5,7 +5,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../../providers/account_provider.dart';
-import '../../../providers/pin_unlock_provider.dart';
 import '../../../services/pin_service.dart';
 import '../../design_system/app_theme_extensions.dart';
 import '../../design_system/app_tokens.dart';
@@ -46,7 +45,6 @@ class _SplashPageState extends ConsumerState<SplashPage> {
   Future<void> _logOut() async {
     setState(() => _loggingOut = true);
     PinService().clearSessionVerified();
-    ref.read(pinUnlockedProvider.notifier).state = false;
     try {
       await ref
           .read(accountServiceProvider)

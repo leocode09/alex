@@ -2,10 +2,9 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
-import 'package:package_info_plus/package_info_plus.dart';
 import '../../../models/account_state.dart';
-import '../../../providers/language_provider.dart';
-import '../../../providers/pin_unlock_provider.dart';
+import '../../../providers/app_info_provider.dart';
+import '../../../providers/license_provider.dart';
 import '../../../providers/theme_mode_provider.dart';
 import '../../../services/update_service.dart';
 import '../../../services/local_data_wiper.dart';
@@ -16,6 +15,10 @@ import '../../../services/cloud/firestore_paths.dart';
 import '../../../services/cloud/user_auth_service.dart';
 import 'change_password_dialog.dart';
 import '../../../services/pin_service.dart';
+import '../../../services/pin_state.dart';
+import '../../../models/license_policy.dart';
+import '../../../routing/gate.dart';
+import '../../design_system/app_tokens.dart';
 import '../../design_system/app_theme_extensions.dart';
 import '../../design_system/widgets/app_page_scaffold.dart';
 import '../../design_system/widgets/app_panel.dart';
@@ -26,22 +29,28 @@ class SettingsPage extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final themeMode = ref.watch(themeModeProvider);
-    final language = ref.watch(languageProvider);
     final account = ref.watch(currentAccountStateProvider);
-    return FutureBuilder<Map<String, bool>>(
-      future: PinService().getPinPreferences(),
-      builder: (context, snapshot) {
-        final prefs = snapshot.data ?? const <String, bool>{};
-        bool isVisible(String key) =>
-            prefs[PinService.visiblePreferenceKey(key)] ?? true;
+    final policy = ref.watch(currentLicensePolicyProvider);
+    final packageInfo = ref.watch(packageInfoProvider).valueOrNull;
+    // In-memory PIN state: no future in build, so hidden tiles never
+    // flash in on the first frame.
+    return ValueListenableBuilder<PinState>(
+      valueListenable: PinService().state,
+      builder: (context, pin, _) {
+        bool available(String path) => isRouteAvailable(
+              path,
+              pin,
+              reportsEnabled: policy.isFeatureEnabled(FeatureKey.reports),
+              cloudSyncEnabled: policy.isFeatureEnabled(FeatureKey.cloudSync),
+            );
 
         return AppPageScaffold(
           title: 'Settings',
           child: ListView(
-            padding: const EdgeInsets.all(16),
+            padding: const EdgeInsets.all(AppTokens.space3),
             children: [
               _buildSectionHeader(context, 'General'),
-              if (isVisible('hardwareSetup'))
+              if (available('/hardware'))
                 _buildSettingTile(
                   context,
                   'Hardware Setup',
@@ -51,7 +60,7 @@ class SettingsPage extends ConsumerWidget {
                     if (await PinProtection.requirePinIfNeeded(
                       context,
                       isRequired: () =>
-                          PinService().isPinRequiredForHardwareSetup(),
+                          PinService().isPinRequired(PinKeys.hardwareSetup),
                       title: 'Hardware Setup',
                       subtitle: 'Enter PIN to configure hardware',
                     )) {
@@ -62,7 +71,7 @@ class SettingsPage extends ConsumerWidget {
                     }
                   },
                 ),
-              if (isVisible('dataSync'))
+              if (available('/lan'))
                 _buildSettingTile(
                   context,
                   'LAN Manager',
@@ -71,7 +80,7 @@ class SettingsPage extends ConsumerWidget {
                   onTap: () async {
                     if (await PinProtection.requirePinIfNeeded(
                       context,
-                      isRequired: () => PinService().isPinRequiredForDataSync(),
+                      isRequired: () => PinService().isPinRequired(PinKeys.dataSync),
                       title: 'LAN Manager',
                       subtitle: 'Enter PIN to manage LAN',
                     )) {
@@ -82,7 +91,7 @@ class SettingsPage extends ConsumerWidget {
                     }
                   },
                 ),
-              if (isVisible('dataSync'))
+              if (available('/cloud-sync'))
                 _buildSettingTile(
                   context,
                   'Cloud Sync',
@@ -91,7 +100,7 @@ class SettingsPage extends ConsumerWidget {
                   onTap: () async {
                     if (await PinProtection.requirePinIfNeeded(
                       context,
-                      isRequired: () => PinService().isPinRequiredForDataSync(),
+                      isRequired: () => PinService().isPinRequired(PinKeys.dataSync),
                       title: 'Cloud Sync',
                       subtitle: 'Enter PIN to manage cloud sync',
                     )) {
@@ -112,7 +121,7 @@ class SettingsPage extends ConsumerWidget {
                     if (await PinProtection.requirePinIfNeeded(
                       context,
                       isRequired: () =>
-                          PinService().isPinRequiredForReceiptSettings(),
+                          PinService().isPinRequired(PinKeys.rewardsSettings),
                       title: 'Customer Rewards',
                       subtitle: 'Enter PIN to update rewards settings',
                     )) {
@@ -147,6 +156,7 @@ class SettingsPage extends ConsumerWidget {
                     ),
                   ),
                 ),
+              if (available('/customers'))
               _buildSettingTile(
                 context,
                 'Customer Management',
@@ -156,7 +166,7 @@ class SettingsPage extends ConsumerWidget {
                   if (await PinProtection.requirePinIfNeeded(
                     context,
                     isRequired: () =>
-                        PinService().isPinRequiredForViewCustomers(),
+                        PinService().isPinRequired(PinKeys.viewCustomers),
                     title: 'Customer Management',
                     subtitle: 'Enter PIN to view customer management',
                   )) {
@@ -167,7 +177,7 @@ class SettingsPage extends ConsumerWidget {
                   }
                 },
               ),
-              const SizedBox(height: 24),
+              const SizedBox(height: AppTokens.space4),
               _buildSectionHeader(context, 'Account & Security'),
               if (account.isAwaitingOwnerApproval)
                 _buildSettingTile(
@@ -178,42 +188,29 @@ class SettingsPage extends ConsumerWidget {
                   Icons.hourglass_top,
                   onTap: () => context.go('/pending-approval'),
                 ),
-              _buildSettingTile(
-                context,
-                'Team',
-                'Approve staff join requests for this business',
-                Icons.groups_outlined,
-                onTap: () => context.push('/team'),
-                badge: (account.isOwner &&
-                        account.shopId != null &&
-                        account.shopId!.isNotEmpty)
-                    ? _PendingStaffBadge(shopId: account.shopId!)
-                    : null,
-              ),
-              if (account.isStaff ||
-                  isVisible('settings') ||
-                  isVisible('changePin'))
+              // Only an approved owner has a team to manage.
+              if (account.isOwner && account.hasShopApproval)
                 _buildSettingTile(
+                  context,
+                  'Team',
+                  'Approve staff join requests for this business',
+                  Icons.groups_outlined,
+                  onTap: () => context.push('/team'),
+                  badge: account.shopId != null && account.shopId!.isNotEmpty
+                      ? _PendingStaffBadge(shopId: account.shopId!)
+                      : null,
+                ),
+              _buildSettingTile(
                   context,
                   'Security',
                   account.isStaff
                       ? 'Your password. The PIN is set by your shop owner'
                       : 'PIN and passwords',
                   Icons.lock_outline,
-                  // Staff used to get an inert panel here: tapping it did
-                  // nothing. They now get their own (smaller) options.
-                  onTap: () => _showSecurityOptions(context, account),
+                  onTap: () => _showSecurityOptions(context, account, pin),
                 ),
-              const SizedBox(height: 24),
+              const SizedBox(height: AppTokens.space4),
               _buildSectionHeader(context, 'App Preferences'),
-              _buildSettingTile(
-                context,
-                'Language',
-                '${language.flag}  ${language.label}'
-                    '${language.comingSoon ? ' · coming soon' : ''}',
-                Icons.language,
-                onTap: () => _showLanguageOptions(context, ref, language),
-              ),
               _buildSettingTile(
                 context,
                 'Theme',
@@ -221,7 +218,7 @@ class SettingsPage extends ConsumerWidget {
                 Icons.brightness_6_outlined,
                 onTap: () => _showThemeOptions(context, ref, themeMode),
               ),
-              const SizedBox(height: 24),
+              const SizedBox(height: AppTokens.space4),
               _buildSectionHeader(context, 'Support'),
               _buildSettingTile(
                 context,
@@ -245,48 +242,39 @@ class SettingsPage extends ConsumerWidget {
                 onTap: () => _checkForUpdates(context),
                 onLongPress: () => _editManifestUrl(context),
               ),
-              FutureBuilder<PackageInfo>(
-                future: _loadPackageInfo(),
-                builder: (context, infoSnapshot) {
-                  final version = infoSnapshot.data?.version ?? '1.0.1';
-                  final build = infoSnapshot.data?.buildNumber ?? '';
-                  final subtitle = build.isEmpty
-                      ? 'Version $version'
-                      : 'Version $version ($build)';
-                  return _buildSettingTile(
-                    context,
-                    'About',
-                    subtitle,
-                    Icons.info_outline,
-                    onTap: () => context.push('/about'),
-                    // Long-press is the hidden entry point to the admin
-                    // panel. Only accounts listed in /admins can actually
-                    // sign in on the login page that opens.
-                    onLongPress: () => context.push('/admin-login'),
-                  );
-                },
+              _buildSettingTile(
+                context,
+                'About',
+                versionLabel(packageInfo),
+                Icons.info_outline,
+                onTap: () => context.push('/about'),
+                // Long-press is the hidden entry point to the admin
+                // panel. Only accounts listed in /admins can actually
+                // sign in on the login page that opens.
+                onLongPress: () => context.push('/admin-login'),
               ),
-              const SizedBox(height: 24),
+              const SizedBox(height: AppTokens.space4),
               _buildSectionHeader(context, 'Data Management'),
-              if (isVisible('clearAllData'))
-                _buildSettingTile(
+              _buildSettingTile(
                   context,
                   'Clear All Data',
                   'Remove all products, sales, and settings',
                   Icons.delete_sweep_outlined,
                   onTap: () => _showClearDataDialog(context),
                 ),
-              const SizedBox(height: 32),
-              OutlinedButton(
-                onPressed: () => _logOut(context, ref),
-                style: OutlinedButton.styleFrom(
-                  foregroundColor: Colors.red,
-                  side: const BorderSide(color: Colors.red),
-                  padding: const EdgeInsets.symmetric(vertical: 16),
+              // A local-only install (no cloud) has no account to leave.
+              if (!account.firebaseUnavailable) ...[
+                const SizedBox(height: AppTokens.space5),
+                OutlinedButton(
+                  onPressed: () => _logOut(context, ref),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: context.appExtras.danger,
+                    side: BorderSide(color: context.appExtras.danger),
+                  ),
+                  child: const Text('Log Out'),
                 ),
-                child: const Text('Log Out'),
-              ),
-              const SizedBox(height: 32),
+              ],
+              const SizedBox(height: AppTokens.space5),
             ],
           ),
         );
@@ -318,14 +306,13 @@ class SettingsPage extends ConsumerWidget {
     );
     if (confirmed != true) return;
 
-    PinService().clearSessionVerified();
-    ref.read(pinUnlockedProvider.notifier).state = false;
+    // The gate clears the PIN session and opens the login page when the
+    // account signs out.
+    final messenger = ScaffoldMessenger.of(context);
     final result = await ref.read(accountServiceProvider).logoutAccount();
-    if (!context.mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(result.message)),
-    );
-    context.go('/account-login');
+    if (!result.success) {
+      messenger.showSnackBar(SnackBar(content: Text(result.message)));
+    }
   }
 
   Widget _buildSectionHeader(BuildContext context, String title) {
@@ -406,116 +393,6 @@ class SettingsPage extends ConsumerWidget {
     }
   }
 
-  Future<PackageInfo> _loadPackageInfo() async {
-    try {
-      return await PackageInfo.fromPlatform();
-    } catch (_) {
-      return PackageInfo(
-        appName: 'ALEX',
-        packageName: '',
-        version: '1.0.1',
-        buildNumber: '',
-      );
-    }
-  }
-
-  void _showLanguageOptions(
-    BuildContext context,
-    WidgetRef ref,
-    AppLanguage currentLanguage,
-  ) {
-    final textTheme = Theme.of(context).textTheme;
-    final extras = context.appExtras;
-    showModalBottomSheet<void>(
-      context: context,
-      showDragHandle: true,
-      builder: (sheetContext) {
-        return SafeArea(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              ListTile(
-                title: Text(
-                  'Language',
-                  style: textTheme.titleMedium?.copyWith(
-                    fontWeight: FontWeight.w800,
-                  ),
-                ),
-                subtitle: Text(
-                  'More translations are on the way. Your pick is saved '
-                  'and applied automatically when each language ships.',
-                  style: textTheme.bodySmall?.copyWith(color: extras.muted),
-                ),
-              ),
-              const Divider(height: 1),
-              Flexible(
-                child: ListView(
-                  shrinkWrap: true,
-                  children: [
-                    for (final option in AppLanguage.values)
-                      _buildLanguageOption(
-                        sheetContext: sheetContext,
-                        ref: ref,
-                        option: option,
-                        current: currentLanguage,
-                      ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-        );
-      },
-    );
-  }
-
-  Widget _buildLanguageOption({
-    required BuildContext sheetContext,
-    required WidgetRef ref,
-    required AppLanguage option,
-    required AppLanguage current,
-  }) {
-    final selected = option == current;
-    final primary = Theme.of(sheetContext).colorScheme.primary;
-    final extras = sheetContext.appExtras;
-    return ListTile(
-      leading: Text(
-        option.flag,
-        style: const TextStyle(fontSize: 20),
-      ),
-      title: Text(
-        option.label,
-        style: TextStyle(
-          fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-        ),
-      ),
-      subtitle: option.comingSoon
-          ? Text(
-              'Translation coming soon',
-              style: TextStyle(color: extras.muted, fontSize: 12),
-            )
-          : null,
-      trailing: selected ? Icon(Icons.check, color: primary) : null,
-      onTap: () async {
-        await ref.read(languageProvider.notifier).setLanguage(option);
-        if (!sheetContext.mounted) {
-          return;
-        }
-        Navigator.pop(sheetContext);
-        if (option.comingSoon) {
-          ScaffoldMessenger.of(sheetContext).showSnackBar(
-            SnackBar(
-              content: Text(
-                '${option.label} is coming soon — the app will keep using '
-                'English until then.',
-              ),
-            ),
-          );
-        }
-      },
-    );
-  }
-
   void _showThemeOptions(
     BuildContext context,
     WidgetRef ref,
@@ -590,7 +467,7 @@ class SettingsPage extends ConsumerWidget {
   void _showClearDataDialog(BuildContext context) {
     PinProtection.requirePinIfNeeded(
       context,
-      isRequired: () => PinService().isPinRequiredForClearAllData(),
+      isRequired: () => PinService().isPinRequired(PinKeys.clearAllData),
       title: 'Clear All Data',
       subtitle: 'Enter PIN to clear all data',
     ).then((verified) async {
@@ -727,7 +604,11 @@ class SettingsPage extends ConsumerWidget {
     });
   }
 
-  void _showSecurityOptions(BuildContext context, AccountState account) {
+  void _showSecurityOptions(
+    BuildContext context,
+    AccountState account,
+    PinState pin,
+  ) {
     final parentContext = context;
     final canChangePassword = UserAuthService().isSignedIn;
     showModalBottomSheet(
@@ -748,7 +629,7 @@ class SettingsPage extends ConsumerWidget {
                     showChangePasswordDialog(parentContext);
                   },
                 ),
-              if (account.isStaff)
+              if (!canManagePinFor(account, pin))
                 const ListTile(
                   leading: Icon(Icons.info_outline),
                   title: Text('Shop PIN and team'),
@@ -789,7 +670,7 @@ class SettingsPage extends ConsumerWidget {
           Navigator.pop(sheetContext);
           final verified = await PinProtection.requirePinIfNeeded(
             parentContext,
-            isRequired: () => PinService().isPinRequiredForChangePin(),
+            isRequired: () => PinService().isPinRequired(PinKeys.changePin),
             title: 'Change PIN',
             subtitle: 'Enter current PIN to change PIN',
           );

@@ -75,7 +75,7 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
     if (_unlocked) return true;
     final allowed = await PinProtection.requirePinIfNeeded(
       context,
-      isRequired: () => PinService().isPinRequiredForAdjustStock(),
+      isRequired: () => PinService().isPinRequired(PinKeys.adjustStock),
       title: 'Stock Sheet',
       subtitle: 'Enter PIN to record counts and deliveries',
     );

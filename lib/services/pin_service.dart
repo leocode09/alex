@@ -9,9 +9,11 @@ import '../models/license_policy.dart';
 import 'admin/license_service.dart';
 import 'cloud/account_service.dart';
 import 'cloud/firebase_init.dart';
+import 'pin_features.dart';
 import 'pin_state.dart';
 import 'shop_pin_service.dart';
 
+export 'pin_features.dart';
 export 'pin_state.dart' show PinState;
 
 /// Local PIN storage + the owner→staff shop PIN hand-off.
@@ -39,90 +41,20 @@ class PinService {
   /// PIN wins over the cloud copy (and is re-published on refresh).
   static const String _publishPendingKey = 'pin_publish_pending_shop';
 
-  /// Bumped whenever the stored PIN or its preferences change so UI that
-  /// shows preference-derived state (e.g. the nav bar) can refresh.
-  static final ValueNotifier<int> preferencesRevision = ValueNotifier<int>(0);
+  // Wrong-PIN lockout, persisted so a restart does not reset it.
+  static const String _failedCountKey = 'pin_failed_count';
+  static const String _lockedUntilKey = 'pin_locked_until_ms';
+
+  /// Wrong PINs allowed before the first wait.
+  static const int freeAttempts = 5;
 
   /// Successful shop-PIN refreshes are not repeated within this window
   /// unless forced (app resumes are frequent; each refresh is a read).
   static const Duration _refreshMinInterval = Duration(minutes: 5);
 
-  /// Mapping from a PIN preference key to the [FeatureKey] the super
-  /// admin can force behind a PIN. A missing entry means the admin
-  /// cannot force PIN for that action; the local preference is used.
-  static const Map<String, FeatureKey> _pinKeyToFeature = {
-    // Sales
-    'createSale': FeatureKey.sales,
-    'viewSalesHistory': FeatureKey.sales,
-    'editReceipt': FeatureKey.sales,
-    'deleteReceipt': FeatureKey.sales,
-    'applyDiscount': FeatureKey.sales,
-    'issueRefund': FeatureKey.sales,
-    // Products / inventory
-    'addProduct': FeatureKey.inventoryEdit,
-    'editProduct': FeatureKey.inventoryEdit,
-    'deleteProduct': FeatureKey.inventoryEdit,
-    'viewProductDetails': FeatureKey.inventoryEdit,
-    'adjustStock': FeatureKey.inventoryEdit,
-    'scanBarcode': FeatureKey.inventoryEdit,
-    // Reports
-    'reports': FeatureKey.reports,
-    'viewFinancialReports': FeatureKey.reports,
-    'viewInventoryReports': FeatureKey.reports,
-    'exportReports': FeatureKey.reports,
-    // Sync
-    'dataSync': FeatureKey.cloudSync,
-  };
-
   /// Features an admin's "Force PIN" flag actually affects: those with at
   /// least one PIN-guarded action.
-  static Set<FeatureKey> get forceableFeatures =>
-      _pinKeyToFeature.values.toSet();
-
-  static const Map<String, bool> _defaultRequirements = {
-    'login': true,
-    'settings': false,
-    'addProduct': false,
-    'editProduct': false,
-    'deleteProduct': false,
-    'viewProductDetails': false,
-    'scanBarcode': false,
-    'adjustStock': false,
-    'createSale': false,
-    'viewSalesHistory': false,
-    'editReceipt': false,
-    'deleteReceipt': false,
-    'applyDiscount': false,
-    'issueRefund': false,
-    'addCategory': false,
-    'editCategory': false,
-    'deleteCategory': false,
-    'viewCategories': false,
-    'viewCustomers': false,
-    'addCustomer': false,
-    'editCustomer': false,
-    'deleteCustomer': false,
-    'viewEmployees': false,
-    'addEmployee': false,
-    'editEmployee': false,
-    'deleteEmployee': false,
-    'viewStores': false,
-    'addStore': false,
-    'editStore': false,
-    'deleteStore': false,
-    'reports': false,
-    'viewFinancialReports': false,
-    'viewInventoryReports': false,
-    'exportReports': false,
-    'hardwareSetup': false,
-    'dataSync': false,
-    'clearAllData': true,
-    'managePromotions': false,
-    'viewNotifications': false,
-    'taxSettings': false,
-    'receiptSettings': false,
-    'changePin': true,
-  };
+  static Set<FeatureKey> get forceableFeatures => PinFeatures.forceable;
 
   final ValueNotifier<PinState> _state = ValueNotifier(PinState.initial);
   String? _pin;
@@ -168,6 +100,11 @@ class PinService {
       final validPin = storedPin != null && storedPin.length == 4;
       _pin = validPin ? storedPin : null;
       _publishPendingShopId = prefs.getString(_publishPendingKey);
+      _failedAttempts = prefs.getInt(_failedCountKey) ?? 0;
+      final lockedMs = prefs.getInt(_lockedUntilKey);
+      _lockedUntil = lockedMs == null
+          ? null
+          : DateTime.fromMillisecondsSinceEpoch(lockedMs);
       final shopId = prefs.getString(_pinShopIdKey);
       _state.value = PinState(
         loaded: true,
@@ -206,11 +143,6 @@ class PinService {
     return current.isPinSet ? _pin : null;
   }
 
-  Future<bool> usesShopOwnerPin() async {
-    await load();
-    return current.usesShopOwnerPin;
-  }
-
   /// True when this device may create or edit the shop PIN locally.
   /// Staff always inherit the owner-published shop PIN.
   Future<bool> canManagePinSettings() async {
@@ -218,19 +150,82 @@ class PinService {
     return canManagePinFor(_account, current);
   }
 
-  bool isSessionVerified() => current.sessionVerified;
-
   void clearSessionVerified() {
     _setState(current.copyWith(sessionVerified: false));
   }
 
+  /// Checks [pin]. Wrong PINs count towards a lockout: after
+  /// [freeAttempts] failures each further one makes the keypad wait
+  /// (30 s, then 1, 5 and 15 min), persisted across restarts. While
+  /// locked, every attempt fails without being checked.
   Future<bool> verifyPin(String pin) async {
     await load();
+    if (lockedFor() > Duration.zero) return false;
     final isValid = current.isPinSet && _pin != null && _pin == pin;
     if (isValid) {
       _setState(current.copyWith(sessionVerified: true));
+      if (_failedAttempts != 0 || _lockedUntil != null) {
+        _failedAttempts = 0;
+        _lockedUntil = null;
+        await _saveLockout();
+      }
+    } else {
+      _failedAttempts++;
+      final wait = lockoutAfter(_failedAttempts);
+      _lockedUntil = wait == Duration.zero ? null : _now().add(wait);
+      await _saveLockout();
     }
     return isValid;
+  }
+
+  int _failedAttempts = 0;
+  DateTime? _lockedUntil;
+
+  /// Clock used by the lockout (tests replace it).
+  @visibleForTesting
+  DateTime Function() debugNow = DateTime.now;
+  DateTime _now() => debugNow();
+
+  /// How long the keypad must wait after [failures] wrong PINs in a row.
+  static Duration lockoutAfter(int failures) {
+    final extra = failures - freeAttempts;
+    if (extra < 0) return Duration.zero;
+    const steps = [
+      Duration(seconds: 30),
+      Duration(minutes: 1),
+      Duration(minutes: 5),
+    ];
+    return extra < steps.length ? steps[extra] : const Duration(minutes: 15);
+  }
+
+  /// Time left before another PIN may be tried (zero when not locked).
+  Duration lockedFor() {
+    final until = _lockedUntil;
+    if (until == null) return Duration.zero;
+    final left = until.difference(_now());
+    // A clock moved far back must not lock the keypad for hours.
+    final cap = lockoutAfter(_failedAttempts);
+    if (left > cap) return cap;
+    return left.isNegative ? Duration.zero : left;
+  }
+
+  Future<void> _saveLockout() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (_failedAttempts == 0) {
+        await prefs.remove(_failedCountKey);
+      } else {
+        await prefs.setInt(_failedCountKey, _failedAttempts);
+      }
+      final until = _lockedUntil;
+      if (until == null) {
+        await prefs.remove(_lockedUntilKey);
+      } else {
+        await prefs.setInt(_lockedUntilKey, until.millisecondsSinceEpoch);
+      }
+    } catch (e) {
+      _debug('lockout save failed: $e');
+    }
   }
 
   Future<Map<String, bool>> getPinPreferences() async {
@@ -437,21 +432,6 @@ class PinService {
     }
   }
 
-  /// Imports the owner's PIN on a staff device. No-op when unchanged.
-  Future<void> importShopOwnerPin({
-    required String pin,
-    required Map<String, bool> preferences,
-    String? shopId,
-  }) async {
-    await load();
-    await _storeShopPin(
-      pin: pin,
-      preferences: preferences,
-      inherited: true,
-      shopId: shopId ?? _account.linkedShopId,
-    );
-  }
-
   /// A PIN bound to another shop (left over from a previous account on
   /// this phone) must never gate, unlock or be published for [account]'s
   /// shop. Kept only while its own publish is still pending.
@@ -550,123 +530,19 @@ class PinService {
   // Owner / local writes
   // ---------------------------------------------------------------------
 
-  /// Saves a new PIN with its preferences. Returns false only when this
-  /// device may not manage the PIN; publishing to the shop happens in
-  /// the background (retried by [refreshShopPin] until acknowledged).
-  Future<bool> setPin(
-    String pin, {
-    // Auth & General
-    bool requireOnLogin = true,
-    bool requireOnSettings = false,
-
-    // Products
-    bool requireOnAddProduct = false,
-    bool requireOnEditProduct = false,
-    bool requireOnDeleteProduct = false,
-    bool requireOnViewProductDetails = false,
-    bool requireOnScanBarcode = false,
-    bool requireOnAdjustStock = false,
-
-    // Sales
-    bool requireOnCreateSale = false,
-    bool requireOnViewSalesHistory = false,
-    bool requireOnEditReceipt = false,
-    bool requireOnDeleteReceipt = false,
-    bool requireOnApplyDiscount = false,
-    bool requireOnIssueRefund = false,
-
-    // Categories
-    bool requireOnAddCategory = false,
-    bool requireOnEditCategory = false,
-    bool requireOnDeleteCategory = false,
-    bool requireOnViewCategories = false,
-
-    // Customers
-    bool requireOnViewCustomers = false,
-    bool requireOnAddCustomer = false,
-    bool requireOnEditCustomer = false,
-    bool requireOnDeleteCustomer = false,
-
-    // Employees
-    bool requireOnViewEmployees = false,
-    bool requireOnAddEmployee = false,
-    bool requireOnEditEmployee = false,
-    bool requireOnDeleteEmployee = false,
-
-    // Stores
-    bool requireOnViewStores = false,
-    bool requireOnAddStore = false,
-    bool requireOnEditStore = false,
-    bool requireOnDeleteStore = false,
-
-    // Reports & Analytics
-    bool requireOnReports = false,
-    bool requireOnViewFinancialReports = false,
-    bool requireOnViewInventoryReports = false,
-    bool requireOnExportReports = false,
-
-    // System & Data Management
-    bool requireOnHardwareSetup = false,
-    bool requireOnDataSync = false,
-    bool requireOnClearAllData = true,
-    bool requireOnManagePromotions = false,
-    bool requireOnViewNotifications = false,
-
-    // Settings Subsections
-    bool requireOnTaxSettings = false,
-    bool requireOnReceiptSettings = false,
-    bool requireOnChangePin = true,
-  }) async {
+  /// Saves a new PIN with its preferences (merged over the current ones,
+  /// so visibility flags and keys unknown to this version are kept).
+  /// Returns false only when this device may not manage the PIN;
+  /// publishing to the shop happens in the background (retried by
+  /// [refreshShopPin] until acknowledged).
+  Future<bool> setPin(String pin, {Map<String, bool>? preferences}) async {
     if (pin.length != 4 || !await canManagePinSettings()) {
       return false;
     }
-    // Keep existing visibility flags; replace the requirement flags.
-    final preferences = <String, bool>{
-      ...current.preferences,
-      'login': requireOnLogin,
-      'settings': requireOnSettings,
-      'addProduct': requireOnAddProduct,
-      'editProduct': requireOnEditProduct,
-      'deleteProduct': requireOnDeleteProduct,
-      'viewProductDetails': requireOnViewProductDetails,
-      'scanBarcode': requireOnScanBarcode,
-      'adjustStock': requireOnAdjustStock,
-      'createSale': requireOnCreateSale,
-      'viewSalesHistory': requireOnViewSalesHistory,
-      'editReceipt': requireOnEditReceipt,
-      'deleteReceipt': requireOnDeleteReceipt,
-      'applyDiscount': requireOnApplyDiscount,
-      'issueRefund': requireOnIssueRefund,
-      'addCategory': requireOnAddCategory,
-      'editCategory': requireOnEditCategory,
-      'deleteCategory': requireOnDeleteCategory,
-      'viewCategories': requireOnViewCategories,
-      'viewCustomers': requireOnViewCustomers,
-      'addCustomer': requireOnAddCustomer,
-      'editCustomer': requireOnEditCustomer,
-      'deleteCustomer': requireOnDeleteCustomer,
-      'viewEmployees': requireOnViewEmployees,
-      'addEmployee': requireOnAddEmployee,
-      'editEmployee': requireOnEditEmployee,
-      'deleteEmployee': requireOnDeleteEmployee,
-      'viewStores': requireOnViewStores,
-      'addStore': requireOnAddStore,
-      'editStore': requireOnEditStore,
-      'deleteStore': requireOnDeleteStore,
-      'reports': requireOnReports,
-      'viewFinancialReports': requireOnViewFinancialReports,
-      'viewInventoryReports': requireOnViewInventoryReports,
-      'exportReports': requireOnExportReports,
-      'hardwareSetup': requireOnHardwareSetup,
-      'dataSync': requireOnDataSync,
-      'clearAllData': requireOnClearAllData,
-      'managePromotions': requireOnManagePromotions,
-      'viewNotifications': requireOnViewNotifications,
-      'taxSettings': requireOnTaxSettings,
-      'receiptSettings': requireOnReceiptSettings,
-      'changePin': requireOnChangePin,
-    };
-    await _writeOwnPin(pin: pin, preferences: preferences);
+    await _writeOwnPin(
+      pin: pin,
+      preferences: {...current.preferences, ...?preferences},
+    );
     return true;
   }
 
@@ -679,21 +555,24 @@ class PinService {
     return true;
   }
 
-  Future<void> updatePinPreferences(Map<String, bool> preferences) async {
+  /// Saves PIN preferences. Returns false when this device may not
+  /// manage the PIN.
+  Future<bool> updatePinPreferences(Map<String, bool> preferences) async {
     if (!await canManagePinSettings()) {
-      return;
+      return false;
     }
     final pin = _pin;
     if (!current.isPinSet || pin == null) {
       // Preferences without a PIN: store locally only.
       final merged = _withDefaultPreferences(preferences);
-      if (mapEquals(current.preferences, merged)) return;
+      if (mapEquals(current.preferences, merged)) return true;
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(_pinPreferencesKey, jsonEncode(merged));
       _setState(current.copyWith(preferences: merged));
-      return;
+      return true;
     }
     await _writeOwnPin(pin: pin, preferences: preferences);
+    return true;
   }
 
   /// Stores a PIN the user manages themselves (owner / local-only) and,
@@ -763,156 +642,33 @@ class PinService {
     }));
   }
 
-  Future<void> clearPin() async {
-    if (!await canManagePinSettings()) {
-      return;
-    }
-    final account = _account;
-    if (FirebaseInit.available &&
-        account.stage == AccountStage.approved &&
-        account.shopId != null) {
-      return;
-    }
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.remove(_pinKey);
-    await prefs.setBool(_pinSetKey, false);
-    await prefs.remove(_pinPreferencesKey);
-    await prefs.remove(_usesShopPinKey);
-    await prefs.remove(_pinShopIdKey);
-    _pin = null;
-    _setState(current.copyWith(
-      isPinSet: false,
-      usesShopOwnerPin: false,
-      shopId: null,
-      preferences: _withDefaultPreferences(const {}),
-      sessionVerified: false,
-    ));
-  }
-
   // ---------------------------------------------------------------------
   // Requirement lookups
   // ---------------------------------------------------------------------
 
-  /// Returns the final "PIN required" decision, honouring both the
-  /// device's local preference and any admin-forced PIN.
-  bool _applyPolicyOverride(String prefKey, bool localRequired) {
-    if (localRequired) {
-      return true;
-    }
-    final feature = _pinKeyToFeature[prefKey];
-    if (feature == null) {
-      return false;
-    }
-    return LicenseService().current.isPinForced(feature);
-  }
-
-  Future<bool> _required(String key, {bool policy = true}) async {
+  /// Whether the PIN is required for [key] (a [PinKeys] value): the
+  /// device's preference, or an admin's "Force PIN" for its feature.
+  Future<bool> isPinRequired(String key) async {
     await load();
-    final local =
-        current.preferences[key] ?? _defaultRequirements[key] ?? false;
-    return policy ? _applyPolicyOverride(key, local) : local;
+    return isPinRequiredNow(key);
   }
 
-  // Auth & General
-  Future<bool> isPinRequiredForLogin() => _required('login');
-  Future<bool> isPinRequiredForSettings() => _required('settings');
-
-  // Products
-  Future<bool> isPinRequiredForAddProduct() => _required('addProduct');
-  Future<bool> isPinRequiredForEditProduct() => _required('editProduct');
-  Future<bool> isPinRequiredForDeleteProduct() => _required('deleteProduct');
-  Future<bool> isPinRequiredForViewProductDetails() =>
-      _required('viewProductDetails');
-  Future<bool> isPinRequiredForScanBarcode() => _required('scanBarcode');
-  Future<bool> isPinRequiredForAdjustStock() => _required('adjustStock');
-
-  // Sales
-  Future<bool> isPinRequiredForCreateSale() => _required('createSale');
-  Future<bool> isPinRequiredForViewSalesHistory() =>
-      _required('viewSalesHistory');
-  Future<bool> isPinRequiredForEditReceipt() => _required('editReceipt');
-  Future<bool> isPinRequiredForDeleteReceipt() => _required('deleteReceipt');
-  Future<bool> isPinRequiredForApplyDiscount() => _required('applyDiscount');
-  Future<bool> isPinRequiredForIssueRefund() => _required('issueRefund');
-
-  // Categories
-  Future<bool> isPinRequiredForAddCategory() =>
-      _required('addCategory', policy: false);
-  Future<bool> isPinRequiredForEditCategory() =>
-      _required('editCategory', policy: false);
-  Future<bool> isPinRequiredForDeleteCategory() =>
-      _required('deleteCategory', policy: false);
-  Future<bool> isPinRequiredForViewCategories() =>
-      _required('viewCategories', policy: false);
-
-  // Customers
-  Future<bool> isPinRequiredForViewCustomers() =>
-      _required('viewCustomers', policy: false);
-  Future<bool> isPinRequiredForAddCustomer() =>
-      _required('addCustomer', policy: false);
-  Future<bool> isPinRequiredForEditCustomer() =>
-      _required('editCustomer', policy: false);
-  Future<bool> isPinRequiredForDeleteCustomer() =>
-      _required('deleteCustomer', policy: false);
-
-  // Employees
-  Future<bool> isPinRequiredForViewEmployees() =>
-      _required('viewEmployees', policy: false);
-  Future<bool> isPinRequiredForAddEmployee() =>
-      _required('addEmployee', policy: false);
-  Future<bool> isPinRequiredForEditEmployee() =>
-      _required('editEmployee', policy: false);
-  Future<bool> isPinRequiredForDeleteEmployee() =>
-      _required('deleteEmployee', policy: false);
-
-  // Stores
-  Future<bool> isPinRequiredForViewStores() =>
-      _required('viewStores', policy: false);
-  Future<bool> isPinRequiredForAddStore() =>
-      _required('addStore', policy: false);
-  Future<bool> isPinRequiredForEditStore() =>
-      _required('editStore', policy: false);
-  Future<bool> isPinRequiredForDeleteStore() =>
-      _required('deleteStore', policy: false);
-
-  // Reports & Analytics
-  Future<bool> isPinRequiredForReports() => _required('reports');
-  Future<bool> isPinRequiredForViewFinancialReports() =>
-      _required('viewFinancialReports');
-  Future<bool> isPinRequiredForViewInventoryReports() =>
-      _required('viewInventoryReports');
-  Future<bool> isPinRequiredForExportReports() => _required('exportReports');
-
-  // System & Data Management
-  Future<bool> isPinRequiredForHardwareSetup() => _required('hardwareSetup');
-  Future<bool> isPinRequiredForDataSync() => _required('dataSync');
-  Future<bool> isPinRequiredForClearAllData() =>
-      _required('clearAllData', policy: false);
-  Future<bool> isPinRequiredForManagePromotions() =>
-      _required('managePromotions', policy: false);
-  Future<bool> isPinRequiredForViewNotifications() =>
-      _required('viewNotifications', policy: false);
-
-  // Settings Subsections
-  Future<bool> isPinRequiredForTaxSettings() =>
-      _required('taxSettings', policy: false);
-  Future<bool> isPinRequiredForReceiptSettings() =>
-      _required('receiptSettings', policy: false);
-  Future<bool> isPinRequiredForChangePin() =>
-      _required('changePin', policy: false);
+  /// Synchronous [isPinRequired] over the loaded state.
+  bool isPinRequiredNow(String key) {
+    final local =
+        current.preferences[key] ?? PinFeatures.defaults[key] ?? false;
+    if (local) return true;
+    final feature = PinFeatures.byKey[key]?.forcedBy;
+    return feature != null && LicenseService().current.isPinForced(feature);
+  }
 
   // ---------------------------------------------------------------------
   // Helpers
   // ---------------------------------------------------------------------
 
   void _setState(PinState next) {
-    final previous = _state.value;
-    if (next == previous) return;
+    if (next == _state.value) return;
     _state.value = next;
-    if (next.isPinSet != previous.isPinSet ||
-        !mapEquals(next.preferences, previous.preferences)) {
-      preferencesRevision.value = preferencesRevision.value + 1;
-    }
   }
 
   static Map<String, bool> _decodeStoredPreferences(String? raw) {
@@ -939,8 +695,8 @@ class PinService {
     Map<String, bool> preferences,
   ) {
     return Map<String, bool>.unmodifiable(<String, bool>{
-      ..._defaultRequirements,
-      for (final key in _defaultRequirements.keys)
+      ...PinFeatures.defaults,
+      for (final key in PinFeatures.defaults.keys)
         PinState.visibleKey(key): true,
       ...preferences,
     });
@@ -961,6 +717,9 @@ class PinService {
     _publishPendingShopId = null;
     _loading = null;
     _localRevision = 0;
+    _failedAttempts = 0;
+    _lockedUntil = null;
+    debugNow = DateTime.now;
     _refreshInFlight.clear();
     _lastRefreshAt.clear();
     debugAccountOverride = null;

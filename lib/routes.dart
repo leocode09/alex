@@ -11,20 +11,18 @@ import 'ui/design_system/app_route_transitions.dart';
 import 'ui/widgets/main_scaffold.dart';
 
 // Auth
-import 'ui/pages/auth/clock_check_page.dart';
 import 'ui/pages/auth/pin_setup_page.dart';
 import 'ui/pages/auth/pin_entry_page.dart';
 import 'ui/pages/auth/pin_preferences_page.dart';
 import 'ui/pages/auth/shop_pin_waiting_page.dart';
 import 'ui/pages/auth/splash_page.dart';
-import 'providers/pin_unlock_provider.dart';
 import 'providers/license_provider.dart';
 import 'providers/account_provider.dart';
 import 'services/pin_service.dart';
 import 'models/license_policy.dart';
 import 'models/account_state.dart';
 import 'providers/time_tamper_provider.dart';
-import 'ui/pages/security/time_tamper_page.dart';
+import 'ui/pages/security/time_lock_page.dart';
 import 'ui/pages/security/license_locked_page.dart';
 
 // Onboarding (business approval)
@@ -120,12 +118,6 @@ final routerProvider = Provider<GoRouter>((ref) {
     if (prev != null &&
         (prev.uid != next.uid || next.stage == AccountStage.signedOut)) {
       pinService.clearSessionVerified();
-      // Deferred: never modify another provider while one is notifying.
-      Future.microtask(() {
-        if (ref.read(pinUnlockedProvider)) {
-          ref.read(pinUnlockedProvider.notifier).state = false;
-        }
-      });
     }
     refreshGate();
     // Local-only reconciliation (adopt a cached shop PIN, drop a PIN
@@ -137,7 +129,6 @@ final routerProvider = Provider<GoRouter>((ref) {
   // the re-emit of an unchanged policy when a licence expiry passes.
   final policyTicks = LicenseService().watch().listen((_) => refreshGate());
   ref.onDispose(policyTicks.cancel);
-  ref.listen<bool>(pinUnlockedProvider, (_, __) => refreshGate());
   ref.listen<TimeTamperStatus?>(timeTamperProvider, (_, __) => refreshGate());
 
   // Read the stored PIN state into memory once; the gate shows the
@@ -154,7 +145,6 @@ final routerProvider = Provider<GoRouter>((ref) {
       licenseBlocked: policy.blockReason() != null,
       reportsEnabled: policy.isFeatureEnabled(FeatureKey.reports),
       cloudSyncEnabled: policy.isFeatureEnabled(FeatureKey.cloudSync),
-      sessionUnlocked: ref.read(pinUnlockedProvider),
       timeTampered: ref.read(timeTamperProvider) != null,
     );
   }
@@ -179,8 +169,7 @@ final routerProvider = Provider<GoRouter>((ref) {
         name: 'time-lock',
         builder: (context, state) => ValueListenableBuilder<PinState>(
           valueListenable: PinService().state,
-          builder: (context, pin, _) =>
-              pin.isPinSet ? const TimeTamperPage() : const ClockCheckPage(),
+          builder: (context, pin, _) => TimeLockPage(hasPin: pin.isPinSet),
         ),
       ),
 
@@ -299,8 +288,8 @@ final routerProvider = Provider<GoRouter>((ref) {
           subtitle: 'Enter your PIN to continue',
           canGoBack: false,
           popOnSuccess: false,
+          // verifyPin marked the session verified; the gate moves on.
           onSuccess: () async {
-            ref.read(pinUnlockedProvider.notifier).state = true;
             if (context.mounted) {
               // The gate resolves the root to the first visible page.
               context.go(GatePaths.root);

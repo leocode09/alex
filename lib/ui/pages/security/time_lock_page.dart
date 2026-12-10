@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../../helpers/pin_protection.dart';
+
 import '../../../providers/time_tamper_provider.dart';
 import '../../../services/time_tamper_service.dart';
 import '../../design_system/app_theme_extensions.dart';
@@ -9,22 +11,32 @@ import '../../design_system/app_tokens.dart';
 import '../../design_system/widgets/app_page_scaffold.dart';
 import '../../design_system/widgets/app_panel.dart';
 
-/// Time-lock screen for a device that has no PIN yet (e.g. staff waiting
-/// for owner approval). There is no PIN to verify, so the user is asked
-/// to correct the clock and confirm; detection re-arms from a fresh
-/// baseline and keeps running.
-class ClockCheckPage extends ConsumerStatefulWidget {
-  const ClockCheckPage({super.key});
+/// Shown when the device clock was moved. The user corrects the clock and
+/// continues; with a PIN on the device, continuing needs the PIN (so a
+/// cashier cannot roll the date back unnoticed). Detection re-arms from a
+/// fresh baseline and keeps running.
+class TimeLockPage extends ConsumerStatefulWidget {
+  const TimeLockPage({super.key, this.hasPin = false});
+
+  final bool hasPin;
 
   @override
-  ConsumerState<ClockCheckPage> createState() => _ClockCheckPageState();
+  ConsumerState<TimeLockPage> createState() => _TimeLockPageState();
 }
 
-class _ClockCheckPageState extends ConsumerState<ClockCheckPage> {
+class _TimeLockPageState extends ConsumerState<TimeLockPage> {
   final TimeTamperService _service = TimeTamperService();
   bool _busy = false;
 
   Future<void> _continue() async {
+    if (widget.hasPin) {
+      final ok = await PinProtection.requirePin(
+        context,
+        title: 'Clock changed',
+        subtitle: 'Enter the PIN to continue',
+      );
+      if (!ok || !mounted) return;
+    }
     setState(() => _busy = true);
     await _service.clearTamper();
     if (!mounted) return;
@@ -103,7 +115,9 @@ class _ClockCheckPageState extends ConsumerState<ClockCheckPage> {
                     width: double.infinity,
                     child: FilledButton(
                       onPressed: _busy ? null : _continue,
-                      child: const Text('Date and time are correct'),
+                      child: Text(widget.hasPin
+                          ? 'Enter PIN to continue'
+                          : 'Date and time are correct'),
                     ),
                   ),
                 ],

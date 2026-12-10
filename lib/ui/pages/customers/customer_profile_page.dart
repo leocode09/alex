@@ -45,7 +45,7 @@ class CustomerProfilePage extends ConsumerWidget {
           onPressed: () async {
             final allowed = await PinProtection.requirePinIfNeeded(
               context,
-              isRequired: () => PinService().isPinRequiredForEditCustomer(),
+              isRequired: () => PinService().isPinRequired(PinKeys.editCustomer),
               title: 'Edit Customer',
               subtitle: 'Enter PIN to edit customer',
             );
@@ -63,7 +63,7 @@ class CustomerProfilePage extends ConsumerWidget {
             if (customer == null) return;
             final allowed = await PinProtection.requirePinIfNeeded(
               context,
-              isRequired: () => PinService().isPinRequiredForDeleteCustomer(),
+              isRequired: () => PinService().isPinRequired(PinKeys.deleteCustomer),
               title: 'Delete Customer',
               subtitle: 'Enter PIN to delete customer',
             );
@@ -187,7 +187,7 @@ class CustomerProfilePage extends ConsumerWidget {
                   final allowed = await PinProtection.requirePinIfNeeded(
                     context,
                     isRequired: () =>
-                        PinService().isPinRequiredForEditCustomer(),
+                        PinService().isPinRequired(PinKeys.editCustomer),
                     title: 'Record Payment',
                     subtitle: 'Enter PIN to record customer payment',
                   );
@@ -272,7 +272,7 @@ class CustomerProfilePage extends ConsumerWidget {
   ) async {
     final allowed = await PinProtection.requirePinIfNeeded(
       context,
-      isRequired: () => PinService().isPinRequiredForEditCustomer(),
+      isRequired: () => PinService().isPinRequired(PinKeys.editCustomer),
       title: 'Adjust Credit',
       subtitle: 'Enter PIN to adjust customer credit',
     );

@@ -121,36 +121,22 @@ class TimeTamperService {
     }
     final now = DateTime.now();
     final wallNow = now.millisecondsSinceEpoch;
-    final tzNow = now.timeZoneOffset.inMinutes;
     final elapsedNow = await _getElapsedRealtimeMs();
 
     final baseline = await _loadBaseline();
     final lastWall = baseline?.wallMs;
     final lastElapsed = baseline?.elapsedMs;
-    final lastTz = baseline?.tzMinutes;
 
     TimeTamperStatus? tamper;
-
-    if (lastWall != null && lastElapsed != null && elapsedNow != null) {
-      final elapsedDelta = elapsedNow - lastElapsed;
-      if (elapsedDelta >= 0) {
-        final expectedWall = lastWall + elapsedDelta;
-        final drift = (wallNow - expectedWall).abs();
-        if (drift > threshold.inMilliseconds) {
-          tamper = TimeTamperStatus(
-            reason: 'Clock drifted by ${_formatDrift(drift)}',
-            detectedAt: now,
-          );
-        }
-      }
-    }
-
-    if (tamper == null && lastTz != null && lastTz != tzNow) {
-      final delta = tzNow - lastTz;
-      tamper = TimeTamperStatus(
-        reason: 'Time zone changed by ${_formatOffset(delta)}',
-        detectedAt: now,
-      );
+    final reason = driftReason(
+      lastWallMs: lastWall,
+      lastElapsedMs: lastElapsed,
+      wallNowMs: wallNow,
+      elapsedNowMs: elapsedNow,
+      threshold: threshold,
+    );
+    if (reason != null) {
+      tamper = TimeTamperStatus(reason: reason, detectedAt: now);
     }
 
     if (tamper != null) {
@@ -163,6 +149,35 @@ class TimeTamperService {
         elapsedNow != null && lastElapsed != null && elapsedNow < lastElapsed;
     await recordBaseline(force: baseline == null || rebooted);
     return tamper;
+  }
+
+  /// Why the clock looks tampered with, or null.
+  ///
+  /// Compares UTC instants (epoch milliseconds) with Android's monotonic
+  /// clock, so time-zone and daylight-saving changes, travel, and the
+  /// network correcting a clock that ran behind never lock the app. Only
+  /// the clock going back by more than [threshold] counts: that is how a
+  /// sale or licence date would be faked.
+  @visibleForTesting
+  static String? driftReason({
+    required int? lastWallMs,
+    required int? lastElapsedMs,
+    required int wallNowMs,
+    required int? elapsedNowMs,
+    Duration threshold = const Duration(minutes: 2),
+  }) {
+    if (lastWallMs == null || lastElapsedMs == null || elapsedNowMs == null) {
+      return null;
+    }
+    final elapsedDelta = elapsedNowMs - lastElapsedMs;
+    // A reboot restarts the monotonic clock: nothing to compare.
+    if (elapsedDelta < 0) return null;
+    final expectedWall = lastWallMs + elapsedDelta;
+    final behind = expectedWall - wallNowMs;
+    if (behind > threshold.inMilliseconds) {
+      return 'Clock moved back by ${_formatDrift(behind)}';
+    }
+    return null;
   }
 
   Future<void> _storeTamper(TimeTamperStatus tamper) async {
@@ -191,22 +206,12 @@ String _formatDrift(int driftMs) {
   final totalSeconds = (driftMs / 1000).round();
   final minutes = totalSeconds ~/ 60;
   final seconds = totalSeconds % 60;
+  final hours = minutes ~/ 60;
+  if (hours > 0) {
+    return '${hours}h ${minutes % 60}m';
+  }
   if (minutes > 0) {
     return '${minutes}m ${seconds}s';
   }
   return '${seconds}s';
-}
-
-String _formatOffset(int minutes) {
-  final sign = minutes >= 0 ? '+' : '-';
-  final absMinutes = minutes.abs();
-  final hours = absMinutes ~/ 60;
-  final mins = absMinutes % 60;
-  if (hours > 0 && mins > 0) {
-    return '$sign${hours}h ${mins}m';
-  }
-  if (hours > 0) {
-    return '$sign${hours}h';
-  }
-  return '$sign${mins}m';
 }

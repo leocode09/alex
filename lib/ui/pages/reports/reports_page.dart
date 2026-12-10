@@ -828,7 +828,7 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
       onTap: () async {
         final allowed = await PinProtection.requirePinIfNeeded(
           context,
-          isRequired: () => PinService().isPinRequiredForViewSalesHistory(),
+          isRequired: () => PinService().isPinRequired(PinKeys.viewSalesHistory),
           title: 'Sales History',
           subtitle: 'Enter PIN to view invoice',
         );
@@ -1271,14 +1271,14 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
     if (index == _tabSales || index == _tabInvoices) {
       allowed = await PinProtection.requirePinIfNeeded(
         context,
-        isRequired: () => PinService().isPinRequiredForViewFinancialReports(),
+        isRequired: () => PinService().isPinRequired(PinKeys.viewFinancialReports),
         title: 'Financial Reports',
         subtitle: 'Enter PIN to view financial reports',
       );
     } else if (index == _tabInventory) {
       allowed = await PinProtection.requirePinIfNeeded(
         context,
-        isRequired: () => PinService().isPinRequiredForViewInventoryReports(),
+        isRequired: () => PinService().isPinRequired(PinKeys.viewInventoryReports),
         title: 'Inventory Reports',
         subtitle: 'Enter PIN to view inventory reports',
       );

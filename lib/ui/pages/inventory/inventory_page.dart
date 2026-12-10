@@ -368,7 +368,7 @@ class InventoryPage extends ConsumerWidget {
   ) async {
     final allowed = await PinProtection.requirePinIfNeeded(
       context,
-      isRequired: () => PinService().isPinRequiredForAdjustStock(),
+      isRequired: () => PinService().isPinRequired(PinKeys.adjustStock),
       title: 'Adjust Stock',
       subtitle: 'Enter PIN to adjust stock levels',
     );
@@ -495,7 +495,7 @@ class InventoryPage extends ConsumerWidget {
 
     final allowed = await PinProtection.requirePinIfNeeded(
       context,
-      isRequired: () => PinService().isPinRequiredForAdjustStock(),
+      isRequired: () => PinService().isPinRequired(PinKeys.adjustStock),
       title: 'Bulk Restock',
       subtitle: 'Enter PIN to restock low-stock products',
     );
@@ -593,7 +593,7 @@ class InventoryPage extends ConsumerWidget {
 
     final allowed = await PinProtection.requirePinIfNeeded(
       context,
-      isRequired: () => PinService().isPinRequiredForAdjustStock(),
+      isRequired: () => PinService().isPinRequired(PinKeys.adjustStock),
       title: 'Record Variance',
       subtitle: 'Enter PIN to record product variance',
     );

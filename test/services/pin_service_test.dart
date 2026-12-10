@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:alex/models/license_policy.dart';
 import 'package:alex/models/account_state.dart';
 import 'package:alex/services/pin_service.dart';
 import 'package:alex/services/pin_state.dart';
@@ -245,7 +246,7 @@ void main() {
         () async {
       await setUpPrefs(const {});
       account = _owner;
-      expect(await service.setPin('2468', requireOnLogin: false), isTrue);
+      expect(await service.setPin('2468', preferences: {PinKeys.login: false}), isTrue);
       final s = service.current;
       expect(s.isPinSet, isTrue);
       expect(s.requireLoginPin, isFalse);
@@ -261,19 +262,31 @@ void main() {
       expect(await service.verifyPin('1357'), isTrue);
     });
 
-    test('preference updates bump the revision only on change', () async {
+    test('preference updates notify only on change', () async {
       await setUpPrefs(_storedPin('1234'));
       account = AccountState.firebaseDown;
-      final before = PinService.preferencesRevision.value;
+      var notified = 0;
+      void listener() => notified++;
+      service.state.addListener(listener);
+      addTearDown(() => service.state.removeListener(listener));
       final prefs = await service.getPinPreferences();
-      await service.updatePinPreferences(prefs);
-      expect(PinService.preferencesRevision.value, before);
+      expect(await service.updatePinPreferences(prefs), isTrue);
+      expect(notified, 0);
       await service.updatePinPreferences({
         ...prefs,
         PinState.visibleKey('reports'): false,
       });
-      expect(PinService.preferencesRevision.value, before + 1);
+      expect(notified, 1);
       expect(service.current.isFeatureVisible('reports'), isFalse);
+    });
+
+    test('keys unknown to this version survive a save', () async {
+      await setUpPrefs(_storedPin('1234'));
+      account = AccountState.firebaseDown;
+      final prefs = await service.getPinPreferences();
+      await service.updatePinPreferences({...prefs, 'futureKey': true});
+      expect(await service.setPin('4321'), isTrue);
+      expect(service.current.preferences['futureKey'], isTrue);
     });
 
     test('clearShopOwnerPinMode drops shop PINs, keeps local ones', () async {
@@ -307,5 +320,74 @@ void main() {
     expect(canManagePinFor(_staffPending, pin), isFalse);
     expect(canManagePinFor(AccountState.firebaseDown, pin), isTrue);
     expect(canManagePinFor(AccountState.firebaseDown, inherited), isFalse);
+  });
+
+  group('wrong-PIN lockout', () {
+    test('free attempts, then escalating waits', () {
+      expect(PinService.lockoutAfter(PinService.freeAttempts - 1),
+          Duration.zero);
+      expect(PinService.lockoutAfter(PinService.freeAttempts),
+          const Duration(seconds: 30));
+      expect(PinService.lockoutAfter(PinService.freeAttempts + 1),
+          const Duration(minutes: 1));
+      expect(PinService.lockoutAfter(PinService.freeAttempts + 10),
+          const Duration(minutes: 15));
+    });
+
+    test('locks after repeated failures, survives a restart, resets on '
+        'success', () async {
+      await setUpPrefs(_storedPin('1234'));
+      account = AccountState.firebaseDown;
+      var now = DateTime(2026, 12, 10, 9);
+      service.debugNow = () => now;
+      for (var i = 0; i < PinService.freeAttempts; i++) {
+        expect(await service.verifyPin('0000'), isFalse);
+      }
+      expect(service.lockedFor(), const Duration(seconds: 30));
+      // Even the right PIN is refused while locked.
+      expect(await service.verifyPin('1234'), isFalse);
+
+      // A restart keeps the lock.
+      service.resetForTest();
+      account = AccountState.firebaseDown;
+      service.debugNow = () => now;
+      await service.load();
+      expect(service.lockedFor(), greaterThan(Duration.zero));
+
+      now = now.add(const Duration(seconds: 31));
+      expect(service.lockedFor(), Duration.zero);
+      expect(await service.verifyPin('1234'), isTrue);
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getInt('pin_failed_count'), isNull);
+    });
+  });
+
+  group('PinFeatures catalogue', () {
+    test('every key is unique and has a default', () {
+      final keys = [
+        for (final g in PinFeatures.groups) ...g.keys,
+      ];
+      expect(keys.toSet().length, keys.length);
+      expect(PinFeatures.defaults.keys.toSet(), keys.toSet());
+    });
+
+    test('Settings, Change PIN and Clear All Data can never be hidden', () {
+      for (final key in [
+        PinKeys.settings,
+        PinKeys.changePin,
+        PinKeys.clearAllData,
+      ]) {
+        expect(PinFeatures.groupOf(key).canHide, isFalse, reason: key);
+      }
+    });
+
+    test('admin can force only features with guarded actions', () {
+      expect(PinService.forceableFeatures, {
+        FeatureKey.sales,
+        FeatureKey.inventoryEdit,
+        FeatureKey.reports,
+        FeatureKey.cloudSync,
+      });
+    });
   });
 }

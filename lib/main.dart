@@ -39,6 +39,9 @@ void main() async {
   // deciding availability, and heartbeat/usage are chained below).
   unawaited(_bootstrapBackgroundServices());
 
+  // One quick local read so the first frame already has the saved theme.
+  await ThemeModeNotifier.preload();
+
   runApp(
     const ProviderScope(
       child: POSApp(),

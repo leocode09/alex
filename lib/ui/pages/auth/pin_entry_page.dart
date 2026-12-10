@@ -1,6 +1,11 @@
-import 'dart:math';
+import 'dart:async';
+
 import 'package:flutter/material.dart';
+
 import '../../../services/pin_service.dart';
+import '../../design_system/app_theme_extensions.dart';
+import '../../design_system/app_tokens.dart';
+import '../../design_system/widgets/pin_keypad.dart';
 
 class PinEntryPage extends StatefulWidget {
   final String title;
@@ -25,193 +30,152 @@ class PinEntryPage extends StatefulWidget {
 class _PinEntryPageState extends State<PinEntryPage> {
   final PinService _pinService = PinService();
   String _pin = '';
-  List<String> _shuffledNumbers = [];
+  List<String> _digits = PinKeypad.shuffledDigits();
   bool _isError = false;
+  bool _checking = false;
+  Duration _locked = Duration.zero;
+  Timer? _lockTimer;
 
   @override
   void initState() {
     super.initState();
-    _shuffleNumbers();
+    _pinService.load().then((_) {
+      if (mounted) _updateLock();
+    });
   }
 
-  void _shuffleNumbers() {
-    _shuffledNumbers = List.generate(10, (index) => index.toString());
-    _shuffledNumbers.shuffle(Random());
+  @override
+  void dispose() {
+    _lockTimer?.cancel();
+    super.dispose();
   }
 
-  void _onNumberPressed(String number) {
-    if (_pin.length < 4) {
-      setState(() {
-        _pin += number;
-        _isError = false;
-        if (_pin.length == 4) {
-          _verifyPin();
-        }
+  void _updateLock() {
+    final left = _pinService.lockedFor();
+    setState(() => _locked = left);
+    _lockTimer?.cancel();
+    if (left > Duration.zero) {
+      _lockTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (!mounted) return;
+        final now = _pinService.lockedFor();
+        setState(() => _locked = now);
+        if (now == Duration.zero) _lockTimer?.cancel();
       });
     }
   }
 
-  void _onDeletePressed() {
-    if (_pin.isNotEmpty) {
-      setState(() {
-        _pin = _pin.substring(0, _pin.length - 1);
-        _isError = false;
-      });
+  void _onDigit(String digit) {
+    if (_pin.length >= 4 || _checking || _locked > Duration.zero) return;
+    setState(() {
+      _pin += digit;
+      _isError = false;
+    });
+    if (_pin.length == 4) {
+      _verifyPin();
     }
+  }
+
+  void _onDelete() {
+    if (_pin.isEmpty || _checking) return;
+    setState(() {
+      _pin = _pin.substring(0, _pin.length - 1);
+      _isError = false;
+    });
   }
 
   Future<void> _verifyPin() async {
+    setState(() => _checking = true);
     final isValid = await _pinService.verifyPin(_pin);
+    if (!mounted) return;
     if (isValid) {
       if (widget.onSuccess != null) {
         await widget.onSuccess!();
       }
-      if (mounted) {
-        if (widget.popOnSuccess) {
-          Navigator.of(context).pop(true);
-        }
+      if (!mounted) return;
+      setState(() => _checking = false);
+      if (widget.popOnSuccess) {
+        Navigator.of(context).pop(true);
       }
-    } else {
-      setState(() {
-        _isError = true;
-        _pin = '';
-      });
-      _shuffleNumbers();
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Incorrect PIN. Please try again.'),
-            backgroundColor: Colors.red,
-            duration: Duration(seconds: 2),
-          ),
-        );
-      }
+      return;
     }
+    setState(() {
+      _checking = false;
+      _isError = true;
+      _pin = '';
+      _digits = PinKeypad.shuffledDigits();
+    });
+    _updateLock();
+  }
+
+  String _formatWait(Duration d) {
+    final s = d.inSeconds + (d.inMilliseconds % 1000 > 0 ? 1 : 0);
+    if (s < 60) return '$s s';
+    final m = s ~/ 60;
+    final rest = s % 60;
+    return rest == 0 ? '$m min' : '$m min $rest s';
   }
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: Colors.white,
-      appBar: widget.canGoBack
-          ? AppBar(
-              backgroundColor: Colors.transparent,
-              elevation: 0,
-            )
-          : null,
-      body: SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.all(24.0),
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              const Spacer(),
-              Icon(
-                Icons.lock_outline,
-                size: 80,
-                color: _isError
-                    ? Colors.red
-                    : Theme.of(context).colorScheme.primary,
-              ),
-              const SizedBox(height: 24),
-              Text(
-                widget.title,
-                style: TextStyle(
-                  fontSize: 24,
-                  fontWeight: FontWeight.bold,
-                  color: _isError ? Colors.red : Colors.black,
-                ),
-              ),
-              const SizedBox(height: 8),
-              Text(
-                widget.subtitle,
-                style: TextStyle(
-                  fontSize: 14,
-                  color: Colors.grey[600],
-                ),
-                textAlign: TextAlign.center,
-              ),
-              const SizedBox(height: 48),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: List.generate(
-                  4,
-                  (index) => Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 8),
-                    child: AnimatedContainer(
-                      duration: const Duration(milliseconds: 200),
-                      width: 16,
-                      height: 16,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: index < _pin.length
-                            ? (_isError
-                                ? Colors.red
-                                : Theme.of(context).colorScheme.primary)
-                            : Colors.grey[300],
+    final theme = Theme.of(context);
+    final extras = context.appExtras;
+    final locked = _locked > Duration.zero;
+    final message = locked
+        ? 'Too many wrong PINs. Try again in ${_formatWait(_locked)}.'
+        : _isError
+            ? 'Incorrect PIN. Try again.'
+            : widget.subtitle;
+    return PopScope(
+      canPop: widget.canGoBack,
+      child: Scaffold(
+        appBar: widget.canGoBack ? AppBar() : null,
+        body: SafeArea(
+          child: LayoutBuilder(
+            builder: (context, constraints) => SingleChildScrollView(
+              child: ConstrainedBox(
+                constraints: BoxConstraints(minHeight: constraints.maxHeight),
+                child: Padding(
+                  padding: const EdgeInsets.all(AppTokens.space4),
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Icon(
+                        locked ? Icons.lock_clock : Icons.lock_outline,
+                        size: 64,
+                        color: _isError || locked
+                            ? extras.danger
+                            : theme.colorScheme.primary,
                       ),
-                    ),
+                      const SizedBox(height: AppTokens.space3),
+                      Text(
+                        widget.title,
+                        style: theme.textTheme.headlineSmall?.copyWith(
+                          fontWeight: FontWeight.w700,
+                        ),
+                        textAlign: TextAlign.center,
+                      ),
+                      const SizedBox(height: AppTokens.space2),
+                      Text(
+                        message,
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          color: _isError || locked
+                              ? extras.danger
+                              : extras.muted,
+                        ),
+                        textAlign: TextAlign.center,
+                      ),
+                      const SizedBox(height: AppTokens.space5),
+                      PinDots(filled: _pin.length, error: _isError),
+                      const SizedBox(height: AppTokens.space5),
+                      PinKeypad(
+                        digits: _digits,
+                        onDigit: _onDigit,
+                        onDelete: _onDelete,
+                        enabled: !locked && !_checking,
+                      ),
+                    ],
                   ),
                 ),
-              ),
-              const Spacer(),
-              _buildKeypad(),
-              const SizedBox(height: 24),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildKeypad() {
-    return Column(
-      children: [
-        for (int i = 0; i < 3; i++)
-          Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              for (int j = 0; j < 3; j++)
-                _buildKeypadButton(_shuffledNumbers[i * 3 + j]),
-            ],
-          ),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            const SizedBox(width: 80, height: 80), // Empty space
-            _buildKeypadButton(_shuffledNumbers[9]),
-            _buildKeypadButton('DEL', isDelete: true),
-          ],
-        ),
-      ],
-    );
-  }
-
-  Widget _buildKeypadButton(String value, {bool isDelete = false}) {
-    return Padding(
-      padding: const EdgeInsets.all(8.0),
-      child: InkWell(
-        onTap: () {
-          if (isDelete) {
-            _onDeletePressed();
-          } else {
-            _onNumberPressed(value);
-          }
-        },
-        borderRadius: BorderRadius.circular(40),
-        child: Container(
-          width: 64,
-          height: 64,
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            color: Colors.grey[100],
-          ),
-          child: Center(
-            child: Text(
-              value,
-              style: TextStyle(
-                fontSize: isDelete ? 28 : 24,
-                fontWeight: FontWeight.w500,
               ),
             ),
           ),

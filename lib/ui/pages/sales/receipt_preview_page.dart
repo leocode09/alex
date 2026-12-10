@@ -646,7 +646,7 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
   Future<void> _editItem(BuildContext context, int index, SaleItem item) async {
     final allowed = await PinProtection.requirePinIfNeeded(
       context,
-      isRequired: () => PinService().isPinRequiredForEditReceipt(),
+      isRequired: () => PinService().isPinRequired(PinKeys.editReceipt),
       title: 'Edit Receipt',
       subtitle: 'Enter PIN to edit receipt items',
     );
@@ -737,7 +737,7 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
   Future<void> _removeItem(BuildContext context, int index) async {
     final allowed = await PinProtection.requirePinIfNeeded(
       context,
-      isRequired: () => PinService().isPinRequiredForEditReceipt(),
+      isRequired: () => PinService().isPinRequired(PinKeys.editReceipt),
       title: 'Edit Receipt',
       subtitle: 'Enter PIN to remove items',
     );
@@ -784,7 +784,7 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
   Future<void> _showAddItemDialog(BuildContext context) async {
     final allowed = await PinProtection.requirePinIfNeeded(
       context,
-      isRequired: () => PinService().isPinRequiredForEditReceipt(),
+      isRequired: () => PinService().isPinRequired(PinKeys.editReceipt),
       title: 'Edit Receipt',
       subtitle: 'Enter PIN to add items',
     );
@@ -933,7 +933,7 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
   Future<void> _deleteReceipt(BuildContext context) async {
     final allowed = await PinProtection.requirePinIfNeeded(
       context,
-      isRequired: () => PinService().isPinRequiredForDeleteReceipt(),
+      isRequired: () => PinService().isPinRequired(PinKeys.deleteReceipt),
       title: 'Delete Receipt',
       subtitle: 'Enter PIN to delete this receipt',
     );
@@ -1060,7 +1060,7 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
   Future<void> _showEditSaleDialog(BuildContext context) async {
     final allowed = await PinProtection.requirePinIfNeeded(
       context,
-      isRequired: () => PinService().isPinRequiredForEditReceipt(),
+      isRequired: () => PinService().isPinRequired(PinKeys.editReceipt),
       title: 'Edit Receipt',
       subtitle: 'Enter PIN to edit receipt details',
     );
@@ -1206,7 +1206,7 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
 
     final allowed = await PinProtection.requirePinIfNeeded(
       context,
-      isRequired: () => PinService().isPinRequiredForReceiptSettings(),
+      isRequired: () => PinService().isPinRequired(PinKeys.receiptSettings),
       title: 'Receipt Settings',
       subtitle: 'Enter PIN to update receipt settings',
     );
@@ -1510,7 +1510,7 @@ class _AddItemDialogState extends ConsumerState<_AddItemDialog> {
                                     await PinProtection.requirePinIfNeeded(
                                   context,
                                   isRequired: () =>
-                                      PinService().isPinRequiredForAddProduct(),
+                                      PinService().isPinRequired(PinKeys.addProduct),
                                   title: 'Add Product',
                                   subtitle: 'Enter PIN to add a product',
                                 );

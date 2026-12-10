@@ -93,7 +93,7 @@ class _ProductCatalogPageState extends ConsumerState<ProductCatalogPage> {
             onPressed: () async {
               final allowed = await PinProtection.requirePinIfNeeded(
                 context,
-                isRequired: () => PinService().isPinRequiredForAdjustStock(),
+                isRequired: () => PinService().isPinRequired(PinKeys.adjustStock),
                 title: 'Adjust Stock',
                 subtitle: 'Enter PIN to adjust stock levels',
               );
@@ -112,7 +112,7 @@ class _ProductCatalogPageState extends ConsumerState<ProductCatalogPage> {
             onPressed: () async {
               if (await PinProtection.requirePinIfNeeded(
                 context,
-                isRequired: () => PinService().isPinRequiredForViewCategories(),
+                isRequired: () => PinService().isPinRequired(PinKeys.viewCategories),
                 title: 'Categories Access',
                 subtitle: 'Enter PIN to access categories',
               )) {
@@ -139,7 +139,7 @@ class _ProductCatalogPageState extends ConsumerState<ProductCatalogPage> {
         onPressed: () async {
           if (await PinProtection.requirePinIfNeeded(
             context,
-            isRequired: () => PinService().isPinRequiredForAddProduct(),
+            isRequired: () => PinService().isPinRequired(PinKeys.addProduct),
             title: 'Add Product',
             subtitle: 'Enter PIN to add a product',
           )) {
@@ -271,7 +271,7 @@ class _ProductCatalogPageState extends ConsumerState<ProductCatalogPage> {
                             if (await PinProtection.requirePinIfNeeded(
                               context,
                               isRequired: () =>
-                                  PinService().isPinRequiredForAddProduct(),
+                                  PinService().isPinRequired(PinKeys.addProduct),
                               title: 'Add Product',
                               subtitle: 'Enter PIN to add a product',
                             )) {
@@ -327,7 +327,7 @@ class _ProductCatalogPageState extends ConsumerState<ProductCatalogPage> {
                             await PinProtection.requirePinIfNeeded(
                           context,
                           isRequired: () =>
-                              PinService().isPinRequiredForDeleteProduct(),
+                              PinService().isPinRequired(PinKeys.deleteProduct),
                           title: 'Delete Product',
                           subtitle: 'Enter PIN to delete a product',
                         );
@@ -386,7 +386,7 @@ class _ProductCatalogPageState extends ConsumerState<ProductCatalogPage> {
                           if (await PinProtection.requirePinIfNeeded(
                             context,
                             isRequired: () => PinService()
-                                .isPinRequiredForViewProductDetails(),
+                                .isPinRequired(PinKeys.viewProductDetails),
                             title: 'Product Details',
                             subtitle: 'Enter PIN to view product details',
                           )) {

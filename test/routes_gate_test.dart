@@ -117,8 +117,7 @@ GateSnapshot _s(
 }) {
   return GateSnapshot(
     account: account,
-    pin: pin,
-    sessionUnlocked: unlocked,
+    pin: unlocked ? pin.copyWith(sessionVerified: true) : pin,
     timeTampered: tampered,
     licenseBlocked: blocked,
     reportsEnabled: reports,
@@ -373,7 +372,7 @@ void main() {
         '/sales',
         '/products'),
     _Case(
-        'hidden settings',
+        'settings can never be hidden',
         _s(
             _owner,
             PinState(
@@ -383,7 +382,7 @@ void main() {
             ),
             unlocked: true),
         '/settings/bonus-rule',
-        '/sales'),
+        null),
     _Case(
         'visibility-exempt pages stay reachable',
         _s(
@@ -438,7 +437,7 @@ void main() {
         '/',
         '/settings'),
     _Case(
-        'hidden main tabs land on customers',
+        'hidden main tabs land on settings',
         _s(
             _owner,
             PinState(
@@ -456,7 +455,7 @@ void main() {
             ),
             unlocked: true),
         '/',
-        '/customers'),
+        '/settings'),
     _Case(
         'customer profile follows customer visibility',
         _s(
@@ -526,10 +525,10 @@ void main() {
       isPinSet: true,
       preferences: _prefs(hidden: allHidden),
     );
-    expect(
-        _settle(_s(_owner, ownerPin, unlocked: true), '/'), '/pin-preferences');
+    // Settings is never hidden, so nobody is ever stranded.
+    expect(_settle(_s(_owner, ownerPin, unlocked: true), '/'), '/settings');
     final staffPin = ownerPin.copyWith(usesShopOwnerPin: true, shopId: _shop);
-    expect(_settle(_s(_staff, staffPin, unlocked: true), '/'), '/about');
+    expect(_settle(_s(_staff, staffPin, unlocked: true), '/'), '/settings');
   });
 
   test('typical journeys settle where expected', () {
