@@ -808,10 +808,8 @@ class _SalesPageState extends ConsumerState<SalesPage>
         final paidNow = amountPaid;
 
         if (isEditingMode) {
-          final effectiveCustomerId = _selectedCustomer?.id ??
-              (_customerController.text.isNotEmpty
-                  ? _customerController.text
-                  : null);
+          // Only a picked customer: a typed name is never a customer id.
+          final effectiveCustomerId = _selectedCustomer?.id;
           // Preserve any prior repayments: the new amount paid is the
           // larger of the editing-time amount and what's actually been
           // paid against the receipt so far.
