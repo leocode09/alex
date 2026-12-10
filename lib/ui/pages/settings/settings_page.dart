@@ -802,53 +802,32 @@ class SettingsPage extends ConsumerWidget {
   }
 
   Future<void> _checkForUpdates(BuildContext context) async {
+    // No modal: the manifest check is quick and a download runs in the
+    // background with its progress in the update strip.
     final messenger = ScaffoldMessenger.of(context);
-    showDialog<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (_) => const Center(child: CircularProgressIndicator()),
-    );
+    messenger
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        const SnackBar(content: Text('Checking for updates…')),
+      );
     final result = await UpdateService.instance.checkForUpdate();
-    if (!context.mounted) return;
-    Navigator.of(context).pop();
-    switch (result.status) {
-      case UpdateCheckStatus.updateReady:
-        messenger.showSnackBar(
-          SnackBar(
-            content: Text(
-              result.version == null
-                  ? 'Update ready — tap Install in the banner.'
-                  : 'ALEX ${result.version} is ready — tap Install in the banner.',
-            ),
-          ),
-        );
-      case UpdateCheckStatus.upToDate:
-        messenger.showSnackBar(
-          const SnackBar(content: Text("You're on the latest version.")),
-        );
-      case UpdateCheckStatus.notConfigured:
-        messenger.showSnackBar(
-          const SnackBar(
-            content: Text(
-              'No update server configured. Long-press "Check for Updates" to set one.',
-            ),
-          ),
-        );
-      case UpdateCheckStatus.unsupported:
-        messenger.showSnackBar(
-          const SnackBar(
-            content: Text('OTA updates are only supported on Android.'),
-          ),
-        );
-      case UpdateCheckStatus.error:
-        messenger.showSnackBar(
-          SnackBar(
-            content: Text(
-              'Update check failed: ${result.errorMessage ?? "unknown error"}',
-            ),
-          ),
-        );
-    }
+    messenger.hideCurrentSnackBar();
+    final message = switch (result.status) {
+      UpdateCheckStatus.updateReady => result.version == null
+          ? 'An update is ready. Tap Install in the banner.'
+          : 'ALEX ${result.version} is ready. Tap Install in the banner.',
+      UpdateCheckStatus.downloading => result.version == null
+          ? 'Downloading the update. Progress shows at the top.'
+          : 'Downloading ALEX ${result.version}. Progress shows at the top.',
+      UpdateCheckStatus.upToDate => "You're on the latest version.",
+      UpdateCheckStatus.notConfigured =>
+        'No update server set. Long-press "Check for Updates" to set one.',
+      UpdateCheckStatus.unsupported =>
+        'Updates inside the app work on Android only.',
+      UpdateCheckStatus.error =>
+        'Update check failed: ${result.errorMessage ?? "unknown error"}',
+    };
+    messenger.showSnackBar(SnackBar(content: Text(message)));
   }
 
   Future<void> _editManifestUrl(BuildContext context) async {

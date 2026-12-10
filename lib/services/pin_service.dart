@@ -74,6 +74,11 @@ class PinService {
     'dataSync': FeatureKey.cloudSync,
   };
 
+  /// Features an admin's "Force PIN" flag actually affects: those with at
+  /// least one PIN-guarded action.
+  static Set<FeatureKey> get forceableFeatures =>
+      _pinKeyToFeature.values.toSet();
+
   static const Map<String, bool> _defaultRequirements = {
     'login': true,
     'settings': false,

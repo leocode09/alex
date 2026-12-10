@@ -1,8 +1,7 @@
 import 'package:flutter/material.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
-import '../../../providers/admin_auth_provider.dart';
+import '../../../services/admin/admin_auth_service.dart';
 import '../../design_system/app_theme_extensions.dart';
 import '../../design_system/app_tokens.dart';
 import '../../design_system/widgets/app_page_scaffold.dart';
@@ -10,20 +9,31 @@ import '../../design_system/widgets/app_panel.dart';
 
 /// Sign-in form for the super admin. Reached via a hidden long-press on
 /// Settings → About (and the About page logo).
-class AdminLoginPage extends ConsumerStatefulWidget {
+class AdminLoginPage extends StatefulWidget {
   const AdminLoginPage({super.key});
 
   @override
-  ConsumerState<AdminLoginPage> createState() => _AdminLoginPageState();
+  State<AdminLoginPage> createState() => _AdminLoginPageState();
 }
 
-class _AdminLoginPageState extends ConsumerState<AdminLoginPage> {
+class _AdminLoginPageState extends State<AdminLoginPage> {
   final _formKey = GlobalKey<FormState>();
   final _emailController = TextEditingController();
   final _passwordController = TextEditingController();
   bool _submitting = false;
   bool _obscurePassword = true;
   String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    // Already signed in (e.g. back navigation): go straight to the panel.
+    if (AdminAuthService().isSignedIn) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) context.go('/admin/shops');
+      });
+    }
+  }
 
   @override
   void dispose() {
@@ -39,7 +49,7 @@ class _AdminLoginPageState extends ConsumerState<AdminLoginPage> {
       _submitting = true;
       _error = null;
     });
-    final service = ref.read(adminAuthServiceProvider);
+    final service = AdminAuthService();
     final result = await service.signIn(
       email: _emailController.text,
       password: _passwordController.text,
@@ -52,7 +62,6 @@ class _AdminLoginPageState extends ConsumerState<AdminLoginPage> {
       });
       return;
     }
-    ref.read(adminUidProvider.notifier).state = result.uid;
     setState(() => _submitting = false);
     if (mounted) {
       context.go('/admin/shops');

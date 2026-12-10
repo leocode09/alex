@@ -1,6 +1,6 @@
 import 'package:intl/intl.dart';
 
-import '../../../helpers/identity_labels.dart';
+import '../../../helpers/display_format.dart';
 import '../../../models/account_state.dart';
 import '../../../models/license_policy.dart';
 
@@ -57,10 +57,10 @@ class AdminHeuristics {
   static bool isDeleted(Map<String, dynamic> data) => data['deleted'] == true;
 
   static DateTime? lastSeen(Map<String, dynamic> data) =>
-      parseTs(data['lastSeenAt']) ?? parseTs(data['lastSeenAtIso']);
+      parseTs(data['lastSeenAt']);
 
   static String deviceName(Map<String, dynamic> data) =>
-      IdentityLabels.deviceDisplayName(data);
+      DisplayFormat.deviceName(data);
 
   /// Sorts most recently seen first; devices never seen go last.
   static int compareLastSeenDesc(

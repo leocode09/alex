@@ -68,15 +68,21 @@ class LicenseService {
         unawaited(_schedule());
       },
     );
-    // Emit the latest state on each new subscription so new listeners
-    // don't wait for the next change.
-    scheduleMicrotask(() {
-      final c = _controller;
-      if (c != null && !c.isClosed) {
-        c.add(_current);
-      }
-    });
-    return _controller!.stream;
+    final shared = _controller!.stream;
+    // Replay the latest policy to the new subscriber only, so existing
+    // listeners don't receive a duplicate each time someone subscribes.
+    return Stream<LicensePolicy>.multi((sub) {
+      sub.add(_current);
+      final inner = shared.listen(
+        sub.addSync,
+        onError: sub.addErrorSync,
+        onDone: sub.closeSync,
+      );
+      sub
+        ..onPause = inner.pause
+        ..onResume = inner.resume
+        ..onCancel = inner.cancel;
+    }, isBroadcast: true);
   }
 
   /// Re-evaluates which docs to listen to. Account changes (uid / shop)
@@ -204,7 +210,7 @@ class LicenseService {
   void _scheduleExpiryCheck() {
     _expiryTimer?.cancel();
     _expiryTimer = null;
-    final at = _current.effectiveExpiresAt;
+    final at = _current.expiresAt;
     if (at == null) {
       return;
     }

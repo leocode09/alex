@@ -109,7 +109,7 @@ void main() {
         deviceBlocked: true,
         expiresAt: DateTime(2000),
       );
-      expect(policy.blockReason()!.title, 'Application disabled');
+      expect(policy.blockReason()!.title, 'Shop disabled');
       expect(policy.isFeatureEnabled(FeatureKey.sales), isFalse);
     });
 

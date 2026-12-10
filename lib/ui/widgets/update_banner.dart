@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:flutter/material.dart';
 
 import '../../services/update_service.dart';
@@ -22,36 +20,151 @@ class UpdateBannerHost extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return ValueListenableBuilder<ReadyUpdate?>(
-      valueListenable: UpdateService.instance.ready,
-      builder: (context, update, _) => ValueListenableBuilder<String?>(
-        valueListenable: UpdateBanner.dismissedVersion,
-        builder: (context, dismissed, _) {
-          final visible = update != null && update.version != dismissed;
-          final reduceMotion =
-              MediaQuery.maybeOf(context)?.disableAnimations ?? false;
-          return Column(
-            children: [
-              AnimatedSize(
-                duration: reduceMotion
-                    ? Duration.zero
-                    : const Duration(milliseconds: 200),
-                curve: Curves.easeOutCubic,
-                alignment: Alignment.topCenter,
-                child: visible
-                    ? UpdateBanner(update: update)
-                    : const SizedBox(width: double.infinity),
+    final service = UpdateService.instance;
+    return ListenableBuilder(
+      listenable: Listenable.merge(
+        [service.ready, service.activity, UpdateBanner.dismissedVersion],
+      ),
+      builder: (context, _) {
+        final update = service.ready.value;
+        final activity = service.activity.value;
+        final showProgress = activity.userInitiated &&
+            (activity.phase == UpdatePhase.downloading ||
+                activity.phase == UpdatePhase.failed);
+        final showReady = update != null &&
+            update.version != UpdateBanner.dismissedVersion.value;
+        final visible = showProgress || showReady;
+        final reduceMotion =
+            MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+        return Column(
+          children: [
+            AnimatedSize(
+              duration: reduceMotion
+                  ? Duration.zero
+                  : const Duration(milliseconds: 200),
+              curve: Curves.easeOutCubic,
+              alignment: Alignment.topCenter,
+              child: showProgress
+                  ? UpdateProgressStrip(activity: activity)
+                  : showReady
+                      ? UpdateBanner(update: update)
+                      : const SizedBox(width: double.infinity),
+            ),
+            Expanded(
+              child: MediaQuery.removePadding(
+                context: context,
+                removeTop: visible,
+                child: child,
               ),
-              Expanded(
-                child: MediaQuery.removePadding(
-                  context: context,
-                  removeTop: visible,
-                  child: child,
+            ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+/// Shown while a download the user asked for runs, or after it failed.
+class UpdateProgressStrip extends StatelessWidget {
+  const UpdateProgressStrip({super.key, required this.activity});
+
+  final UpdateActivity activity;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final failed = activity.phase == UpdatePhase.failed;
+    final progress = activity.progress;
+    final version = activity.version == null ? '' : ' ${activity.version}';
+    final label = failed
+        ? (activity.message ?? 'The update download failed.')
+        : progress == null
+            ? 'Downloading ALEX$version…'
+            : 'Downloading ALEX$version… ${(progress * 100).round()}%';
+    return _Strip(
+      icon: failed ? Icons.error_outline : Icons.downloading_rounded,
+      label: label,
+      footer: failed
+          ? null
+          : LinearProgressIndicator(
+              value: progress,
+              minHeight: 3,
+              backgroundColor: scheme.surfaceContainerHighest,
+            ),
+      actions: [
+        if (failed)
+          TextButton(
+            onPressed: UpdateService.instance.dismissActivity,
+            style: TextButton.styleFrom(
+              foregroundColor: scheme.onPrimaryContainer,
+            ),
+            child: const Text('Close'),
+          ),
+      ],
+    );
+  }
+}
+
+/// Shared layout of the update strips.
+class _Strip extends StatelessWidget {
+  const _Strip({
+    required this.icon,
+    required this.label,
+    this.actions = const [],
+    this.footer,
+  });
+
+  final IconData icon;
+  final String label;
+  final List<Widget> actions;
+  final Widget? footer;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final extras = context.appExtras;
+    final foreground = scheme.onPrimaryContainer;
+    return Material(
+      color: scheme.primaryContainer,
+      shape: Border(
+        bottom: BorderSide(color: extras.border, width: AppTokens.border),
+      ),
+      child: SafeArea(
+        bottom: false,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(
+                AppTokens.space3,
+                AppTokens.space1,
+                AppTokens.space2,
+                AppTokens.space1,
+              ),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 40),
+                child: Row(
+                  children: [
+                    Icon(icon, color: foreground, size: 20),
+                    const SizedBox(width: AppTokens.space2),
+                    Expanded(
+                      child: Text(
+                        label,
+                        style: theme.textTheme.labelLarge?.copyWith(
+                          color: foreground,
+                        ),
+                      ),
+                    ),
+                    ...actions,
+                  ],
                 ),
               ),
-            ],
-          );
-        },
+            ),
+            if (footer != null) footer!,
+          ],
+        ),
       ),
     );
   }
@@ -59,7 +172,7 @@ class UpdateBannerHost extends StatelessWidget {
 
 /// The strip shown once [UpdateService] has downloaded and verified a
 /// newer build: install now, or hide it until a newer build is staged.
-class UpdateBanner extends StatelessWidget {
+class UpdateBanner extends StatefulWidget {
   const UpdateBanner({super.key, required this.update});
 
   final ReadyUpdate update;
@@ -74,59 +187,59 @@ class UpdateBanner extends StatelessWidget {
   static void resetDismissed() => dismissedVersion.value = null;
 
   @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final extras = context.appExtras;
-    final foreground = scheme.onPrimaryContainer;
+  State<UpdateBanner> createState() => _UpdateBannerState();
+}
 
-    return Material(
-      color: scheme.primaryContainer,
-      shape: Border(
-        bottom: BorderSide(color: extras.border, width: AppTokens.border),
-      ),
-      child: SafeArea(
-        bottom: false,
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(
-            AppTokens.space3,
-            AppTokens.space1,
-            AppTokens.space2,
-            AppTokens.space1,
-          ),
-          child: Row(
-            children: [
-              Icon(Icons.system_update_alt_rounded,
-                  color: foreground, size: 20),
-              const SizedBox(width: AppTokens.space2),
-              Expanded(
-                child: Text(
-                  'ALEX ${update.version} is ready to install.',
-                  style: theme.textTheme.labelLarge?.copyWith(
-                    color: foreground,
-                  ),
-                ),
-              ),
-              TextButton(
-                onPressed: () => dismissedVersion.value = update.version,
-                style: TextButton.styleFrom(foregroundColor: foreground),
-                child: const Text('Later'),
-              ),
-              const SizedBox(width: AppTokens.space1),
-              FilledButton(
-                onPressed: () => unawaited(UpdateService.instance.applyNow()),
-                style: FilledButton.styleFrom(
-                  visualDensity: VisualDensity.compact,
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(AppTokens.radiusM),
-                  ),
-                ),
-                child: const Text('Install'),
-              ),
-            ],
-          ),
+class _UpdateBannerState extends State<UpdateBanner> {
+  String? _hint;
+  bool _opening = false;
+
+  Future<void> _install() async {
+    if (_opening) return;
+    setState(() {
+      _opening = true;
+      _hint = null;
+    });
+    final result = await UpdateService.instance.applyNow();
+    if (!mounted) return;
+    setState(() {
+      _opening = false;
+      _hint = switch (result) {
+        ApplyResult.permissionNeeded =>
+          'Allow ALEX to install apps in the screen that opened, then tap Install again.',
+        ApplyResult.failed =>
+          'The installer could not open. Try again, or download ALEX again from the Share App link.',
+        _ => null,
+      };
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final foreground = scheme.onPrimaryContainer;
+    return _Strip(
+      icon: Icons.system_update_alt_rounded,
+      label: _hint ?? 'ALEX ${widget.update.version} is ready to install.',
+      actions: [
+        TextButton(
+          onPressed: () =>
+              UpdateBanner.dismissedVersion.value = widget.update.version,
+          style: TextButton.styleFrom(foregroundColor: foreground),
+          child: const Text('Later'),
         ),
-      ),
+        const SizedBox(width: AppTokens.space1),
+        FilledButton(
+          onPressed: _opening ? null : _install,
+          style: FilledButton.styleFrom(
+            visualDensity: VisualDensity.compact,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(AppTokens.radiusM),
+            ),
+          ),
+          child: const Text('Install'),
+        ),
+      ],
     );
   }
 }

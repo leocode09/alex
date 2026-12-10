@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'providers/receipt_provider.dart';
 import 'providers/theme_mode_provider.dart';
 import 'routes.dart';
+import 'services/admin/admin_auth_service.dart';
 import 'services/admin/device_heartbeat_service.dart';
 import 'services/admin/install_id_service.dart';
 import 'services/admin/license_service.dart';
@@ -57,6 +58,7 @@ Future<void> _bootstrapBackgroundServices() async {
   unawaited(ReceiptSettings.restoreMoneyFormat());
   await IdentityLabel.initialize();
   await FirebaseInit.ensureInitialized();
+  unawaited(AdminAuthService().clearStaleSession());
 
   // Assign a stable install id and begin heartbeating / usage tracking.
   // All three are best-effort and never block UI.

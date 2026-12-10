@@ -81,13 +81,10 @@ class LicensePolicy {
   /// is unavailable, or docs cannot be read.
   static const LicensePolicy unrestricted = LicensePolicy();
 
-  /// The moment the licence stops being valid, if any.
-  DateTime? get effectiveExpiresAt => expiresAt;
-
   bool get isExpired => isExpiredAt(DateTime.now());
 
   bool isExpiredAt(DateTime now) {
-    final at = effectiveExpiresAt;
+    final at = expiresAt;
     return at != null && now.isAfter(at);
   }
 
@@ -105,8 +102,8 @@ class LicensePolicy {
   LicenseBlock? blockReason({DateTime? now}) {
     if (!enabled) {
       return const LicenseBlock(
-        title: 'Application disabled',
-        message: 'This installation has been disabled by the administrator. '
+        title: 'Shop disabled',
+        message: 'Your shop has been disabled by the administrator. '
             'Contact support to restore access.',
       );
     }
@@ -118,7 +115,7 @@ class LicensePolicy {
       );
     }
     if (isExpiredAt(now ?? DateTime.now())) {
-      final at = effectiveExpiresAt!;
+      final at = expiresAt!;
       return LicenseBlock(
         title: 'License expired',
         message: 'The license for this shop expired on ${_fmtDate(at)}. '

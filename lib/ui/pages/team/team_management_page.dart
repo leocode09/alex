@@ -2,7 +2,7 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../../helpers/identity_labels.dart';
+import '../../../helpers/display_format.dart';
 import '../../../models/account_state.dart';
 import '../../../providers/account_provider.dart';
 import '../../../services/cloud/firestore_paths.dart';
@@ -448,7 +448,7 @@ class _MemberTileState extends ConsumerState<_MemberTile> {
     final status = (data[AccountApproval.fieldStatus] as String?) ??
         AccountApproval.statusApproved;
     final role = (data['role'] as String?) ?? AccountApproval.roleStaff;
-    final displayName = IdentityLabels.memberDisplayName(
+    final displayName = DisplayFormat.memberName(
       data,
       uid: widget.docId,
     );
@@ -478,7 +478,7 @@ class _MemberTileState extends ConsumerState<_MemberTile> {
                       [
                         role == AccountApproval.roleOwner ? 'Owner' : 'Staff',
                         if (phone != null)
-                          IdentityLabels.formatPhoneForDisplay(phone),
+                          DisplayFormat.phone(phone),
                       ].join('  \u00B7  '),
                       style: TextStyle(color: extras.muted, fontSize: 12),
                     ),

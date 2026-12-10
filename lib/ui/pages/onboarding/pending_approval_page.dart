@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
-import '../../../helpers/identity_labels.dart';
+import '../../../helpers/display_format.dart';
 import '../../../models/account_state.dart';
 import '../../../providers/account_provider.dart';
 import '../../design_system/app_theme_extensions.dart';
@@ -76,7 +76,7 @@ class PendingApprovalPage extends ConsumerWidget {
                       _DetailRow(
                         label: 'Phone',
                         value:
-                            IdentityLabels.formatPhoneForDisplay(state.phone),
+                            DisplayFormat.phone(state.phone),
                       ),
                     if (state.rejectionReason != null &&
                         state.rejectionReason!.trim().isNotEmpty) ...[

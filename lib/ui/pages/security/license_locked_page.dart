@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../../models/license_policy.dart';
+import '../../../providers/account_provider.dart';
 import '../../../providers/license_provider.dart';
 import '../../design_system/app_theme_extensions.dart';
 import '../../design_system/app_tokens.dart';
@@ -18,13 +19,16 @@ import '../../design_system/widgets/app_panel.dart';
 class LicenseLockedPage extends ConsumerWidget {
   const LicenseLockedPage({super.key});
 
+  /// Same address as the Help Center.
+  static const String supportEmail = 'support@alex-pos.app';
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final policy = ref.watch(currentLicensePolicyProvider);
     final block = policy.blockReason() ??
         const LicenseBlock(
-          title: 'Application locked',
-          message: 'This installation is currently locked.',
+          title: 'ALEX is locked',
+          message: 'This device is locked by the administrator.',
         );
     final extras = context.appExtras;
 
@@ -79,13 +83,21 @@ class LicenseLockedPage extends ConsumerWidget {
                   ],
                   const SizedBox(height: AppTokens.space4),
                   Text(
-                    'The app will unlock automatically once the administrator '
-                    'restores access.',
+                    'The app unlocks by itself once access is restored. '
+                    'Support: $supportEmail',
                     style: Theme.of(context).textTheme.bodySmall?.copyWith(
                           color: extras.muted,
                         ),
                   ),
-                  const SizedBox(height: AppTokens.space4),
+                  const SizedBox(height: AppTokens.space3),
+                  // Staff of a disabled shop can switch to another account.
+                  TextButton.icon(
+                    onPressed: () => ref
+                        .read(accountServiceProvider)
+                        .logoutAccount(),
+                    icon: const Icon(Icons.logout),
+                    label: const Text('Sign out'),
+                  ),
                   // Discreet entry point: long-press to open the admin
                   // sign-in. Kept unlabeled so regular users don't see
                   // it, but still reachable on a locked device (normal

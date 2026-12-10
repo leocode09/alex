@@ -4,6 +4,7 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/foundation.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../firebase_options.dart';
 import '../cloud/auth_support.dart';
@@ -20,8 +21,12 @@ import 'admin_data_service.dart';
 /// `/admins`) means "not an admin": the account is signed out again.
 ///
 /// The session is in memory only: admins re-authenticate after every
-/// restart so a lost device can't stay in admin mode.
-class AdminAuthService {
+/// restart so a lost device can't stay in admin mode. Firebase Auth keeps
+/// its own signed-in user on disk, so a flag records that the admin app
+/// was used and [clearStaleSession] signs it out at the next boot.
+///
+/// It is the one source of the admin session: pages listen to it.
+class AdminAuthService extends ChangeNotifier {
   AdminAuthService._internal();
   static final AdminAuthService _instance = AdminAuthService._internal();
   factory AdminAuthService() => _instance;
@@ -32,11 +37,11 @@ class AdminAuthService {
   FirebaseFirestore? _db;
   Future<void>? _init;
 
+  static const String _usedPrefKey = 'admin_app_used';
+
   String? _uid;
-  String? _email;
 
   String? get currentUid => _uid;
-  String? get currentEmail => _email;
   bool get isSignedIn => _uid != null;
 
   /// True iff Firebase is available at all.
@@ -140,17 +145,49 @@ class AdminAuthService {
     }
 
     _uid = user.uid;
-    _email = user.email;
+    await _setUsedFlag(true);
+    notifyListeners();
     return AuthAttemptResult.ok(user.uid);
   }
 
   Future<void> signOut() async {
     final auth = _auth;
     _uid = null;
-    _email = null;
     AdminDataService.instance.clear();
+    notifyListeners();
     if (auth != null) {
       await _signOutQuietly(auth);
+    }
+    await _setUsedFlag(false);
+  }
+
+  /// Boot: signs out an admin Firebase user left on disk by a session
+  /// that ended without "Sign out" (app killed, phone restarted).
+  Future<void> clearStaleSession() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (prefs.getBool(_usedPrefKey) != true || !available) return;
+      if (_uid != null) return;
+      await _ensureApp();
+      final auth = _auth;
+      if (auth == null) return;
+      await _signOutQuietly(auth);
+      await prefs.remove(_usedPrefKey);
+    } catch (e) {
+      if (kDebugMode) debugPrint('AdminAuthService stale sign-out: $e');
+    }
+  }
+
+  static Future<void> _setUsedFlag(bool used) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (used) {
+        await prefs.setBool(_usedPrefKey, true);
+      } else {
+        await prefs.remove(_usedPrefKey);
+      }
+    } catch (_) {
+      // Best effort: the flag only speeds up clean-up.
     }
   }
 

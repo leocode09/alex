@@ -4,12 +4,13 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
-import '../../../helpers/identity_labels.dart';
+import '../../../helpers/display_format.dart';
 import '../../../helpers/license_gate.dart';
 import '../../../models/account_state.dart';
 import '../../../models/license_policy.dart';
 import '../../../services/admin/admin_auth_service.dart';
 import '../../../services/admin/admin_data_service.dart';
+import '../../../services/pin_service.dart';
 import '../../design_system/app_theme_extensions.dart';
 import '../../design_system/app_tokens.dart';
 import '../../design_system/widgets/app_badge.dart';
@@ -225,7 +226,7 @@ class _AdminShopDetailPageState extends State<AdminShopDetailPage> {
   }
 
   Future<void> _extend(int days) => _write(
-        'Licence extended by $days days',
+        'License extended by $days days',
         () => _service.extendShopLicense(_id, days: days),
         queuesOffline: false,
       );
@@ -319,7 +320,7 @@ class _AdminShopDetailPageState extends State<AdminShopDetailPage> {
             const AppSectionHeader(title: 'Owner'),
             _ownerPanel(data),
             const SizedBox(height: AppTokens.space3),
-            const AppSectionHeader(title: 'Licence'),
+            const AppSectionHeader(title: 'License'),
             _licencePanel(data),
             const SizedBox(height: AppTokens.space3),
             const AppSectionHeader(title: 'Features'),
@@ -459,12 +460,12 @@ class _AdminShopDetailPageState extends State<AdminShopDetailPage> {
             'Phone',
             ownerPhone == null
                 ? '—'
-                : IdentityLabels.formatPhoneForDisplay(ownerPhone),
+                : DisplayFormat.phone(ownerPhone),
           ),
           if (businessPhone != null && businessPhone != ownerPhone)
             _InfoRow(
               'Business phone',
-              IdentityLabels.formatPhoneForDisplay(businessPhone),
+              DisplayFormat.phone(businessPhone),
             ),
           if (AdminHeuristics.str(data['address']) case final address?)
             _InfoRow('Address', address),
@@ -580,7 +581,10 @@ class _AdminShopDetailPageState extends State<AdminShopDetailPage> {
                 Expanded(child: Text(LicenseGate.featureLabel(f))),
                 SizedBox(
                   width: 72,
-                  child: Checkbox(
+                  // Only features with PIN-guarded actions can be forced.
+                  child: !PinService.forceableFeatures.contains(f)
+                      ? null
+                      : Checkbox(
                     value: policy.isPinForced(f),
                     onChanged: (v) => _write(
                       v == true
@@ -668,9 +672,9 @@ class _AdminShopDetailPageState extends State<AdminShopDetailPage> {
         final ar = _memberRank(a.data);
         final br = _memberRank(b.data);
         if (ar != br) return ar.compareTo(br);
-        return IdentityLabels.memberDisplayName(a.data, uid: a.id)
+        return DisplayFormat.memberName(a.data, uid: a.id)
             .toLowerCase()
-            .compareTo(IdentityLabels.memberDisplayName(b.data, uid: b.id)
+            .compareTo(DisplayFormat.memberName(b.data, uid: b.id)
                 .toLowerCase());
       });
     final extras = context.appExtras;
@@ -681,14 +685,14 @@ class _AdminShopDetailPageState extends State<AdminShopDetailPage> {
           for (final m in sorted)
             ListTile(
               dense: true,
-              title: Text(IdentityLabels.memberDisplayName(m.data, uid: m.id)),
+              title: Text(DisplayFormat.memberName(m.data, uid: m.id)),
               subtitle: Text(
                 [
                   m.data['role'] == AccountApproval.roleOwner
                       ? 'Owner'
                       : 'Staff',
                   if (AdminHeuristics.str(m.data['phone']) case final phone?)
-                    IdentityLabels.formatPhoneForDisplay(phone),
+                    DisplayFormat.phone(phone),
                 ].join('  ·  '),
                 style: TextStyle(color: extras.muted),
               ),

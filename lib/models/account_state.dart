@@ -84,11 +84,6 @@ class AccountState {
     firebaseUnavailable: true,
   );
 
-  /// Returns a copy of this state with the [uid] set. Used by the
-  /// account service to tag lightweight states (e.g. `noAccount`) with
-  /// the logged-in user's id.
-  AccountState copyWithUid(String? uid) => _copy(uid: uid);
-
   /// Returns a copy marked as restored-from-cache (or confirmed).
   AccountState copyWithFromCache(bool fromCache) => _copy(fromCache: fromCache);
 
@@ -138,14 +133,6 @@ class AccountState {
   /// they hold the shop's LAN key (see `ShopLanKeyService`).
   bool get canShareWithShopPeers =>
       linkedShopId != null && (hasShopApproval || isAwaitingOwnerApproval);
-
-  bool get isPending =>
-      stage == AccountStage.businessPending ||
-      stage == AccountStage.staffPending;
-
-  bool get isRejected =>
-      stage == AccountStage.businessRejected ||
-      stage == AccountStage.staffRejected;
 
   bool get isOwner => role == AccountRole.owner;
   bool get isStaff => role == AccountRole.staff;

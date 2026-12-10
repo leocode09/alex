@@ -31,9 +31,4 @@ class InstallIdService {
     _cached = generated;
     return generated;
   }
-
-  /// Synchronous accessor for code paths that only need the id after
-  /// [ensure] has been awaited. Returns null if [ensure] was never
-  /// called.
-  static String? get cached => _cached;
 }

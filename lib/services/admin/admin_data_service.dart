@@ -7,6 +7,7 @@ import '../../models/account_state.dart';
 import '../../models/license_policy.dart';
 import '../cloud/firestore_paths.dart';
 import 'admin_auth_service.dart';
+import 'usage_counters.dart';
 import 'usage_recorder.dart';
 
 /// A Firestore doc as the admin panel sees it.
@@ -177,7 +178,7 @@ class AdminDataService extends ChangeNotifier {
         .collection(FirestorePaths.shopsCollection)
         .doc(shopId)
         .collection(FirestorePaths.usageDailySubcollection)
-        .where('day', isGreaterThanOrEqualTo: _dayKey(from))
+        .where('day', isGreaterThanOrEqualTo: UsageCounters.dayKey(from))
         .get();
     var appOpens = 0;
     var salesCount = 0;
@@ -299,12 +300,5 @@ class AdminDataService extends ChangeNotifier {
     if (v is num) return v.toInt();
     if (v is String) return int.tryParse(v) ?? 0;
     return 0;
-  }
-
-  static String _dayKey(DateTime at) {
-    final y = at.year.toString().padLeft(4, '0');
-    final m = at.month.toString().padLeft(2, '0');
-    final d = at.day.toString().padLeft(2, '0');
-    return '$y-$m-$d';
   }
 }
