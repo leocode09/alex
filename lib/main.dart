@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'providers/receipt_provider.dart';
 import 'providers/theme_mode_provider.dart';
 import 'routes.dart';
 import 'services/admin/device_heartbeat_service.dart';
@@ -11,7 +12,6 @@ import 'services/admin/usage_recorder.dart';
 import 'services/cloud/firebase_init.dart';
 import 'services/identity_label.dart';
 import 'services/update_service.dart';
-import 'ui/design_system/glass/glass_background.dart';
 import 'ui/themes/app_theme.dart';
 import 'ui/widgets/sync_coordinator_scope.dart';
 import 'ui/widgets/time_tamper_watcher.dart';
@@ -53,6 +53,8 @@ void main() async {
 /// Sync transports are not started here: [SyncCoordinatorScope] starts
 /// and stops them from the account / license state.
 Future<void> _bootstrapBackgroundServices() async {
+  // Shop currency for money formatted outside widgets (printing).
+  unawaited(ReceiptSettings.restoreMoneyFormat());
   await IdentityLabel.initialize();
   await FirebaseInit.ensureInitialized();
 
@@ -95,17 +97,8 @@ class POSApp extends ConsumerWidget {
         routerConfig: router,
         builder: (context, child) {
           return SyncCoordinatorScope(
-            child: Stack(
-              children: [
-                const Positioned.fill(child: GlassBackground()),
-                child ?? const SizedBox.shrink(),
-                const Positioned(
-                  top: 0,
-                  left: 0,
-                  right: 0,
-                  child: UpdateBanner(),
-                ),
-              ],
+            child: UpdateBannerHost(
+              child: child ?? const SizedBox.shrink(),
             ),
           );
         },

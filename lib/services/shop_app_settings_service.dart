@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/shop_app_settings.dart';
+import '../utils/money_format.dart';
 import 'bonus_rule_service.dart';
 import 'cloud/account_service.dart';
 
@@ -92,6 +93,9 @@ class ShopAppSettingsService {
         'receipt_settings',
         jsonEncode(settings.receipt),
       );
+      // Keep the provider-free formatter (printing, exports) in step even
+      // when no widget has built the receipt settings notifier yet.
+      MoneyFormat.current = MoneyFormat.fromMap(settings.receipt);
     }
     if (settings.tax != null) {
       await prefs.setString(

@@ -69,7 +69,8 @@ class GateSnapshot {
 class GatePaths {
   const GatePaths._();
 
-  static const String welcome = '/';
+  /// The root location. Redirect-only: the gate sends it to [landingFor].
+  static const String root = '/';
   static const String splash = '/splash';
   static const String accountLogin = '/account-login';
   static const String accountRegister = '/account-register';
@@ -82,6 +83,9 @@ class GatePaths {
   static const String pinPreferences = '/pin-preferences';
   static const String shopPinWaiting = '/shop-pin-waiting';
   static const String sales = '/sales';
+  static const String products = '/products';
+  static const String reports = '/reports';
+  static const String settings = '/settings';
   static const String about = '/about';
 }
 
@@ -91,9 +95,13 @@ class GatePaths {
 ///
 /// Order: admin escape hatch → license lock → boot (splash) → account
 /// gate → shop PIN → leave boot/account pages → PIN management rights →
-/// time tamper → no-PIN flow → login PIN → content visibility / policy.
+/// time tamper → root → no-PIN flow → login PIN → content visibility /
+/// policy.
+///
+/// The root location `/` has no page: it always resolves to
+/// [landingFor], the screen this user should see right now.
 String? resolveRedirect(GateSnapshot s, Uri location) {
-  final path = location.path.isEmpty ? GatePaths.welcome : location.path;
+  final path = location.path.isEmpty ? GatePaths.root : location.path;
 
   // The admin panel is a standalone, credential-gated escape hatch (its
   // own email + password sign-in): always reachable, even when the
@@ -107,7 +115,7 @@ String? resolveRedirect(GateSnapshot s, Uri location) {
     return path == GatePaths.licenseLocked ? null : GatePaths.licenseLocked;
   }
   if (path == GatePaths.licenseLocked) {
-    return GatePaths.sales;
+    return GatePaths.root;
   }
 
   // Boot: local PIN state not read yet, or the account is still being
@@ -147,24 +155,22 @@ String? resolveRedirect(GateSnapshot s, Uri location) {
       location.queryParameters['mode'] == 'change';
 
   // An approved cloud shop has one owner-published PIN. Owners create
-  // it; staff wait for it (they never create one).
+  // it; everyone else waits for it (they never create one).
   if (isShopPinGated(account) && !s.isShopPinReady) {
-    if (account.isStaff) {
-      return path == GatePaths.shopPinWaiting ? null : GatePaths.shopPinWaiting;
-    }
     if (account.isOwner) {
       return path == GatePaths.pinSetup && !isChangingPin
           ? null
           : GatePaths.pinSetup;
     }
+    return path == GatePaths.shopPinWaiting ? null : GatePaths.shopPinWaiting;
   }
   if (path == GatePaths.shopPinWaiting) {
-    return GatePaths.welcome;
+    return landingFor(s);
   }
 
   // Never strand a user with app access on boot / account pages.
   if (path == GatePaths.splash) {
-    return _splashTarget(location);
+    return _splashTarget(location) ?? landingFor(s);
   }
   if (_isAccountGatePath(path)) {
     // Staff awaiting approval may open the pending page (from Settings) to
@@ -172,14 +178,13 @@ String? resolveRedirect(GateSnapshot s, Uri location) {
     if (account.isAwaitingOwnerApproval && path == GatePaths.pendingApproval) {
       return null;
     }
-    return GatePaths.sales;
+    return landingFor(s);
   }
 
   // Only owners / local-only installs create or configure the PIN.
-  final canManagePin = s.canManagePin;
-  if (!canManagePin &&
+  if (!s.canManagePin &&
       (path == GatePaths.pinSetup || path == GatePaths.pinPreferences)) {
-    return pin.isPinSet ? GatePaths.sales : GatePaths.welcome;
+    return landingFor(s);
   }
 
   // Time tamper lock. With a PIN the lock page asks for it; without one
@@ -188,55 +193,84 @@ String? resolveRedirect(GateSnapshot s, Uri location) {
     return path == GatePaths.timeLock ? null : GatePaths.timeLock;
   }
   if (path == GatePaths.timeLock) {
-    return GatePaths.sales;
+    return landingFor(s);
+  }
+
+  // The root has no page of its own.
+  if (path == GatePaths.root) {
+    return landingFor(s);
   }
 
   // No PIN on this device.
   if (!pin.isPinSet) {
-    if (path == GatePaths.welcome) {
-      return null;
-    }
     if (path == GatePaths.pinSetup) {
       // First-run setup (managers only — others were bounced above).
       return isChangingPin ? GatePaths.pinSetup : null;
     }
     if (path == GatePaths.pinEntry || path == GatePaths.pinPreferences) {
-      return GatePaths.welcome;
+      return landingFor(s);
     }
-    if (!account.isAwaitingOwnerApproval) {
-      // Welcome page first; it leads to PIN setup.
-      return GatePaths.welcome;
+    if (_mustCreatePin(s)) {
+      return GatePaths.pinSetup;
     }
-    // Staff awaiting owner approval use the POS without a PIN until the
-    // owner's PIN is imported on approval.
+    // Staff awaiting owner approval (and installs that cannot get a PIN)
+    // use the POS without one until the owner's PIN is imported.
     return _contentRedirect(s, path);
   }
 
   // PIN set.
-  if (!s.unlocked) {
-    if (pin.requireLoginPin) {
-      return path == GatePaths.pinEntry ? null : GatePaths.pinEntry;
-    }
-    if (path == GatePaths.pinSetup && !isChangingPin) {
-      // A PIN already exists; first-run setup is over.
-      return GatePaths.welcome;
-    }
-  } else if (path == GatePaths.welcome ||
-      path == GatePaths.pinEntry ||
+  if (!s.unlocked && pin.requireLoginPin) {
+    return path == GatePaths.pinEntry ? null : GatePaths.pinEntry;
+  }
+  if (path == GatePaths.pinEntry ||
       (path == GatePaths.pinSetup && !isChangingPin)) {
-    return firstVisibleRoute(s);
+    // Unlocked (or no login PIN): nothing to enter, and first-run setup
+    // is over once a PIN exists.
+    return landingFor(s);
   }
 
   return _contentRedirect(s, path);
 }
 
+/// The screen a user with app access should see when no particular page
+/// was asked for (cold start, the root location, leaving a lock or
+/// account page). Never returns [GatePaths.root].
+///
+/// Only meaningful once the license, boot and account gates passed.
+String landingFor(GateSnapshot s) {
+  final account = s.account;
+  if (isShopPinGated(account) && !s.isShopPinReady) {
+    return account.isOwner ? GatePaths.pinSetup : GatePaths.shopPinWaiting;
+  }
+  if (s.timeTampered) {
+    return GatePaths.timeLock;
+  }
+  if (!s.pin.isPinSet) {
+    return _mustCreatePin(s) ? GatePaths.pinSetup : firstVisibleRoute(s);
+  }
+  if (!s.unlocked && s.pin.requireLoginPin) {
+    return GatePaths.pinEntry;
+  }
+  return firstVisibleRoute(s);
+}
+
+/// A device without a PIN that may create one does so before using the
+/// app (owners, local-only installs). Staff awaiting approval never do.
+bool _mustCreatePin(GateSnapshot s) =>
+    !s.pin.isPinSet && s.canManagePin && !s.account.isAwaitingOwnerApproval;
+
 /// Hidden-by-preference and policy-disabled routes fall back to the
 /// first route that is visible and enabled.
 String? _contentRedirect(GateSnapshot s, String path) {
-  if (!_isPathVisibilityExempt(path) && isRouteHiddenByPreferences(path, s)) {
-    return firstVisibleRoute(s);
+  if (_isPathVisibilityExempt(path)) {
+    return null;
   }
-  if (isRouteDisabledByPolicy(path, s)) {
+  if (!isRouteAvailable(
+    path,
+    s.pin,
+    reportsEnabled: s.reportsEnabled,
+    cloudSyncEnabled: s.cloudSyncEnabled,
+  )) {
     return firstVisibleRoute(s);
   }
   return null;
@@ -278,20 +312,6 @@ const List<String> _customerFeatureKeys = [
   'deleteCustomer',
 ];
 
-const List<String> _employeeFeatureKeys = [
-  'viewEmployees',
-  'addEmployee',
-  'editEmployee',
-  'deleteEmployee',
-];
-
-const List<String> _storeFeatureKeys = [
-  'viewStores',
-  'addStore',
-  'editStore',
-  'deleteStore',
-];
-
 const List<String> _reportFeatureKeys = [
   'reports',
   'viewFinancialReports',
@@ -302,8 +322,12 @@ const List<String> _reportFeatureKeys = [
 bool _anyVisible(PinState pin, List<String> keys) =>
     keys.any(pin.isFeatureVisible);
 
+/// Whether [path] is [prefix] itself or one of its sub-routes.
+bool _under(String path, String prefix) =>
+    path == prefix || path.startsWith('$prefix/');
+
 bool _isPathVisibilityExempt(String path) {
-  return path == GatePaths.welcome ||
+  return path == GatePaths.root ||
       path == GatePaths.pinEntry ||
       path == GatePaths.pinSetup ||
       path == GatePaths.pinPreferences ||
@@ -314,75 +338,88 @@ bool _isPathVisibilityExempt(String path) {
 }
 
 /// Routes an admin switched off in the license policy.
-bool isRouteDisabledByPolicy(String path, GateSnapshot s) {
-  if (path.startsWith('/reports')) {
-    return !s.reportsEnabled;
+bool isRouteDisabledByPolicy(String path, GateSnapshot s) =>
+    _isDisabledByPolicy(
+      path,
+      reportsEnabled: s.reportsEnabled,
+      cloudSyncEnabled: s.cloudSyncEnabled,
+    );
+
+bool _isDisabledByPolicy(
+  String path, {
+  required bool reportsEnabled,
+  required bool cloudSyncEnabled,
+}) {
+  if (_under(path, GatePaths.reports)) {
+    return !reportsEnabled;
   }
-  if (path.startsWith('/cloud-sync')) {
-    return !s.cloudSyncEnabled;
+  if (_under(path, '/cloud-sync')) {
+    return !cloudSyncEnabled;
   }
   return false;
 }
 
 /// Routes the owner hid from navigation in the PIN preferences.
-bool isRouteHiddenByPreferences(String path, GateSnapshot s) {
-  final pin = s.pin;
-  if (path.startsWith('/sales')) {
+bool isRouteHiddenByPreferences(String path, GateSnapshot s) =>
+    _isHiddenByPreferences(path, s.pin);
+
+bool _isHiddenByPreferences(String path, PinState pin) {
+  if (_under(path, GatePaths.sales)) {
     return !_anyVisible(pin, _salesFeatureKeys);
   }
-  if (path.startsWith('/products') || path.startsWith('/product')) {
+  if (_under(path, GatePaths.products)) {
     return !_anyVisible(pin, _productFeatureKeys);
   }
-  if (path.startsWith('/reports')) {
+  if (_under(path, GatePaths.reports)) {
     return !_anyVisible(pin, _reportFeatureKeys);
   }
-  if (path.startsWith('/settings')) {
+  if (_under(path, GatePaths.settings)) {
     return !pin.isFeatureVisible('settings');
   }
-  if (path.startsWith('/inventory')) {
+  if (_under(path, '/inventory')) {
     return !pin.isFeatureVisible('adjustStock');
   }
-  if (path.startsWith('/categories')) {
+  if (_under(path, '/categories')) {
     return !_anyVisible(pin, _categoryFeatureKeys);
   }
-  if (path.startsWith('/customers') || path.startsWith('/customer')) {
+  if (_under(path, '/customers')) {
     return !_anyVisible(pin, _customerFeatureKeys);
   }
-  if (path.startsWith('/employees') || path.startsWith('/employee')) {
-    return !_anyVisible(pin, _employeeFeatureKeys);
-  }
-  if (path.startsWith('/stores') || path.startsWith('/store')) {
-    return !_anyVisible(pin, _storeFeatureKeys);
-  }
-  if (path.startsWith('/hardware')) {
+  if (_under(path, '/hardware')) {
     return !pin.isFeatureVisible('hardwareSetup');
   }
-  if (path.startsWith('/lan') || path.startsWith('/cloud-sync')) {
+  if (_under(path, '/lan') || _under(path, '/cloud-sync')) {
     return !pin.isFeatureVisible('dataSync');
-  }
-  if (path.startsWith('/promotions')) {
-    return !pin.isFeatureVisible('managePromotions');
-  }
-  if (path.startsWith('/notifications')) {
-    return !pin.isFeatureVisible('viewNotifications');
   }
   return false;
 }
 
+/// Whether [path] is neither hidden by the owner's preferences nor
+/// disabled by the license policy. One implementation shared by the
+/// router gate and the shell's navigation bar, over in-memory state only.
+bool isRouteAvailable(
+  String path,
+  PinState pin, {
+  bool reportsEnabled = true,
+  bool cloudSyncEnabled = true,
+}) {
+  return !_isHiddenByPreferences(path, pin) &&
+      !_isDisabledByPolicy(
+        path,
+        reportsEnabled: reportsEnabled,
+        cloudSyncEnabled: cloudSyncEnabled,
+      );
+}
+
 const List<String> _landingCandidates = [
-  '/sales',
-  '/products',
-  '/reports',
-  '/settings',
-  '/stores',
-  '/employees',
+  GatePaths.sales,
+  GatePaths.products,
+  GatePaths.reports,
+  GatePaths.settings,
   '/customers',
   '/categories',
   '/inventory',
-  '/hardware',
   '/lan',
-  '/promotions',
-  '/notifications',
 ];
 
 /// First route that is neither hidden by preferences nor disabled by the
@@ -390,14 +427,55 @@ const List<String> _landingCandidates = [
 /// re-enable something) or the always-available About page.
 String firstVisibleRoute(GateSnapshot s) {
   for (final route in _landingCandidates) {
-    if (!isRouteHiddenByPreferences(route, s) &&
-        !isRouteDisabledByPolicy(route, s)) {
+    if (isRouteAvailable(
+      route,
+      s.pin,
+      reportsEnabled: s.reportsEnabled,
+      cloudSyncEnabled: s.cloudSyncEnabled,
+    )) {
       return route;
     }
   }
   return s.canManagePin && s.pin.isPinSet
       ? GatePaths.pinPreferences
       : GatePaths.about;
+}
+
+// ---------------------------------------------------------------------------
+// Shell navigation
+// ---------------------------------------------------------------------------
+
+/// The destinations of the main navigation bar, in display order.
+enum ShellTab {
+  sales(GatePaths.sales),
+  inventory(GatePaths.products),
+  reports(GatePaths.reports),
+  more(GatePaths.settings);
+
+  const ShellTab(this.route);
+
+  /// Where tapping the tab goes.
+  final String route;
+}
+
+/// Shell routes opened from the Inventory tab: the catalog, categories,
+/// the stock overview and the daily stock sheet.
+const List<String> _inventoryTabPrefixes = [
+  GatePaths.products,
+  '/categories',
+  '/inventory',
+];
+
+/// The tab a shell [path] belongs to, so the bar keeps highlighting the
+/// tab the user came from. Everything that is not Sales, Inventory or
+/// Reports is opened from More (Settings).
+ShellTab shellTabFor(String path) {
+  if (_under(path, GatePaths.sales)) return ShellTab.sales;
+  if (_inventoryTabPrefixes.any((prefix) => _under(path, prefix))) {
+    return ShellTab.inventory;
+  }
+  if (_under(path, GatePaths.reports)) return ShellTab.reports;
+  return ShellTab.more;
 }
 
 // ---------------------------------------------------------------------------
@@ -420,7 +498,7 @@ bool _isAccountGatePath(String path) =>
 /// Splash location that remembers where the user was going.
 String _splashFor(Uri location) {
   final target = location.toString();
-  if (location.path.isEmpty || location.path == GatePaths.welcome) {
+  if (location.path.isEmpty || location.path == GatePaths.root) {
     return GatePaths.splash;
   }
   return Uri(
@@ -429,16 +507,18 @@ String _splashFor(Uri location) {
   ).toString();
 }
 
-/// Where to continue after the splash page (the remembered location, or
-/// the welcome page).
-String _splashTarget(Uri location) {
+/// The remembered location to continue to after the splash page, or null
+/// when there is none (or it is unsafe), meaning "the landing screen".
+String? _splashTarget(Uri location) {
   final from = location.queryParameters['from'];
   if (from == null || !from.startsWith('/') || from.startsWith('//')) {
-    return GatePaths.welcome;
+    return null;
   }
   final parsed = Uri.tryParse(from);
-  if (parsed == null || parsed.path == GatePaths.splash) {
-    return GatePaths.welcome;
+  if (parsed == null ||
+      parsed.path == GatePaths.splash ||
+      parsed.path == GatePaths.root) {
+    return null;
   }
   return from;
 }

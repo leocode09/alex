@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -40,14 +38,11 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
   bool _unlocked = false;
 
   final TextEditingController _searchController = TextEditingController();
-  Timer? _searchDebounce;
   String _query = '';
 
+  // AppSearchField debounces typing itself.
   void _onSearchChanged(String value) {
-    _searchDebounce?.cancel();
-    _searchDebounce = Timer(const Duration(milliseconds: 220), () {
-      if (mounted) setState(() => _query = value.trim().toLowerCase());
-    });
+    setState(() => _query = value.trim().toLowerCase());
   }
 
   /// Rows whose product name, barcode, SKU or category matches the search.
@@ -69,7 +64,6 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
 
   @override
   void dispose() {
-    _searchDebounce?.cancel();
     _searchController.dispose();
     for (final node in _focusNodes.values) {
       node.dispose();

@@ -41,27 +41,6 @@ class SettingsPage extends ConsumerWidget {
             padding: const EdgeInsets.all(16),
             children: [
               _buildSectionHeader(context, 'General'),
-              if (isVisible('viewStores'))
-                _buildSettingTile(
-                  context,
-                  'Store Profile',
-                  'Manage store details and branding',
-                  Icons.store_outlined,
-                  onTap: () async {
-                    if (await PinProtection.requirePinIfNeeded(
-                      context,
-                      isRequired: () =>
-                          PinService().isPinRequiredForViewStores(),
-                      title: 'Stores Access',
-                      subtitle: 'Enter PIN to view stores',
-                    )) {
-                      if (!context.mounted) {
-                        return;
-                      }
-                      context.push('/stores');
-                    }
-                  },
-                ),
               if (isVisible('hardwareSetup'))
                 _buildSettingTile(
                   context,
@@ -120,27 +99,6 @@ class SettingsPage extends ConsumerWidget {
                         return;
                       }
                       context.push('/cloud-sync');
-                    }
-                  },
-                ),
-              if (isVisible('managePromotions'))
-                _buildSettingTile(
-                  context,
-                  'Promotions',
-                  'Discounts and loyalty programs',
-                  Icons.local_offer_outlined,
-                  onTap: () async {
-                    if (await PinProtection.requirePinIfNeeded(
-                      context,
-                      isRequired: () =>
-                          PinService().isPinRequiredForManagePromotions(),
-                      title: 'Promotions',
-                      subtitle: 'Enter PIN to manage promotions',
-                    )) {
-                      if (!context.mounted) {
-                        return;
-                      }
-                      context.push('/promotions');
                     }
                   },
                 ),
@@ -232,27 +190,6 @@ class SettingsPage extends ConsumerWidget {
                     ? _PendingStaffBadge(shopId: account.shopId!)
                     : null,
               ),
-              if (isVisible('viewEmployees'))
-                _buildSettingTile(
-                  context,
-                  'Employees',
-                  'Manage staff and permissions',
-                  Icons.people_outline,
-                  onTap: () async {
-                    if (await PinProtection.requirePinIfNeeded(
-                      context,
-                      isRequired: () =>
-                          PinService().isPinRequiredForViewEmployees(),
-                      title: 'Employees',
-                      subtitle: 'Enter PIN to view employees',
-                    )) {
-                      if (!context.mounted) {
-                        return;
-                      }
-                      context.push('/employees');
-                    }
-                  },
-                ),
               if (account.isStaff ||
                   isVisible('settings') ||
                   isVisible('changePin'))
@@ -284,27 +221,6 @@ class SettingsPage extends ConsumerWidget {
                 Icons.brightness_6_outlined,
                 onTap: () => _showThemeOptions(context, ref, themeMode),
               ),
-              if (isVisible('viewNotifications'))
-                _buildSettingTile(
-                  context,
-                  'Notifications',
-                  'Manage alerts and sounds',
-                  Icons.notifications_outlined,
-                  onTap: () async {
-                    if (await PinProtection.requirePinIfNeeded(
-                      context,
-                      isRequired: () =>
-                          PinService().isPinRequiredForViewNotifications(),
-                      title: 'Notifications',
-                      subtitle: 'Enter PIN to view notifications',
-                    )) {
-                      if (!context.mounted) {
-                        return;
-                      }
-                      context.push('/notifications');
-                    }
-                  },
-                ),
               const SizedBox(height: 24),
               _buildSectionHeader(context, 'Support'),
               _buildSettingTile(
@@ -439,46 +355,42 @@ class SettingsPage extends ConsumerWidget {
   }) {
     final theme = Theme.of(context);
     final extras = context.appExtras;
+    // AppPanel is a Material, so the ListTile's ripple shows on it.
     return AppPanel(
       margin: const EdgeInsets.only(bottom: 8),
-      // The panel's coloured box sits above the page's Material, so without
-      // this layer the tap ripple is hidden and taps feel unresponsive.
-      child: Material(
-        type: MaterialType.transparency,
-        child: ListTile(
-          leading: Icon(icon, color: theme.colorScheme.primary, size: 22),
-          title: Text(
-            title,
-            style: theme.textTheme.titleSmall?.copyWith(
-              fontWeight: FontWeight.w700,
-            ),
+      child: ListTile(
+        leading: Icon(icon, color: theme.colorScheme.primary, size: 22),
+        title: Text(
+          title,
+          style: theme.textTheme.titleSmall?.copyWith(
+            fontWeight: FontWeight.w700,
           ),
-          subtitle: Text(
-            subtitle,
-            style: theme.textTheme.bodySmall?.copyWith(
-              color: extras.muted,
-              fontSize: 12,
-            ),
-          ),
-          trailing: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (badge != null) ...[
-                badge,
-                const SizedBox(width: 8),
-              ],
-              Icon(
-                Icons.arrow_forward_ios,
-                size: 14,
-                color: extras.muted,
-              ),
-            ],
-          ),
-          onTap: onTap,
-          onLongPress: onLongPress,
-          contentPadding:
-              const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
         ),
+        subtitle: Text(
+          subtitle,
+          style: theme.textTheme.bodySmall?.copyWith(
+            color: extras.muted,
+            fontSize: 12,
+          ),
+        ),
+        trailing: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (badge != null) ...[
+              badge,
+              const SizedBox(width: 8),
+            ],
+            Icon(
+              Icons.arrow_forward_ios,
+              size: 14,
+              color: extras.muted,
+            ),
+          ],
+        ),
+        onTap: onTap,
+        onLongPress: onLongPress,
+        contentPadding:
+            const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
       ),
     );
   }
