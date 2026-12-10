@@ -267,8 +267,7 @@ class CloudSyncService extends ChangeNotifier {
     } else if (state.cursors.isNotEmpty &&
         !await _syncService.hasLocalBusinessData()) {
       // Local data was wiped but cursors survived: pull from scratch.
-      state.reset();
-      state.pushedTombstones.addAll(await _syncService.allTombstoneKeys());
+      await _prepareFreshPull(state);
       stateChanged = true;
     }
     // Detect the old full-snapshot sync before its prefs are removed.
@@ -388,12 +387,28 @@ class CloudSyncService extends ChangeNotifier {
     return cleared;
   }
 
+  /// Local data was wiped on purpose (Settings → Clear All Data): forget
+  /// [shopId]'s pull cursors and push watermark so the next start downloads
+  /// the shop from scratch. Call while sync is stopped.
+  Future<void> resetForFreshPull(String shopId) async {
+    final state = await CloudSyncState.load(shopId);
+    await _prepareFreshPull(state);
+    await _saveState(state);
+  }
+
+  /// Fresh first sync for [state]'s shop, without re-uploading the local
+  /// tombstones (they are already in the cloud or belong to another shop).
+  Future<void> _prepareFreshPull(CloudSyncState state) async {
+    state.reset();
+    state.pushedTombstones.addAll(await _syncService.allTombstoneKeys());
+  }
+
   // ======================= PUSH =======================
 
   /// Debounced upload of local changes. Safe on hot paths: returns
   /// immediately, never starts the service, never throws.
-  Future<void> triggerSync({String reason = 'update'}) {
-    if (!_running || _blockedByShopMismatch) return Future<void>.value();
+  void triggerSync({String reason = 'update'}) {
+    if (!_running || _blockedByShopMismatch) return;
     _debounceTimer?.cancel();
     _debounceTimer = Timer(_syncDebounce, () {
       final last = _lastPushAt;
@@ -406,7 +421,6 @@ class CloudSyncService extends ChangeNotifier {
         unawaited(_push(reason));
       }
     });
-    return Future<void>.value();
   }
 
   /// "Sync now": re-attaches failed listeners and uploads immediately.
@@ -525,7 +539,7 @@ class CloudSyncService extends ChangeNotifier {
           SyncService.peerRelayWindow + const Duration(seconds: 3),
           () {
             _deferredPushTimer = null;
-            unawaited(triggerSync(reason: 'peer_relay'));
+            triggerSync(reason: 'peer_relay');
           },
         );
       }
@@ -569,7 +583,7 @@ class CloudSyncService extends ChangeNotifier {
       // this upload waited for its acknowledgement) runs now.
       if (_running && (_pendingPush || (gen == _generation && hasBacklog))) {
         _pendingPush = false;
-        unawaited(triggerSync(reason: 'coalesced'));
+        triggerSync(reason: 'coalesced');
       }
     }
   }
@@ -875,7 +889,10 @@ class CloudSyncService extends ChangeNotifier {
         () => ShopAppSettingsService().mergeIncoming(incoming),
       );
       if (merged) {
-        SyncEventBus.instance.emit(reason: 'cloud_app_settings');
+        SyncEventBus.instance.emit(
+          reason: 'cloud_app_settings',
+          collections: const {SyncEvent.settings},
+        );
         _addAction(
           reason: 'pull_settings',
           message: 'Updated shop settings from the owner.',

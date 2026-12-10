@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 
 import '../../helpers/license_gate.dart';
 import '../../models/license_policy.dart';
+import '../../models/sync_data.dart';
 import '../../repositories/sale_repository.dart';
 import '../bonus_rule_service.dart';
 import '../cloud/firebase_init.dart';
@@ -87,7 +88,10 @@ class LocalRetentionService {
       await _saleRepo.setRetentionWatermark(cutoff);
 
       if (removed > 0) {
-        SyncEventBus.instance.emit(reason: 'retention_evict');
+        SyncEventBus.instance.emit(
+          reason: 'retention_evict',
+          collections: const {SyncCollections.sales},
+        );
         if (kDebugMode) {
           debugPrint('LocalRetention: evicted $removed old sale(s).');
         }

@@ -1,7 +1,9 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../models/customer.dart';
 import '../models/sale.dart';
+import '../models/sync_data.dart';
 import '../repositories/sale_repository.dart';
+import '../utils/date_ranges.dart';
 import 'customer_provider.dart';
 import 'sync_events_provider.dart';
 
@@ -14,31 +16,24 @@ final saleRepositoryProvider = Provider<SaleRepository>((ref) {
 final editingReceiptProvider = StateProvider<Sale?>((ref) => null);
 
 // All sales provider — the single source of truth for the sale ledger.
-// The metric providers below derive from this shared list so a sync event
-// triggers one repository read instead of a dozen.
+// The metric providers below derive from this shared list. The repository
+// keeps the decoded ledger in memory, so a reload is a cheap copy.
 final salesProvider = FutureProvider<List<Sale>>((ref) async {
-  ref.watch(syncEventsProvider);
+  ref.watch(syncChangesProvider(SyncCollections.sales));
   final repository = ref.watch(saleRepositoryProvider);
-  return await repository.getAllSales();
+  return repository.getAllSales();
 });
 
-// Mirrors SaleRepository.getSalesByDateRange semantics
-// (created_at > start AND created_at < end).
-bool _inRange(Sale sale, DateTime start, DateTime end) =>
-    sale.createdAt.isAfter(start) && sale.createdAt.isBefore(end);
+List<Sale> _salesIn(List<Sale> sales, DayRange range) =>
+    sales.where((s) => range.contains(s.createdAt)).toList();
 
-DateTime _startOfDay(DateTime day) => DateTime(day.year, day.month, day.day);
-
-DateTime _endOfDay(DateTime day) =>
-    DateTime(day.year, day.month, day.day, 23, 59, 59);
+double _revenue(Iterable<Sale> sales) =>
+    sales.fold<double>(0.0, (sum, s) => sum + s.total);
 
 // Today's sales provider
 final todaysSalesProvider = FutureProvider<List<Sale>>((ref) async {
   final sales = await ref.watch(salesProvider.future);
-  final now = DateTime.now();
-  final start = _startOfDay(now);
-  final end = _endOfDay(now);
-  return sales.where((s) => _inRange(s, start, end)).toList();
+  return _salesIn(sales, DayRange.today());
 });
 
 // Today's sales count provider
@@ -50,19 +45,7 @@ final todaysSalesCountProvider = FutureProvider<int>((ref) async {
 // Today's revenue provider
 final todaysRevenueProvider = FutureProvider<double>((ref) async {
   final sales = await ref.watch(todaysSalesProvider.future);
-  return sales.fold<double>(0.0, (sum, s) => sum + s.total);
-});
-
-// Total revenue provider
-final totalRevenueProvider = FutureProvider<double>((ref) async {
-  final sales = await ref.watch(salesProvider.future);
-  return sales.fold<double>(0.0, (sum, s) => sum + s.total);
-});
-
-// Total sales count provider
-final totalSalesCountProvider = FutureProvider<int>((ref) async {
-  final sales = await ref.watch(salesProvider.future);
-  return sales.length;
+  return _revenue(sales);
 });
 
 // Top selling products provider (product name -> base units sold, top 10)
@@ -100,31 +83,25 @@ final productRevenueByNameProvider =
 // Weekly sales provider (last 7 days including today)
 final weeklySalesProvider = FutureProvider<List<Sale>>((ref) async {
   final sales = await ref.watch(salesProvider.future);
-  final now = DateTime.now();
-  final start = _startOfDay(now).subtract(const Duration(days: 6));
-  final end = _endOfDay(now);
-  return sales.where((s) => _inRange(s, start, end)).toList();
+  return _salesIn(sales, DayRange.lastDays(7));
 });
 
 // Weekly revenue provider
 final weeklyRevenueProvider = FutureProvider<double>((ref) async {
   final sales = await ref.watch(weeklySalesProvider.future);
-  return sales.fold<double>(0.0, (sum, s) => sum + s.total);
+  return _revenue(sales);
 });
 
 // Yesterday's sales provider
 final yesterdaysSalesProvider = FutureProvider<List<Sale>>((ref) async {
   final sales = await ref.watch(salesProvider.future);
-  final yesterday = DateTime.now().subtract(const Duration(days: 1));
-  final start = _startOfDay(yesterday);
-  final end = _endOfDay(yesterday);
-  return sales.where((s) => _inRange(s, start, end)).toList();
+  return _salesIn(sales, DayRange.yesterday());
 });
 
 // Yesterday's revenue provider
 final yesterdaysRevenueProvider = FutureProvider<double>((ref) async {
   final sales = await ref.watch(yesterdaysSalesProvider.future);
-  return sales.fold<double>(0.0, (sum, s) => sum + s.total);
+  return _revenue(sales);
 });
 
 // Yesterday's sales count provider
@@ -133,15 +110,11 @@ final yesterdaysSalesCountProvider = FutureProvider<int>((ref) async {
   return sales.length;
 });
 
-// Last week revenue provider (days 13..7 before today)
+// Last week revenue provider: the 7 days before the last 7 (days 13..7
+// before today, both included).
 final lastWeekRevenueProvider = FutureProvider<double>((ref) async {
   final sales = await ref.watch(salesProvider.future);
-  final now = DateTime.now();
-  final start = _startOfDay(now).subtract(const Duration(days: 13));
-  final end = _startOfDay(now).subtract(const Duration(days: 7));
-  return sales
-      .where((s) => _inRange(s, start, end))
-      .fold<double>(0.0, (sum, s) => sum + s.total);
+  return _revenue(_salesIn(sales, DayRange.lastDays(7).previous()));
 });
 
 /// Aggregate snapshot for the customer management dashboard. One per

@@ -154,7 +154,7 @@ class SyncCoordinator {
       unawaited(_schedule(resumed: true));
     }
     unawaited(LanSyncService().onNetworkResume());
-    unawaited(DataSyncTriggers.trigger(reason: 'resume'));
+    DataSyncTriggers.trigger(reason: 'resume');
   }
 
   /// Cloud Sync page "Clear local data and sync": wipes another shop's data

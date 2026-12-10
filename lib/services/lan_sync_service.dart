@@ -1590,15 +1590,12 @@ class LanSyncService extends ChangeNotifier {
     if (!data.hasContent) return;
     _importQueue = _importQueue.then((_) async {
       try {
-        final result = await _syncService.importData(
-          data,
-          strategy: SyncStrategy.merge,
-        );
+        final result = await _syncService.importData(data);
         if (result.success && result.changed) {
           // Relay what peers sent to the cloud (no-op unless cloud sync
           // runs). Records older than the push watermark are queued by
           // SyncService.pendingCloudRelay.
-          unawaited(CloudSyncService().triggerSync(reason: 'lan_import'));
+          CloudSyncService().triggerSync(reason: 'lan_import');
         }
         _addLog(
           result.success

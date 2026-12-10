@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../services/data_sync_triggers.dart';
 import '../services/shop_app_settings_service.dart';
+import '../services/sync_event_bus.dart';
 import 'sync_events_provider.dart';
 
 class ReceiptSettings {
@@ -59,7 +60,7 @@ class ReceiptSettings {
 
 class ReceiptSettingsNotifier extends StateNotifier<ReceiptSettings> {
   ReceiptSettingsNotifier(this._ref) : super(ReceiptSettings()) {
-    _ref.listen(syncEventsProvider, (previous, next) {
+    _ref.listen(syncChangesProvider(SyncEvent.settings), (previous, next) {
       if (next.hasValue) {
         reloadFromDisk();
       }
@@ -79,15 +80,19 @@ class ReceiptSettingsNotifier extends StateNotifier<ReceiptSettings> {
 
   Future<void> reloadFromDisk() => _loadSettings();
 
-  Future<void> updateSettings(ReceiptSettings settings) async {
+  /// Saves the receipt header. Returns false (and changes nothing) when
+  /// this account may not edit shop settings: only the owner publishes
+  /// them, staff phones receive the owner's copy through sync.
+  Future<bool> updateSettings(ReceiptSettings settings) async {
     if (!await ShopAppSettingsService().canEditShopSettings()) {
-      return;
+      return false;
     }
     state = settings;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString('receipt_settings', jsonEncode(settings.toMap()));
     await ShopAppSettingsService().touchLocal();
-    await DataSyncTriggers.trigger(reason: 'receipt_settings_updated');
+    DataSyncTriggers.trigger(reason: 'receipt_settings_updated');
+    return true;
   }
 }
 

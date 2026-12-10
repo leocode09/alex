@@ -12,6 +12,7 @@ import '../../../providers/inventory_movement_provider.dart';
 import '../../../models/customer.dart';
 import '../../../models/product.dart';
 import '../../../models/sale.dart';
+import '../../../models/sync_data.dart';
 import '../../../providers/customer_provider.dart';
 import '../../../providers/printer_provider.dart';
 import '../../../providers/receipt_provider.dart';
@@ -800,7 +801,7 @@ class _SalesPageState extends ConsumerState<SalesPage>
           }
           // Fan-out to LAN/Cloud sync runs in the background so
           // network round-trips never block the checkout spinner.
-          unawaited(DataSyncTriggers.trigger(reason: 'receipt_updated'));
+          DataSyncTriggers.trigger(reason: 'receipt_updated');
 
           // Clear editing state
           ref.read(editingReceiptProvider.notifier).state = null;
@@ -861,14 +862,22 @@ class _SalesPageState extends ConsumerState<SalesPage>
                 );
                 await saleRepo.updateSale(sale);
               }
-              SyncEventBus.instance.emit(reason: 'customer_updated');
+              // Only the customer views need a reload (sales are refreshed
+              // below), so the ledger is not reloaded twice per checkout.
+              SyncEventBus.instance.emit(
+                reason: 'customer_updated',
+                collections: const {
+                  SyncCollections.customers,
+                  SyncCollections.customerCreditEntries,
+                },
+              );
             } catch (e) {
               debugPrint('BonusEngine.applyForNewSale failed: $e');
             }
           }
           // Fan-out to LAN/Cloud sync runs in the background so
           // network round-trips never block the checkout spinner.
-          unawaited(DataSyncTriggers.trigger(reason: 'sale_created'));
+          DataSyncTriggers.trigger(reason: 'sale_created');
 
           // Receipt printing happens off the spinner path: BLE chunked
           // writes can take several seconds, and the sale is already
@@ -903,20 +912,10 @@ class _SalesPageState extends ConsumerState<SalesPage>
         rethrow;
       }
 
-      // 4. Update UI State
+      // 4. Update UI State (derived providers follow their source)
       ref.invalidate(productsProvider);
-      ref.invalidate(lowStockProductsProvider);
-      ref.invalidate(totalInventoryValueProvider);
-      ref.invalidate(todaysSalesCountProvider);
-      ref.invalidate(todaysRevenueProvider);
       ref.invalidate(salesProvider);
-      ref.invalidate(totalRevenueProvider);
-      ref.invalidate(totalSalesCountProvider);
       ref.invalidate(inventoryMovementsProvider);
-      ref.invalidate(inventoryVariancesProvider);
-      ref.invalidate(inventoryVarianceStatsProvider);
-      ref.invalidate(productInventoryMovementsProvider);
-      ref.invalidate(productInventoryVariancesProvider);
 
       // 5. Clear Local State
       setState(() {

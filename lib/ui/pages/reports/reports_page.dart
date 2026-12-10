@@ -2236,7 +2236,7 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
               Navigator.pop(context);
               if (success) {
                 ref.invalidate(expensesProvider);
-                await DataSyncTriggers.trigger(reason: 'expense_added');
+                DataSyncTriggers.trigger(reason: 'expense_added');
               }
               if (!context.mounted) {
                 return;
@@ -2285,7 +2285,7 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
               Navigator.pop(context);
               if (success) {
                 ref.invalidate(expensesProvider);
-                await DataSyncTriggers.trigger(reason: 'expense_deleted');
+                DataSyncTriggers.trigger(reason: 'expense_deleted');
               }
               if (!context.mounted) {
                 return;

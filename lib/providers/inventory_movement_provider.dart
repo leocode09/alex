@@ -1,6 +1,7 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../models/inventory_movement.dart';
 import '../repositories/inventory_movement_repository.dart';
+import '../models/sync_data.dart';
 import 'sync_events_provider.dart';
 
 final inventoryMovementRepositoryProvider =
@@ -8,42 +9,49 @@ final inventoryMovementRepositoryProvider =
   return InventoryMovementRepository();
 });
 
+/// The movement log (newest first) — the single repository read; every
+/// provider below derives from it.
 final inventoryMovementsProvider =
     FutureProvider<List<InventoryMovement>>((ref) async {
-  ref.watch(syncEventsProvider);
+  ref.watch(syncChangesProvider(SyncCollections.inventoryMovements));
   final repository = ref.watch(inventoryMovementRepositoryProvider);
   return repository.getAllMovements();
 });
 
+List<InventoryMovement> _take(Iterable<InventoryMovement> movements, int limit) =>
+    movements.take(limit).toList();
+
 final productInventoryMovementsProvider =
     FutureProvider.family<List<InventoryMovement>, String>(
         (ref, productId) async {
-  ref.watch(syncEventsProvider);
-  final repository = ref.watch(inventoryMovementRepositoryProvider);
-  return repository.getMovementsByProduct(productId, limit: 50);
+  final movements = await ref.watch(inventoryMovementsProvider.future);
+  return _take(movements.where((m) => m.productId == productId), 50);
+});
+
+/// Every variance (stock count) movement, newest first.
+final _allVariancesProvider =
+    FutureProvider<List<InventoryMovement>>((ref) async {
+  final movements = await ref.watch(inventoryMovementsProvider.future);
+  return movements.where((m) => m.isVariance).toList();
 });
 
 final inventoryVariancesProvider =
     FutureProvider<List<InventoryMovement>>((ref) async {
-  ref.watch(syncEventsProvider);
-  final repository = ref.watch(inventoryMovementRepositoryProvider);
-  return repository.getVarianceMovements(limit: 200);
+  final variances = await ref.watch(_allVariancesProvider.future);
+  return _take(variances, 200);
 });
 
 final productInventoryVariancesProvider =
     FutureProvider.family<List<InventoryMovement>, String>(
         (ref, productId) async {
-  ref.watch(syncEventsProvider);
-  final repository = ref.watch(inventoryMovementRepositoryProvider);
-  return repository.getVarianceMovementsByProduct(productId, limit: 100);
+  final variances = await ref.watch(_allVariancesProvider.future);
+  return _take(variances.where((m) => m.productId == productId), 100);
 });
 
 final inventoryVarianceStatsProvider =
     FutureProvider<InventoryVarianceStats>((ref) async {
-  ref.watch(syncEventsProvider);
-  final repository = ref.watch(inventoryMovementRepositoryProvider);
-  final movements = await repository.getVarianceMovements();
-  return InventoryVarianceStats.fromMovements(movements);
+  final variances = await ref.watch(_allVariancesProvider.future);
+  return InventoryVarianceStats.fromMovements(variances);
 });
 
 class InventoryVarianceStats {

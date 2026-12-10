@@ -687,7 +687,7 @@ Future<void> showCustomerRepaymentDialog(
                       );
                   SyncEventBus.instance
                       .emit(reason: 'customer_repayment');
-                  await DataSyncTriggers.trigger(
+                  DataSyncTriggers.trigger(
                       reason: 'customer_repayment');
                   // Reprint each updated receipt so the customer leaves
                   // with paper proof of the new paid / amount-due totals.

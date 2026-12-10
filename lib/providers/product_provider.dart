@@ -5,6 +5,7 @@ import '../models/product.dart';
 import '../repositories/product_repository.dart';
 import '../services/data_sync_triggers.dart';
 import 'inventory_movement_provider.dart';
+import '../models/sync_data.dart';
 import 'sync_events_provider.dart';
 
 // Repository provider
@@ -16,16 +17,9 @@ final productRepositoryProvider = Provider<ProductRepository>((ref) {
 // Every derived provider below computes from this one shared list instead of
 // issuing its own repository read (which decodes the whole collection).
 final productsProvider = FutureProvider<List<Product>>((ref) async {
-  ref.watch(syncEventsProvider);
+  ref.watch(syncChangesProvider(SyncCollections.products));
   final repository = ref.watch(productRepositoryProvider);
-
-  try {
-    return await repository.getAllProducts();
-  } catch (e, stackTrace) {
-    print('Error in productsProvider: $e');
-    print('Stack trace: $stackTrace');
-    rethrow;
-  }
+  return repository.getAllProducts();
 });
 
 // Single product provider
@@ -227,7 +221,7 @@ class ProductNotifier extends StateNotifier<AsyncValue<void>> {
       _invalidateProductCaches(productId: product.id);
       // Sync fan-out runs in the background so mutations never stall on
       // sync socket binding (mirrors the checkout path in sales_page.dart).
-      unawaited(DataSyncTriggers.trigger(reason: 'product_added'));
+      DataSyncTriggers.trigger(reason: 'product_added');
       return true;
     } catch (e, stack) {
       state = AsyncValue.error(e, stack);
@@ -244,7 +238,7 @@ class ProductNotifier extends StateNotifier<AsyncValue<void>> {
       }
       state = const AsyncValue.data(null);
       _invalidateProductCaches(productId: product.id);
-      unawaited(DataSyncTriggers.trigger(reason: 'product_updated'));
+      DataSyncTriggers.trigger(reason: 'product_updated');
       return true;
     } catch (e, stack) {
       state = AsyncValue.error(e, stack);
@@ -261,7 +255,7 @@ class ProductNotifier extends StateNotifier<AsyncValue<void>> {
       }
       state = const AsyncValue.data(null);
       _invalidateProductCaches(productId: id);
-      unawaited(DataSyncTriggers.trigger(reason: 'product_deleted'));
+      DataSyncTriggers.trigger(reason: 'product_deleted');
       return true;
     } catch (e, stack) {
       state = AsyncValue.error(e, stack);
@@ -288,7 +282,7 @@ class ProductNotifier extends StateNotifier<AsyncValue<void>> {
       }
       state = const AsyncValue.data(null);
       _invalidateProductCaches(productId: id);
-      unawaited(DataSyncTriggers.trigger(reason: 'product_stock_updated'));
+      DataSyncTriggers.trigger(reason: 'product_stock_updated');
       return true;
     } catch (e, stack) {
       state = AsyncValue.error(e, stack);
@@ -317,7 +311,7 @@ class ProductNotifier extends StateNotifier<AsyncValue<void>> {
       );
       state = const AsyncValue.data(null);
       _invalidateProductCaches();
-      unawaited(DataSyncTriggers.trigger(reason: syncReason));
+      DataSyncTriggers.trigger(reason: syncReason);
       return true;
     } catch (e, stack) {
       state = AsyncValue.error(e, stack);
@@ -343,7 +337,7 @@ class ProductNotifier extends StateNotifier<AsyncValue<void>> {
       );
       state = const AsyncValue.data(null);
       _invalidateProductCaches(productId: productId);
-      unawaited(DataSyncTriggers.trigger(reason: 'product_variance_recorded'));
+      DataSyncTriggers.trigger(reason: 'product_variance_recorded');
       return true;
     } catch (e, stack) {
       state = AsyncValue.error(e, stack);

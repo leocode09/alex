@@ -1,16 +1,9 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart' hide Category;
+import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-import '../models/category.dart';
-import '../models/customer.dart';
-import '../models/customer_credit_entry.dart';
-import '../models/employee.dart';
-import '../models/expense.dart';
-import '../models/inventory_movement.dart';
 import '../models/sale.dart';
-import '../models/store.dart';
 import '../models/sync_data.dart';
 import '../repositories/category_repository.dart';
 import '../repositories/customer_credit_repository.dart';
@@ -27,11 +20,6 @@ import 'shop_app_settings_service.dart';
 import 'stock_baseline_store.dart';
 import 'stock_reconciler.dart';
 import 'sync_event_bus.dart';
-
-/// Imports always merge (by id, newest version wins). The enum only exists
-/// so existing `importData(..., strategy: SyncStrategy.merge)` call sites
-/// keep compiling; the old replace / append modes were removed.
-enum SyncStrategy { merge }
 
 /// Where an import came from.
 ///  - [cloud]: the version is already in Firestore, so imported sales are
@@ -321,7 +309,6 @@ class SyncService {
   /// is dropped. Imports are serialized with [runExclusive].
   Future<SyncResult> importData(
     SyncData incomingData, {
-    SyncStrategy strategy = SyncStrategy.merge,
     ImportOrigin origin = ImportOrigin.peer,
   }) {
     return runExclusive(() => _import(incomingData, origin));
@@ -332,7 +319,10 @@ class SyncService {
       final result = SyncResult();
       final appliedKeys = <String>[];
       final relayKeys = <String>[];
+      // Collections whose local data changed, so the UI reloads only those.
+      final changedCollections = <String>{};
       void track(String collection, List<String> ids) {
+        if (ids.isNotEmpty) changedCollections.add(collection);
         for (final id in ids) {
           final key = SyncCollections.key(collection, id);
           appliedKeys.add(key);
@@ -342,6 +332,9 @@ class SyncService {
 
       final (tombstonesRemoved, freshTombstones) = await _applyTombstones(data);
       appliedKeys.addAll(freshTombstones);
+      for (final key in freshTombstones) {
+        changedCollections.add(key.substring(0, key.indexOf('/')));
+      }
 
       final productIdsBefore = {
         for (final p in await _productRepo.getAllProducts()) p.id,
@@ -360,47 +353,19 @@ class SyncService {
       }
       track(SyncCollections.products, products);
 
-      final categories = await _mergeBlob<Category>(
-        incoming: data.categories,
-        load: _categoryRepo.getAllCategories,
-        deleted: _categoryRepo.getDeletedCategoryIds,
-        save: _categoryRepo.replaceAllCategories,
-        idOf: (c) => c.id,
-        versionOf: (c) => c.updatedAt,
-      );
+      final categories = await _categoryRepo.upsertFromSync(data.categories);
       result.categoriesImported = categories.length;
       track(SyncCollections.categories, categories);
 
-      final customers = await _mergeBlob<Customer>(
-        incoming: data.customers,
-        load: _customerRepo.getAllCustomers,
-        deleted: _customerRepo.getDeletedCustomerIds,
-        save: _customerRepo.replaceAllCustomers,
-        idOf: (c) => c.id,
-        versionOf: (c) => c.updatedAt,
-      );
+      final customers = await _customerRepo.upsertFromSync(data.customers);
       result.customersImported = customers.length;
       track(SyncCollections.customers, customers);
 
-      final employees = await _mergeBlob<Employee>(
-        incoming: data.employees,
-        load: _employeeRepo.getAllEmployees,
-        deleted: _employeeRepo.getDeletedEmployeeIds,
-        save: _employeeRepo.replaceAllEmployees,
-        idOf: (e) => e.id,
-        versionOf: (e) => e.updatedAt,
-      );
+      final employees = await _employeeRepo.upsertFromSync(data.employees);
       result.employeesImported = employees.length;
       track(SyncCollections.employees, employees);
 
-      final expenses = await _mergeBlob<Expense>(
-        incoming: data.expenses,
-        load: _expenseRepo.getAllExpenses,
-        deleted: _expenseRepo.getDeletedExpenseIds,
-        save: _expenseRepo.replaceAllExpenses,
-        idOf: (e) => e.id,
-        versionOf: (e) => e.updatedAt,
-      );
+      final expenses = await _expenseRepo.upsertFromSync(data.expenses);
       result.expensesImported = expenses.length;
       track(SyncCollections.expenses, expenses);
 
@@ -411,14 +376,7 @@ class SyncService {
       result.salesImported = sales.length;
       track(SyncCollections.sales, sales);
 
-      final stores = await _mergeBlob<Store>(
-        incoming: data.stores,
-        load: _storeRepo.getAllStores,
-        deleted: _storeRepo.getDeletedStoreIds,
-        save: _storeRepo.replaceAllStores,
-        idOf: (s) => s.id,
-        versionOf: (s) => s.updatedAt,
-      );
+      final stores = await _storeRepo.upsertFromSync(data.stores);
       result.storesImported = stores.length;
       track(SyncCollections.stores, stores);
 
@@ -431,18 +389,13 @@ class SyncService {
               .map((m) => m.createdAt)
               .reduce((a, b) => a.isBefore(b) ? a : b)
           : null;
-      final movements = await _mergeBlob<InventoryMovement>(
-        incoming: data.inventoryMovements,
-        load: _movementRepo.getAllMovements,
-        deleted: () async => const <String>[],
-        save: _movementRepo.replaceAllMovements,
-        idOf: (m) => m.id,
-        versionOf: (m) => m.createdAt,
-        appendOnly: true,
-      );
+      final movements =
+          await _movementRepo.upsertFromSync(data.inventoryMovements);
       result.inventoryMovementsImported = movements.length;
       track(SyncCollections.inventoryMovements, movements);
       if (movements.isNotEmpty) {
+        // Stock converges through movements: the catalog changes too.
+        changedCollections.add(SyncCollections.products);
         final newIds = movements.toSet();
         final baselines = await StockBaselineStore.instance.load();
         await _productRepo.reconcileStock(
@@ -456,15 +409,8 @@ class SyncService {
         );
       }
 
-      final creditEntries = await _mergeBlob<CustomerCreditEntry>(
-        incoming: data.customerCreditEntries,
-        load: _creditRepo.getAll,
-        deleted: _creditRepo.getDeletedIds,
-        save: _creditRepo.replaceAll,
-        idOf: (e) => e.id,
-        versionOf: (e) => e.createdAt,
-        appendOnly: true,
-      );
+      final creditEntries =
+          await _creditRepo.upsertFromSync(data.customerCreditEntries);
       result.customerCreditEntriesImported = creditEntries.length;
       track(SyncCollections.customerCreditEntries, creditEntries);
 
@@ -472,6 +418,7 @@ class SyncService {
       final settings = data.shopAppSettings;
       if (settings != null && !settings.isEmpty) {
         settingsChanged = await _shopSettingsService.mergeIncoming(settings);
+        if (settingsChanged) changedCollections.add(SyncEvent.settings);
       }
 
       if (origin == ImportOrigin.peer) {
@@ -488,43 +435,16 @@ class SyncService {
       // Only wake up the rest of the app (which reloads lists from disk and
       // rebuilds the UI) when this import actually changed local data.
       if (result.totalImported > 0 || tombstonesRemoved || settingsChanged) {
-        SyncEventBus.instance.emit(reason: 'import');
+        SyncEventBus.instance.emit(
+          reason: 'import',
+          collections: changedCollections,
+        );
       }
       return result;
     } catch (e) {
       debugPrint('Error importing sync data: $e');
       return SyncResult(success: false, message: 'Sync failed: $e');
     }
-  }
-
-  /// Read-merge-write for the blob repositories. The local list is read as
-  /// late as possible and written straight back (the repositories update
-  /// their in-memory cache synchronously on save), keeping the window for a
-  /// concurrent local edit to one microtask.
-  Future<List<String>> _mergeBlob<T>({
-    required List<T> incoming,
-    required Future<List<T>> Function() load,
-    required Future<List<String>> Function() deleted,
-    required Future<bool> Function(List<T>) save,
-    required String Function(T) idOf,
-    required DateTime Function(T) versionOf,
-    bool appendOnly = false,
-  }) async {
-    if (incoming.isEmpty) return const <String>[];
-    final deletedIds = (await deleted()).toSet();
-    final outcome = SyncMerge.newerWins<T>(
-      existing: await load(),
-      incoming: incoming,
-      idOf: idOf,
-      versionOf: versionOf,
-      deletedIds: deletedIds,
-      appendOnly: appendOnly,
-    );
-    if (!outcome.changed) return const <String>[];
-    if (!await save(outcome.merged)) {
-      throw StateError('Failed to save merged ${T.toString()} records.');
-    }
-    return outcome.applied.map(idOf).toList();
   }
 
   /// Applies the tombstones in [incoming] that are new to this device.
@@ -658,7 +578,9 @@ class SyncService {
   }
 
   /// Whether this phone holds any shop business data. Categories are
-  /// ignored because fresh installs seed default categories.
+  /// ignored because fresh installs seed default categories. Throws when a
+  /// collection cannot be read, so unreadable data is never mistaken for
+  /// "no data" (which would let cloud sync adopt or re-pull over it).
   Future<bool> hasLocalBusinessData() async {
     if ((await _productRepo.getAllProducts()).isNotEmpty) return true;
     if ((await _customerRepo.getAllCustomers()).isNotEmpty) return true;
@@ -669,23 +591,27 @@ class SyncService {
     return await _saleRepo.getTotalSalesCount() > 0;
   }
 
-  /// Wipes the local business data (catalog, sales, customers, ledgers) so
-  /// this phone can start clean for another shop. Tombstone lists are kept
-  /// (ids are unique, so they cannot affect another shop's records) and the
-  /// shop settings are marked unversioned so the new shop's copy wins.
+  /// Wipes the local business data (catalog, sales, customers, ledgers,
+  /// stock baselines) from storage and from every in-memory cache, so this
+  /// phone starts clean. Tombstone lists are kept (ids are unique, so they
+  /// cannot affect another shop's records, and they stop peers from
+  /// resurrecting deleted records), categories seed their defaults again,
+  /// and the shop settings are marked unversioned so the shop's copy wins.
   Future<void> clearLocalBusinessData() {
     return runExclusive(() async {
-      await _productRepo.replaceAllProducts(const []);
-      await _categoryRepo.replaceAllCategories(const []);
-      await _customerRepo.replaceAllCustomers(const []);
-      await _employeeRepo.replaceAllEmployees(const []);
-      await _expenseRepo.replaceAllExpenses(const []);
-      await _storeRepo.replaceAllStores(const []);
-      await _movementRepo.replaceAllMovements(const []);
-      await _creditRepo.replaceAll(const []);
+      await _productRepo.clearLocal();
+      await _categoryRepo.clearLocal();
+      await _customerRepo.clearLocal();
+      await _employeeRepo.clearLocal();
+      await _expenseRepo.clearLocal();
+      await _storeRepo.clearLocal();
+      await _movementRepo.clearLocal();
+      await _creditRepo.clearLocal();
       await _saleRepo.clearAllLocalSales();
+      await StockBaselineStore.instance.clear();
       await _shopSettingsService.resetLocalVersion();
       await _resetPendingCloudRelay();
+      _peerImportedAt.clear();
       SyncEventBus.instance.emit(reason: 'local_data_cleared');
     });
   }
@@ -760,21 +686,4 @@ class SyncResult {
       storesImported +
       inventoryMovementsImported +
       customerCreditEntriesImported;
-
-  Map<String, dynamic> toMap() {
-    return {
-      'success': success,
-      'message': message,
-      'productsImported': productsImported,
-      'categoriesImported': categoriesImported,
-      'customersImported': customersImported,
-      'employeesImported': employeesImported,
-      'expensesImported': expensesImported,
-      'salesImported': salesImported,
-      'storesImported': storesImported,
-      'inventoryMovementsImported': inventoryMovementsImported,
-      'customerCreditEntriesImported': customerCreditEntriesImported,
-      'totalImported': totalImported,
-    };
-  }
 }

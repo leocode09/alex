@@ -886,7 +886,7 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
         throw Exception('Failed to update receipt.');
       }
 
-      await DataSyncTriggers.trigger(reason: 'receipt_items_updated');
+      DataSyncTriggers.trigger(reason: 'receipt_items_updated');
     } catch (e) {
       Object error = e;
       if (stockApplied) {
@@ -918,18 +918,10 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
       return;
     }
 
-    // Refresh providers
+    // Refresh the sources; derived providers follow them.
     ref.invalidate(productsProvider);
-    ref.invalidate(lowStockProductsProvider);
-    ref.invalidate(totalInventoryValueProvider);
     ref.invalidate(salesProvider);
-    ref.invalidate(todaysRevenueProvider);
-    ref.invalidate(totalRevenueProvider);
     ref.invalidate(inventoryMovementsProvider);
-    ref.invalidate(inventoryVariancesProvider);
-    ref.invalidate(inventoryVarianceStatsProvider);
-    ref.invalidate(productInventoryMovementsProvider);
-    ref.invalidate(productInventoryVariancesProvider);
 
     if (mounted) {
       setState(() {
@@ -1021,28 +1013,12 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
         throw Exception('Failed to delete receipt.');
       }
 
-      await DataSyncTriggers.trigger(reason: 'receipt_deleted');
+      DataSyncTriggers.trigger(reason: 'receipt_deleted');
 
+      // Refresh the sources; derived providers follow them.
       ref.invalidate(productsProvider);
-      ref.invalidate(lowStockProductsProvider);
-      ref.invalidate(totalInventoryValueProvider);
       ref.invalidate(salesProvider);
-      ref.invalidate(todaysSalesProvider);
-      ref.invalidate(todaysSalesCountProvider);
-      ref.invalidate(todaysRevenueProvider);
-      ref.invalidate(totalRevenueProvider);
-      ref.invalidate(totalSalesCountProvider);
-      ref.invalidate(weeklySalesProvider);
-      ref.invalidate(weeklyRevenueProvider);
-      ref.invalidate(yesterdaysSalesProvider);
-      ref.invalidate(yesterdaysSalesCountProvider);
-      ref.invalidate(yesterdaysRevenueProvider);
-      ref.invalidate(lastWeekRevenueProvider);
       ref.invalidate(inventoryMovementsProvider);
-      ref.invalidate(inventoryVariancesProvider);
-      ref.invalidate(inventoryVarianceStatsProvider);
-      ref.invalidate(productInventoryMovementsProvider);
-      ref.invalidate(productInventoryVariancesProvider);
 
       if (!mounted) {
         return;
@@ -1191,14 +1167,10 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
                 );
 
                 await ref.read(saleRepositoryProvider).updateSale(updatedSale);
-                await DataSyncTriggers.trigger(
-                  reason: 'receipt_details_updated',
-                );
+                DataSyncTriggers.trigger(reason: 'receipt_details_updated');
 
-                // Refresh providers
+                // Derived sale providers follow the ledger.
                 ref.invalidate(salesProvider);
-                ref.invalidate(todaysSalesCountProvider);
-                ref.invalidate(todaysRevenueProvider);
 
                 if (mounted) {
                   this.setState(() {
@@ -1295,8 +1267,12 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
             child: const Text('Cancel'),
           ),
           ElevatedButton(
-            onPressed: () {
-              ref.read(receiptSettingsProvider.notifier).updateSettings(
+            onPressed: () async {
+              final navigator = Navigator.of(context);
+              final messenger = ScaffoldMessenger.of(context);
+              final saved = await ref
+                  .read(receiptSettingsProvider.notifier)
+                  .updateSettings(
                     currentSettings.copyWith(
                       shopName: shopNameController.text,
                       addressLine1: address1Controller.text,
@@ -1305,7 +1281,15 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
                       footerMessage: footerController.text,
                     ),
                   );
-              Navigator.pop(context);
+              navigator.pop();
+              if (!saved) {
+                messenger.showSnackBar(const SnackBar(
+                  content: Text(
+                    'Only the shop owner can change the receipt header. '
+                    "It syncs to this phone from the owner's.",
+                  ),
+                ));
+              }
             },
             child: const Text('Save'),
           ),

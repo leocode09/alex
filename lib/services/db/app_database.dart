@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import '../database_helper.dart';
@@ -10,24 +11,26 @@ import '../database_helper.dart';
 /// Single SQLite database used for the high-volume, unbounded sales ledger.
 ///
 /// Why only sales live here: bounded collections (products, customers,
-/// categories, employees, stores) stay on the existing
-/// SharedPreferences-backed [StorageHelper] because they never grow without
-/// bound. Sales are the one collection that keeps growing as the shop trades,
-/// so they get per-row indexed storage (and SQL aggregation for reports/
-/// dashboard) plus a retention policy that evicts old, backed-up rows.
+/// categories, ...) stay on the SharedPreferences-backed blob repositories.
+/// Sales are the one collection that keeps growing as the shop trades, so
+/// they get per-row storage plus a retention policy that evicts old,
+/// backed-up rows. `SaleRepository` keeps the decoded ledger in memory, so
+/// the table is read in full once per process and otherwise only written.
 ///
-/// The schema keeps the full `Sale.toMap()` JSON in a `data` column for 100%
-/// model fidelity, while extracting a few indexed columns used by hot queries
-/// (date ranges, customer lookups, unpaid filters) and a child `sale_items`
-/// table that powers fast `GROUP BY` aggregation (top products, per-product
-/// stats) without scanning every sale.
+/// The schema keeps the full `Sale.toMap()` JSON in a `data` column for
+/// model fidelity, plus a few columns used by the sync / retention
+/// bookkeeping (`updated_at`, `amount_due`, `backed_up`).
 class AppDatabase {
   AppDatabase._internal();
 
   static final AppDatabase instance = AppDatabase._internal();
 
   static const String dbFileName = 'alex_pos.db';
-  static const int _schemaVersion = 1;
+
+  /// v2: `sale_items` is no longer written or indexed (nothing read it).
+  /// The empty table itself is kept so an older app version installed over
+  /// this one (which still writes it) keeps working.
+  static const int _schemaVersion = 2;
 
   // Tables.
   static const String tableSales = 'sales';
@@ -39,13 +42,18 @@ class AppDatabase {
   static const String metaSalesMigrated = 'sales_migrated_v1';
   static const String metaRetentionFromMs = 'sales_retention_from_ms';
 
+  /// SharedPreferences keys of the pre-SQLite ledger.
+  static const String legacySalesKey = 'sales';
+  static const String legacyDeletedSaleIdsKey = 'deleted_sale_ids';
+
+  /// Set by `SaleRepository` whenever it wrote the legacy blob because
+  /// SQLite could not be opened, so those sales are merged in next time.
+  static const String legacyWrittenKey = 'sales_legacy_written';
+
   Database? _db;
   Completer<Database>? _opening;
-
-  /// Whether [Sale] storage successfully initialized. When false the
-  /// repository falls back to the legacy SharedPreferences blob so the app
-  /// never loses the ability to read/write sales.
-  bool get isReady => _db != null;
+  String? _pathOverride;
+  Directory? _archiveDirOverride;
 
   Future<Database> get database async {
     final existing = _db;
@@ -58,6 +66,7 @@ class AppDatabase {
     _opening = completer;
     try {
       final db = await _open();
+      await _migrateLegacyLedger(db);
       _db = db;
       completer.complete(db);
       return db;
@@ -68,21 +77,34 @@ class AppDatabase {
     }
   }
 
+  /// Tests: closes the current database and opens [path] next (for example
+  /// `inMemoryDatabasePath`) and archives legacy blobs into [archiveDir].
+  @visibleForTesting
+  Future<void> debugReset({String? path, Directory? archiveDir}) async {
+    final db = _db;
+    _db = null;
+    _opening = null;
+    _pathOverride = path;
+    _archiveDirOverride = archiveDir;
+    if (db != null && db.isOpen) await db.close();
+  }
+
   Future<Database> _open() async {
     final factory = _resolveFactory();
-    final basePath = await factory.getDatabasesPath();
-    final path = _join(basePath, dbFileName);
+    final override = _pathOverride;
+    final path = override ?? _join(await factory.getDatabasesPath(), dbFileName);
     return factory.openDatabase(
       path,
       options: OpenDatabaseOptions(
         version: _schemaVersion,
+        // A fresh in-memory database per test open.
+        singleInstance: override == null,
         onConfigure: (db) async {
-          // Better concurrency + durability for a write-hot ledger.
           await db.execute('PRAGMA foreign_keys = ON');
         },
-        onCreate: (db, version) async {
-          await _createSchema(db);
-          await _migrateFromSharedPreferences(db);
+        onCreate: (db, version) => _createSchema(db),
+        onUpgrade: (db, oldVersion, newVersion) async {
+          if (oldVersion < 2) await _retireSaleItems(db);
         },
       ),
     );
@@ -91,7 +113,8 @@ class AppDatabase {
   DatabaseFactory _resolveFactory() {
     // Android/iOS ship the native sqflite plugin. Desktop (and tests) use the
     // FFI implementation. Web is not a runtime target for this POS app.
-    if (!kIsWeb && (Platform.isWindows || Platform.isLinux || Platform.isMacOS)) {
+    if (!kIsWeb &&
+        (Platform.isWindows || Platform.isLinux || Platform.isMacOS)) {
       sqfliteFfiInit();
       return databaseFactoryFfi;
     }
@@ -132,6 +155,8 @@ class AppDatabase {
       'CREATE INDEX idx_sales_due ON $tableSales(amount_due)',
     );
 
+    // Unused since v2; created only so an older app version installed over
+    // this one can still write it (see [_schemaVersion]).
     await db.execute('''
       CREATE TABLE $tableSaleItems (
         sale_id TEXT NOT NULL,
@@ -144,15 +169,6 @@ class AppDatabase {
         created_at INTEGER NOT NULL
       )
     ''');
-    await db.execute(
-      'CREATE INDEX idx_items_sale ON $tableSaleItems(sale_id)',
-    );
-    await db.execute(
-      'CREATE INDEX idx_items_product ON $tableSaleItems(product_id)',
-    );
-    await db.execute(
-      'CREATE INDEX idx_items_created ON $tableSaleItems(created_at)',
-    );
 
     await db.execute('''
       CREATE TABLE $tableDeletedSaleIds (
@@ -168,135 +184,200 @@ class AppDatabase {
     ''');
   }
 
-  /// One-time copy of the legacy SharedPreferences sales blob into SQLite.
+  /// v1 → v2: empties `sale_items` and drops its indexes.
+  Future<void> _retireSaleItems(Database db) async {
+    await db.execute('DROP INDEX IF EXISTS idx_items_sale');
+    await db.execute('DROP INDEX IF EXISTS idx_items_product');
+    await db.execute('DROP INDEX IF EXISTS idx_items_created');
+    await db.execute('DELETE FROM $tableSaleItems');
+  }
+
+  // ======================= LEGACY LEDGER =======================
+
+  /// Moves the pre-SQLite SharedPreferences ledger into SQLite, then takes
+  /// the blobs out of SharedPreferences (on Android every prefs commit
+  /// rewrites the whole file, so a multi-MB blob slows every other save).
   ///
-  /// The original blob is intentionally left untouched so a faulty migration
-  /// can be rolled back. Runs inside [onCreate] (i.e. exactly once, when the
-  /// DB file is first created).
-  Future<void> _migrateFromSharedPreferences(Database db) async {
+  /// Runs at every open but only does work while a legacy key exists:
+  ///  - not migrated yet (or SQLite could not be opened in a past session
+  ///    and sales were written to the blob): copy every readable record with
+  ///    INSERT OR IGNORE, so rows already in SQLite (newer) win, skipping
+  ///    tombstoned ids and paid sales older than the retention watermark
+  ///    (evicted on purpose). The migrated flag is written in the same
+  ///    transaction, so it is only set when the copy really committed.
+  ///  - migrated: the blobs are archived to a file in the app documents
+  ///    folder (kept for manual recovery) and removed from prefs. When the
+  ///    archive cannot be written the blobs stay and this retries next open.
+  /// Never throws: a failure is retried at the next open.
+  Future<void> _migrateLegacyLedger(Database db) async {
     try {
       final storage = StorageHelper();
-      final salesJson = await storage.getData('sales');
-      if (salesJson != null && salesJson.isNotEmpty) {
-        final decoded = jsonDecode(salesJson);
-        if (decoded is List) {
-          final batch = db.batch();
-          for (final raw in decoded) {
-            if (raw is! Map) continue;
-            final map = Map<String, dynamic>.from(raw);
-            _insertSaleMapIntoBatch(batch, map, backedUp: false);
-          }
-          await batch.commit(noResult: true);
+      final hasSales = await storage.hasData(legacySalesKey);
+      final hasDeleted = await storage.hasData(legacyDeletedSaleIdsKey);
+      final written = await storage.hasData(legacyWrittenKey);
+      if (!hasSales && !hasDeleted) {
+        if (written) await storage.deleteData(legacyWrittenKey);
+        return;
+      }
+      if (written || await _readMeta(db, metaSalesMigrated) != '1') {
+        await _copyLegacyLedger(db, storage);
+        await storage.deleteData(legacyWrittenKey);
+      }
+      await _archiveLegacyLedger(storage);
+    } catch (e) {
+      if (kDebugMode) debugPrint('AppDatabase: legacy ledger migration: $e');
+    }
+  }
+
+  Future<void> _copyLegacyLedger(Database db, StorageHelper storage) async {
+    final sales = await _decodeLegacyList(storage, legacySalesKey);
+    final deleted = (await _decodeLegacyList(storage, legacyDeletedSaleIdsKey))
+        .map((id) => id.toString())
+        .toSet();
+
+    await db.transaction((txn) async {
+      final watermarkRaw = await txn.query(
+        tableMeta,
+        columns: ['value'],
+        where: 'key = ?',
+        whereArgs: [metaRetentionFromMs],
+      );
+      final watermarkMs = watermarkRaw.isEmpty
+          ? null
+          : int.tryParse('${watermarkRaw.first['value']}');
+      final deadRows = await txn.query(tableDeletedSaleIds, columns: ['id']);
+      final dead = {
+        ...deleted,
+        for (final r in deadRows) r['id'] as String,
+      };
+
+      final batch = txn.batch();
+      for (final id in deleted) {
+        batch.insert(
+          tableDeletedSaleIds,
+          {'id': id},
+          conflictAlgorithm: ConflictAlgorithm.ignore,
+        );
+      }
+      var skipped = 0;
+      for (final raw in sales) {
+        if (raw is! Map) {
+          skipped++;
+          continue;
+        }
+        try {
+          final map = Map<String, dynamic>.from(raw);
+          final id = map['id']?.toString();
+          if (id == null || id.isEmpty || dead.contains(id)) continue;
+          final row = saleRow(map, backedUp: false);
+          final evicted = watermarkMs != null &&
+              (row['amount_due'] as double) <= 0.000001 &&
+              (row['created_at'] as int) < watermarkMs;
+          if (evicted) continue;
+          batch.insert(
+            tableSales,
+            row,
+            conflictAlgorithm: ConflictAlgorithm.ignore,
+          );
+        } catch (_) {
+          skipped++;
         }
       }
-
-      final deletedJson = await storage.getData('deleted_sale_ids');
-      if (deletedJson != null && deletedJson.isNotEmpty) {
-        final decoded = jsonDecode(deletedJson);
-        if (decoded is List) {
-          final batch = db.batch();
-          for (final id in decoded) {
-            batch.insert(
-              tableDeletedSaleIds,
-              {'id': id.toString()},
-              conflictAlgorithm: ConflictAlgorithm.ignore,
-            );
-          }
-          await batch.commit(noResult: true);
-        }
-      }
-
-      await db.insert(
+      batch.insert(
         tableMeta,
         {'key': metaSalesMigrated, 'value': '1'},
         conflictAlgorithm: ConflictAlgorithm.replace,
       );
-    } catch (e) {
-      if (kDebugMode) {
-        debugPrint('AppDatabase: sales migration skipped -> $e');
+      await batch.commit(noResult: true);
+      if (skipped > 0 && kDebugMode) {
+        debugPrint('AppDatabase: skipped $skipped unreadable legacy sale(s).');
       }
+    });
+  }
+
+  /// The legacy list under [key] ([] when absent). Throws when the stored
+  /// value is not a JSON list, so nothing is marked migrated.
+  Future<List<dynamic>> _decodeLegacyList(
+    StorageHelper storage,
+    String key,
+  ) async {
+    final raw = await storage.getData(key);
+    if (raw == null || raw.isEmpty) return const [];
+    final decoded = await decodeJson(raw);
+    if (decoded is! List) throw FormatException('$key is not a list');
+    return decoded;
+  }
+
+  Future<void> _archiveLegacyLedger(StorageHelper storage) async {
+    final dir = _archiveDirOverride ?? await getApplicationDocumentsDirectory();
+    for (final key in [legacySalesKey, legacyDeletedSaleIdsKey]) {
+      final raw = await storage.getData(key);
+      if (raw == null) continue;
+      final file = File(_join(dir.path, 'legacy_${key}_backup.json'));
+      await file.writeAsString(raw, flush: true);
+      await storage.deleteData(key);
     }
   }
 
-  /// Writes a sale (given its `toMap()` form) into a batch as table rows.
-  /// Shared by migration and the repository so column extraction stays
-  /// consistent.
-  void _insertSaleMapIntoBatch(
-    Batch batch,
+  // ======================= ROWS =======================
+
+  /// Table row for a sale given its `toMap()` form. Shared by the legacy
+  /// migration and the repository so column extraction stays identical.
+  static Map<String, Object?> saleRow(
     Map<String, dynamic> map, {
     required bool backedUp,
   }) {
     final id = map['id']?.toString();
-    if (id == null || id.isEmpty) return;
-
+    if (id == null || id.isEmpty) {
+      throw const FormatException('sale without id');
+    }
     final total = (map['total'] as num?)?.toDouble() ?? 0.0;
-    final amountPaid =
-        (map['amountPaid'] as num?)?.toDouble() ?? total;
+    final amountPaid = (map['amountPaid'] as num?)?.toDouble() ?? total;
     final due = (total - amountPaid) > 0 ? (total - amountPaid) : 0.0;
     final createdAtMs = _parseMs(map['createdAt']);
-    final updatedAtMs = map['updatedAt'] != null
-        ? _parseMs(map['updatedAt'])
-        : createdAtMs;
+    final updatedAtMs =
+        map['updatedAt'] != null ? _parseMs(map['updatedAt']) : createdAtMs;
+    return {
+      'id': id,
+      'created_at': createdAtMs,
+      'updated_at': updatedAtMs,
+      'customer_id': map['customerId'],
+      'payment_method': map['paymentMethod'],
+      'employee_id': map['employeeId'],
+      'total': total,
+      'amount_paid': amountPaid,
+      'amount_due': due,
+      'backed_up': backedUp ? 1 : 0,
+      'data': jsonEncode(map),
+    };
+  }
 
+  /// Upserts a sale (given its `toMap()` form) into [batch].
+  void writeSaleMapToBatch(
+    Batch batch,
+    Map<String, dynamic> map, {
+    required bool backedUp,
+  }) {
     batch.insert(
       tableSales,
-      {
-        'id': id,
-        'created_at': createdAtMs,
-        'updated_at': updatedAtMs,
-        'customer_id': map['customerId'],
-        'payment_method': map['paymentMethod'],
-        'employee_id': map['employeeId'],
-        'total': total,
-        'amount_paid': amountPaid,
-        'amount_due': due,
-        'backed_up': backedUp ? 1 : 0,
-        'data': jsonEncode(map),
-      },
+      saleRow(map, backedUp: backedUp),
       conflictAlgorithm: ConflictAlgorithm.replace,
     );
-
-    batch.delete(tableSaleItems, where: 'sale_id = ?', whereArgs: [id]);
-    final items = map['items'];
-    if (items is List) {
-      for (final rawItem in items) {
-        if (rawItem is! Map) continue;
-        final item = Map<String, dynamic>.from(rawItem);
-        final quantity = (item['quantity'] as num?)?.toInt() ?? 0;
-        final unitsPerPackage = (item['unitsPerPackage'] as num?)?.toInt();
-        final baseUnits =
-            unitsPerPackage != null ? quantity * unitsPerPackage : quantity;
-        batch.insert(tableSaleItems, {
-          'sale_id': id,
-          'product_id': item['productId'],
-          'product_name': item['productName'],
-          'quantity': quantity,
-          'base_units': baseUnits,
-          'subtotal': (item['subtotal'] as num?)?.toDouble() ?? 0.0,
-          'cost_price': (item['costPrice'] as num?)?.toDouble(),
-          'created_at': createdAtMs,
-        });
-      }
-    }
   }
 
   static int _parseMs(dynamic isoOrMs) {
     if (isoOrMs is int) return isoOrMs;
     if (isoOrMs is num) return isoOrMs.toInt();
     if (isoOrMs is String) {
-      try {
-        return DateTime.parse(isoOrMs).millisecondsSinceEpoch;
-      } catch (_) {
-        return DateTime.now().millisecondsSinceEpoch;
-      }
+      final parsed = DateTime.tryParse(isoOrMs);
+      if (parsed != null) return parsed.millisecondsSinceEpoch;
     }
     return DateTime.now().millisecondsSinceEpoch;
   }
 
-  // ---- meta helpers ----
+  // ======================= META =======================
 
-  Future<String?> getMeta(String key) async {
-    final db = await database;
+  static Future<String?> _readMeta(DatabaseExecutor db, String key) async {
     final rows = await db.query(
       tableMeta,
       columns: ['value'],
@@ -308,6 +389,8 @@ class AppDatabase {
     return rows.first['value'] as String?;
   }
 
+  Future<String?> getMeta(String key) async => _readMeta(await database, key);
+
   Future<void> setMeta(String key, String value) async {
     final db = await database;
     await db.insert(
@@ -316,13 +399,4 @@ class AppDatabase {
       conflictAlgorithm: ConflictAlgorithm.replace,
     );
   }
-
-  /// Exposes the shared row-extraction helper to the repository so insert /
-  /// update / replace all go through identical column mapping.
-  void writeSaleMapToBatch(
-    Batch batch,
-    Map<String, dynamic> map, {
-    required bool backedUp,
-  }) =>
-      _insertSaleMapIntoBatch(batch, map, backedUp: backedUp);
 }

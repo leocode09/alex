@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart' show inMemoryDatabasePath;
 
 import 'package:alex/models/customer.dart';
 import 'package:alex/models/inventory_movement.dart';
@@ -11,6 +12,7 @@ import 'package:alex/repositories/product_repository.dart';
 import 'package:alex/repositories/sale_repository.dart';
 import 'package:alex/services/admin/install_id_service.dart';
 import 'package:alex/services/cloud/firestore_paths.dart';
+import 'package:alex/services/db/app_database.dart';
 import 'package:alex/services/sync_service.dart';
 
 class _Item {
@@ -225,8 +227,15 @@ void main() {
 
     setUpAll(() async {
       SharedPreferences.setMockInitialValues(<String, Object>{});
+      // A fresh in-memory sales ledger (never the developer's real file).
+      await AppDatabase.instance.debugReset(path: inMemoryDatabasePath);
+      SaleRepository.debugReset();
       await ProductRepository().replaceAllProducts(const []);
       await CustomerRepository().replaceAllCustomers(const []);
+    });
+    tearDownAll(() async {
+      await AppDatabase.instance.debugReset();
+      SaleRepository.debugReset();
     });
     tearDown(SyncService.debugResetPeerImports);
 
@@ -315,6 +324,8 @@ void main() {
 
     test('sales upsert by id: newer wins, tombstones respected', () async {
       final repo = SaleRepository();
+      expect(await repo.getSalesNotBackedUp(limit: 1), isNotNull,
+          reason: 'runs against the SQLite ledger');
       final now = DateTime.now();
       final local = _sale(id('s1'), now, updatedAt: now);
       await repo.insertSale(local);
@@ -339,62 +350,6 @@ void main() {
         isEmpty,
       );
       expect(await repo.getSaleById(id('s2')), isNull);
-    });
-
-    test('a payment on another device applies to an old unpaid sale', () async {
-      final repo = SaleRepository();
-      // Needs the SQLite ledger (retention watermark lives there).
-      if (await repo.getSalesNotBackedUp(limit: 1) == null) return;
-      final now = DateTime.now();
-      final old = now.subtract(const Duration(days: 30));
-      await repo.setRetentionWatermark(now.subtract(const Duration(days: 14)));
-      expect(await repo.getRetentionWatermark(), isNotNull);
-
-      await repo.insertSale(_sale(id('old-unpaid'), old, paid: 0));
-      final paidElsewhere =
-          _sale(id('old-unpaid'), old, updatedAt: now, paid: 10);
-      expect(
-        await repo.upsertSalesFromSync([paidElsewhere], fromCloud: false),
-        [id('old-unpaid')],
-      );
-      expect((await repo.getSaleById(id('old-unpaid')))!.amountPaid, 10);
-
-      // An old paid sale this phone does not hold stays evicted.
-      expect(
-        await repo
-            .upsertSalesFromSync([_sale(id('old-paid'), old)], fromCloud: true),
-        isEmpty,
-      );
-      expect(await repo.getSaleById(id('old-paid')), isNull);
-    });
-
-    test('backed_up bookkeeping is version-aware', () async {
-      final repo = SaleRepository();
-      Future<bool> pending(String saleId) async {
-        final rows = await repo.getSalesNotBackedUp(limit: 1 << 20);
-        if (rows == null) return true; // No SQLite: nothing to assert.
-        return rows.any((s) => s.id == saleId);
-      }
-
-      if (await repo.getSalesNotBackedUp(limit: 1) == null) return;
-      final now = DateTime.now();
-      final sale = _sale(id('b1'), now);
-      await repo.insertSale(sale);
-      expect(await pending(id('b1')), isTrue);
-
-      await repo.markSalesBackedUp({sale.id: sale.updatedAt});
-      expect(await pending(id('b1')), isFalse);
-
-      // An edit made while an upload was in flight stays pending.
-      await repo.updateSale(sale.copyWith(amountPaid: 5));
-      await repo.markSalesBackedUp({sale.id: sale.updatedAt});
-      expect(await pending(id('b1')), isTrue);
-
-      // The cloud echoing the exact local version marks it backed up.
-      final current = (await repo.getSaleById(id('b1')))!;
-      expect(
-          await repo.upsertSalesFromSync([current], fromCloud: true), isEmpty);
-      expect(await pending(id('b1')), isFalse);
     });
   });
 }

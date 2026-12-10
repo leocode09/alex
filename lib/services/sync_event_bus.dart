@@ -1,26 +1,81 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
+
+/// "Local data changed" notification for the UI providers.
 class SyncEvent {
+  SyncEvent({this.reason, Set<String> collections = const <String>{}})
+      : collections = Set<String>.unmodifiable(collections),
+        timestamp = DateTime.now();
+
+  /// Pseudo-collection for the shop settings (receipt header, bonus rule).
+  static const String settings = 'settings';
+
   final String? reason;
+
+  /// `SyncCollections` names (or [settings]) that changed. Empty means
+  /// "anything may have changed": every listener reloads.
+  final Set<String> collections;
   final DateTime timestamp;
 
-  SyncEvent({this.reason}) : timestamp = DateTime.now();
+  /// Whether a listener interested in [collection] should reload.
+  bool touches(String collection) =>
+      collections.isEmpty || collections.contains(collection);
+
+  @override
+  String toString() => 'SyncEvent($reason, $collections)';
 }
 
+/// Broadcasts [SyncEvent]s, coalescing bursts: events emitted within
+/// [coalesceWindow] of the first one are merged into a single event (union
+/// of their collections), so a cloud first sync that imports nine
+/// collections back to back reloads each provider once, not nine times.
 class SyncEventBus {
   SyncEventBus._();
 
   static final SyncEventBus instance = SyncEventBus._();
 
+  static const Duration coalesceWindow = Duration(milliseconds: 200);
+
   final StreamController<SyncEvent> _controller =
       StreamController<SyncEvent>.broadcast();
 
+  Timer? _timer;
+  final List<String> _reasons = <String>[];
+  Set<String>? _pending;
+  bool _pendingAll = false;
+
   Stream<SyncEvent> get stream => _controller.stream;
 
-  void emit({String? reason}) {
-    if (_controller.isClosed) {
-      return;
+  /// Queues a change notification. [collections] scopes it (empty = all).
+  void emit({String? reason, Set<String> collections = const <String>{}}) {
+    if (_controller.isClosed) return;
+    if (reason != null && !_reasons.contains(reason)) _reasons.add(reason);
+    if (collections.isEmpty) {
+      _pendingAll = true;
+    } else {
+      (_pending ??= <String>{}).addAll(collections);
     }
-    _controller.add(SyncEvent(reason: reason));
+    _timer ??= Timer(coalesceWindow, _flush);
+  }
+
+  void _flush() {
+    _timer = null;
+    final event = SyncEvent(
+      reason: _reasons.isEmpty ? null : _reasons.join(','),
+      collections: _pendingAll ? const <String>{} : (_pending ?? const {}),
+    );
+    _reasons.clear();
+    _pending = null;
+    _pendingAll = false;
+    if (!_controller.isClosed) _controller.add(event);
+  }
+
+  /// Delivers a queued event now (tests).
+  @visibleForTesting
+  void debugFlush() {
+    if (_timer == null) return;
+    _timer!.cancel();
+    _flush();
   }
 }

@@ -1,12 +1,14 @@
 import 'dart:async';
+
+import 'package:flutter/foundation.dart';
 import 'package:uuid/uuid.dart';
 import '../models/inventory_movement.dart';
 import '../models/product.dart';
 import '../models/sale.dart';
 import '../models/sync_data.dart';
 import '../services/admin/usage_recorder.dart';
-import '../services/database_helper.dart';
 import 'inventory_movement_repository.dart';
+import 'json_blob_store.dart';
 
 class StockOperationException implements Exception {
   final String message;
@@ -18,16 +20,18 @@ class StockOperationException implements Exception {
 }
 
 class ProductRepository {
-  final StorageHelper _storage = StorageHelper();
   final InventoryMovementRepository _inventoryMovementRepo =
       InventoryMovementRepository();
-  static const String _productsKey = 'products';
-  static const String _deletedProductIdsKey = 'deleted_product_ids';
   static const Uuid _uuid = Uuid();
 
-  // In-memory caches (static: repositories are instantiated in many places).
-  static List<Product>? _cache;
-  static List<String>? _deletedIdsCache;
+  // Static: repositories are instantiated in many places.
+  static final JsonBlobStore<Product> _store = JsonBlobStore.records<Product>(
+    key: 'products',
+    fromMap: Product.fromMap,
+    toMap: (p) => p.toMap(),
+    compare: (a, b) => compareNames(a.name, b.name),
+  );
+  static final TombstoneStore _deleted = TombstoneStore('deleted_product_ids');
 
   // Serializes every read-modify-write of the catalog (local edits, stock
   // changes and sync imports) so an import can never overwrite a checkout's
@@ -38,10 +42,25 @@ class ProductRepository {
   static Future<T> _locked<T>(Future<T> Function() body) {
     if (Zone.current[_lockZoneKey] == true) return body();
     final result = _writeTail.then(
-      (_) => runZoned(body, zoneValues: {_lockZoneKey: true}),
+      (_) => runZoned(_unreadableAsStockError(body),
+          zoneValues: {_lockZoneKey: true}),
     );
     _writeTail = result.then<void>((_) {}, onError: (_) {});
     return result;
+  }
+
+  /// An unreadable catalog surfaces as a [StockOperationException] (which
+  /// callers already report) and nothing is written.
+  static Future<T> Function() _unreadableAsStockError<T>(
+    Future<T> Function() body,
+  ) {
+    return () async {
+      try {
+        return await body();
+      } on BlobReadException catch (e) {
+        throw StockOperationException('Products could not be read: $e');
+      }
+    };
   }
 
   /// Sync import: upsert [incoming] products by id, newest `updatedAt`
@@ -139,113 +158,34 @@ class ProductRepository {
     );
   }
 
-  // Get all products
-  Future<List<Product>> getAllProducts() async {
-    final cached = _cache;
-    if (cached != null) return List<Product>.of(cached);
+  /// Every product, sorted by name. Throws [BlobReadException] when the
+  /// stored catalog cannot be read.
+  Future<List<Product>> getAllProducts() => _store.readAll();
+
+  // Updates the in-memory cache first so reads are instantly consistent,
+  // then persists. Callers hold [_locked].
+  Future<bool> _saveProducts(List<Product> products) =>
+      _store.replaceAll(products);
+
+  /// 0 instead of an exception when the catalog could not be read.
+  static Future<int> _orZero(Future<int> Function() write) async {
     try {
-      final jsonData = await _storage.getData(_productsKey);
-      if (jsonData == null) {
-        _cache = <Product>[];
-        return [];
-      }
-
-      final List<dynamic> decoded = await decodeJson(jsonData);
-      final products = decoded.map((json) => Product.fromMap(json)).toList();
-
-      // Sort by name
-      products.sort((a, b) => a.name.compareTo(b.name));
-      _cache = products;
-      return List<Product>.of(products);
-    } catch (e, stackTrace) {
-      print('Error getting all products: $e');
-      print('Stack trace: $stackTrace');
-      return [];
+      return await write();
+    } on StockOperationException catch (e) {
+      debugPrint('Product write refused: $e');
+      return 0;
     }
   }
 
-  // Save all products (updates the in-memory cache first so reads are
-  // instantly consistent, then persists).
-  Future<bool> _saveProducts(List<Product> products) async {
-    final snapshot = List<Product>.of(products)
-      ..sort((a, b) => a.name.compareTo(b.name));
-    _cache = snapshot;
-    try {
-      final jsonList = snapshot.map((p) => p.toMap()).toList();
-      final jsonData = await encodeJson(jsonList);
-      final success = await _storage.saveData(_productsKey, jsonData);
-      if (!success) {
-        // Persist failed: refresh from storage on next read.
-        _cache = null;
-      }
-      return success;
-    } catch (e) {
-      print('Error saving products: $e');
-      _cache = null;
-      return false;
-    }
-  }
-
-  // Get product by ID
   Future<Product?> getProductById(String id) async {
-    final products = await getAllProducts();
-    try {
-      return products.firstWhere((p) => p.id == id);
-    } catch (e) {
-      return null;
+    for (final p in await getAllProducts()) {
+      if (p.id == id) return p;
     }
-  }
-
-  // Get product by barcode
-  Future<Product?> getProductByBarcode(String barcode) async {
-    final products = await getAllProducts();
-    try {
-      return products.firstWhere((p) => p.barcode == barcode);
-    } catch (e) {
-      return null;
-    }
-  }
-
-  // Get products by category
-  Future<List<Product>> getProductsByCategory(String category) async {
-    final products = await getAllProducts();
-    return products.where((p) => p.category == category).toList();
-  }
-
-  // Search products by name or barcode
-  Future<List<Product>> searchProducts(String query) async {
-    final products = await getAllProducts();
-    final lowerQuery = query.toLowerCase();
-    return products.where((p) {
-      final nameMatch = p.name.toLowerCase().contains(lowerQuery);
-      final barcodeMatch =
-          p.barcode?.toLowerCase().contains(lowerQuery) ?? false;
-      return nameMatch || barcodeMatch;
-    }).toList();
-  }
-
-  // Get low stock products
-  Future<List<Product>> getLowStockProducts({int threshold = 10}) async {
-    final products = await getAllProducts();
-    final lowStock = products.where((p) => p.stock <= threshold).toList();
-    lowStock.sort((a, b) => a.stock.compareTo(b.stock));
-    return lowStock;
-  }
-
-  // Get all categories
-  Future<List<String>> getAllCategories() async {
-    final products = await getAllProducts();
-    final categories = products
-        .where((p) => p.category != null)
-        .map((p) => p.category!)
-        .toSet()
-        .toList();
-    categories.sort();
-    return categories;
+    return null;
   }
 
   // Insert product
-  Future<int> insertProduct(Product product) => _locked(() async {
+  Future<int> insertProduct(Product product) => _orZero(() => _locked(() async {
     if (product.stock < 0) {
       return 0;
     }
@@ -261,10 +201,10 @@ class ProductRepository {
       unawaited(UsageRecorder().recordProductEdited());
     }
     return success ? 1 : 0;
-  });
+  }));
 
   // Update product
-  Future<int> updateProduct(Product product) => _locked(() async {
+  Future<int> updateProduct(Product product) => _orZero(() => _locked(() async {
     if (product.stock < 0) {
       return 0;
     }
@@ -301,10 +241,10 @@ class ProductRepository {
       }
     }
     return success ? 1 : 0;
-  });
+  }));
 
   // Delete product and record its ID as a tombstone for sync propagation
-  Future<int> deleteProduct(String id) => _locked(() async {
+  Future<int> deleteProduct(String id) => _orZero(() => _locked(() async {
     final products = await getAllProducts();
     final initialLength = products.length;
     products.removeWhere((p) => p.id == id);
@@ -313,42 +253,13 @@ class ProductRepository {
 
     final success = await _saveProducts(products);
     if (success) {
-      await addDeletedProductIds([id]);
+      await _deleted.addAll([id]);
       unawaited(UsageRecorder().recordProductEdited());
     }
     return success ? 1 : 0;
-  });
+  }));
 
-  Future<List<String>> getDeletedProductIds() async {
-    final cached = _deletedIdsCache;
-    if (cached != null) return List<String>.of(cached);
-    final jsonData = await _storage.getData(_deletedProductIdsKey);
-    if (jsonData == null) {
-      _deletedIdsCache = <String>[];
-      return [];
-    }
-    try {
-      final List<dynamic> decoded = await decodeJson(jsonData);
-      final ids = List<String>.of(decoded.cast<String>());
-      _deletedIdsCache = ids;
-      return List<String>.of(ids);
-    } catch (e) {
-      return [];
-    }
-  }
-
-  Future<void> addDeletedProductIds(List<String> ids) async {
-    if (ids.isEmpty) return;
-    final existing = (await getDeletedProductIds()).toSet();
-    final before = existing.length;
-    existing.addAll(ids);
-    if (existing.length == before) return;
-    final updated = existing.toList();
-    _deletedIdsCache = updated;
-    final saved = await _storage.saveData(
-        _deletedProductIdsKey, await encodeJson(updated));
-    if (!saved) _deletedIdsCache = null;
-  }
+  Future<List<String>> getDeletedProductIds() => _deleted.readAll();
 
   /// Returns whether any local product was actually removed.
   Future<bool> applyDeletedProductIds(List<String> ids) => _locked(() async {
@@ -357,10 +268,12 @@ class ProductRepository {
     final products = await getAllProducts();
     final filtered = products.where((p) => !deletedSet.contains(p.id)).toList();
     final removed = filtered.length < products.length;
-    if (removed) {
-      await _saveProducts(filtered);
+    if (removed && !await _saveProducts(filtered)) {
+      throw const StockOperationException('Failed to save deleted products.');
     }
-    await addDeletedProductIds(ids);
+    if (!await _deleted.addAll(ids)) {
+      throw const StockOperationException('Failed to save deleted products.');
+    }
     return removed;
   });
 
@@ -393,7 +306,7 @@ class ProductRepository {
       );
       return 1;
     } catch (e) {
-      print('Error updating stock for $id: $e');
+      debugPrint('Error updating stock for $id: $e');
       return 0;
     }
   }
@@ -483,8 +396,7 @@ class ProductRepository {
       }
     }
 
-    final productList = updatedProducts.values.toList()
-      ..sort((a, b) => a.name.compareTo(b.name));
+    final productList = updatedProducts.values.toList();
     final success = await _saveProducts(productList);
     if (!success) {
       throw const StockOperationException('Failed to save stock changes.');
@@ -494,7 +406,7 @@ class ProductRepository {
       final movementSaved =
           await _inventoryMovementRepo.addMovements(movements);
       if (!movementSaved) {
-        print(
+        debugPrint(
             'Warning: stock changes were applied but movement logging failed.');
       }
     }
@@ -575,79 +487,6 @@ class ProductRepository {
     normalized = normalized.replaceAll(RegExp(r'[^a-z0-9_]'), '');
     return normalized.isEmpty ? 'count' : normalized;
   }
-
-  // Decrease stock (for sales)
-  Future<bool> decreaseStock(String id, int quantity) async {
-    if (quantity <= 0) {
-      return false;
-    }
-
-    try {
-      await applyStockChanges(
-        {id: -quantity},
-        reason: 'sale',
-      );
-      return true;
-    } catch (e) {
-      print('Error decreasing stock for $id: $e');
-      return false;
-    }
-  }
-
-  // Increase stock (for restocking)
-  Future<bool> increaseStock(String id, int quantity) async {
-    if (quantity <= 0) {
-      return false;
-    }
-
-    try {
-      await applyStockChanges(
-        {id: quantity},
-        reason: 'restock',
-      );
-      return true;
-    } catch (e) {
-      print('Error increasing stock for $id: $e');
-      return false;
-    }
-  }
-
-  // Get total products count
-  Future<int> getTotalProductsCount() async {
-    final products = await getAllProducts();
-    return products.length;
-  }
-
-  // Get total inventory value
-  Future<double> getTotalInventoryValue() async {
-    final products = await getAllProducts();
-    double total = 0;
-    for (var product in products) {
-      total += product.price * product.stock;
-    }
-    return total;
-  }
-
-  // Get products count by category
-  Future<Map<String, int>> getProductsCountByCategory() async {
-    final products = await getAllProducts();
-    final Map<String, int> counts = {};
-
-    for (var product in products) {
-      if (product.category != null) {
-        counts[product.category!] = (counts[product.category!] ?? 0) + 1;
-      }
-    }
-
-    return counts;
-  }
-
-  // Batch insert products (useful for import)
-  Future<void> batchInsertProducts(List<Product> products) => _locked(() async {
-    final existingProducts = await getAllProducts();
-    existingProducts.addAll(products);
-    await _saveProducts(existingProducts);
-  });
 
   /// After [applyStockChanges], keeps [Product.looseStock] and [ProductPackage.packageCount]
   /// consistent with each sale line. [reverseFirst] undoes a prior receipt; [deduct] applies the new sale.
@@ -736,7 +575,7 @@ class ProductRepository {
       return;
     }
 
-    final list = byId.values.toList()..sort((a, b) => a.name.compareTo(b.name));
+    final list = byId.values.toList();
     final success = await _saveProducts(list);
     if (!success) {
       throw const StockOperationException(
@@ -753,7 +592,9 @@ class ProductRepository {
   }
 
   // Replace all products (for sync)
-  Future<bool> replaceAllProducts(List<Product> products) => _locked(() async {
-    return await _saveProducts(products);
-  });
+  Future<bool> replaceAllProducts(List<Product> products) =>
+      _locked(() => _saveProducts(products));
+
+  /// Drops the whole catalog (tombstones are kept).
+  Future<void> clearLocal() => _locked(() => _store.clear());
 }

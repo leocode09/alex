@@ -1,12 +1,16 @@
 import 'dart:async';
 import 'dart:convert';
+
+import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite/sqflite.dart';
+
 import '../models/sale.dart';
 import '../models/sync_data.dart';
 import '../services/admin/usage_recorder.dart';
 import '../services/database_helper.dart';
 import '../services/db/app_database.dart';
+import 'json_blob_store.dart';
 
 /// Outcome of [SaleRepository.recordCustomerPayment]. Contains the freshly
 /// mutated sales (so callers can reprint each receipt) plus any leftover
@@ -25,180 +29,293 @@ class CustomerPaymentResult {
   bool get didApplyAnything => updatedSales.isNotEmpty;
 }
 
+/// Above this many rows the ledger is decoded in a background isolate.
+const int _decodeInIsolateThreshold = 200;
+
+/// Decodes stored sale JSON rows, skipping (not failing on) corrupt rows.
+/// Top-level so it can run through [compute].
+List<Sale> _decodeSaleRows(List<String> rows) {
+  final sales = <Sale>[];
+  for (final row in rows) {
+    try {
+      sales.add(Sale.fromMap(Map<String, dynamic>.from(jsonDecode(row) as Map)));
+    } catch (_) {
+      // A corrupt row is skipped; the rest of the ledger stays readable.
+    }
+  }
+  return sales;
+}
+
+int _newestFirst(Sale a, Sale b) => b.createdAt.compareTo(a.createdAt);
+
 /// Sales ledger repository.
 ///
-/// Backed by an indexed SQLite table ([AppDatabase]) so the ledger stays
-/// light and fast as the shop trades. If SQLite cannot be opened on a given
-/// platform the repository transparently falls back to the legacy
-/// SharedPreferences JSON blob so the app never loses access to sales.
+/// Storage is the SQLite `sales` table ([AppDatabase]). The backend is
+/// decided once per process and shared by every instance: once SQLite has
+/// opened, every read and write goes to it and an error is reported to the
+/// caller (never silently redirected to another store, where the sale would
+/// be invisible and never synced). Only when SQLite cannot be opened at all
+/// does the repository use the legacy SharedPreferences blob.
+///
+/// The decoded ledger is cached in memory (newest first): it is read from
+/// the table once, in a background isolate when large, and every write
+/// updates the cache after it commits. Reads return shallow copies.
 class SaleRepository {
-  final StorageHelper _storage = StorageHelper();
   final AppDatabase _appDb = AppDatabase.instance;
 
-  static const String _salesKey = 'sales';
-  static const String _deletedSaleIdsKey = 'deleted_sale_ids';
   static const String _unpaidReuploadFlag = 'sales_unpaid_reupload_v1';
   static const double _epsilon = 0.000001;
 
-  // In-memory cache of the legacy SharedPreferences deleted-sale-id blob
-  // (used only when SQLite is unavailable). Read on every sync export.
-  static List<String>? _legacyDeletedIdsCache;
+  // ---- shared state (static: repositories are instantiated everywhere) ----
+  static Future<bool>? _sqlite;
+  static List<Sale>? _cache;
+  static Future<List<Sale>>? _loading;
 
-  bool? _dbReady;
+  /// Bumped after every committed write, so a load that raced a write is
+  /// discarded and redone instead of caching a stale ledger.
+  static int _generation = 0;
+  static Set<String>? _deletedCache;
 
-  /// Lazily resolve whether the SQLite ledger is usable. Cached after the
-  /// first attempt. On failure we fall back to the legacy blob.
-  Future<bool> _ready() async {
-    final cached = _dbReady;
-    if (cached != null) return cached;
-    try {
-      await _appDb.database;
-      _dbReady = true;
-    } catch (e) {
-      print('SaleRepository: SQLite unavailable, using legacy storage -> $e');
-      _dbReady = false;
-    }
-    return _dbReady!;
+  // Fallback store, used only when SQLite cannot be opened.
+  static final JsonBlobStore<Sale> _legacySales = JsonBlobStore.records<Sale>(
+    key: AppDatabase.legacySalesKey,
+    fromMap: Sale.fromMap,
+    toMap: (s) => s.toMap(),
+    compare: _newestFirst,
+  );
+  static final TombstoneStore _legacyDeleted =
+      TombstoneStore(AppDatabase.legacyDeletedSaleIdsKey);
+  static bool _legacyMarked = false;
+
+  /// Whether the SQLite ledger is in use (decided once per process).
+  Future<bool> _useSqlite() => _sqlite ??= () async {
+        try {
+          await _appDb.database;
+          return true;
+        } catch (e) {
+          debugPrint('SaleRepository: SQLite unavailable, using prefs: $e');
+          return false;
+        }
+      }();
+
+  /// Tests: forget every cached decision and row.
+  @visibleForTesting
+  static void debugReset() {
+    _sqlite = null;
+    _cache = null;
+    _loading = null;
+    _deletedCache = null;
+    _generation++;
+    _legacyMarked = false;
+    _legacySales.resetCache();
+    _legacyDeleted.resetCache();
   }
 
   // ======================= READS =======================
 
-  /// All locally-retained sales, newest first. After the retention policy
-  /// runs this is bounded (~recent window) instead of the full history.
-  Future<List<Sale>> getAllSales() async {
-    try {
-      if (await _ready()) {
-        final db = await _appDb.database;
-        final rows = await db.query(
-          AppDatabase.tableSales,
-          columns: ['data'],
-          orderBy: 'created_at DESC',
-        );
-        return rows.map((r) => _decode(r['data'] as String)).toList();
-      }
-    } catch (e) {
-      print('Error getting all sales (sqlite): $e');
-    }
-    return _legacyGetAll();
-  }
+  /// All locally kept sales, newest first. After the retention policy runs
+  /// this is bounded (recent window plus unpaid sales).
+  Future<List<Sale>> getAllSales() async => List<Sale>.of(await _ledger());
 
   Future<Sale?> getSaleById(String id) async {
-    try {
-      if (await _ready()) {
-        final db = await _appDb.database;
-        final rows = await db.query(
-          AppDatabase.tableSales,
-          columns: ['data'],
-          where: 'id = ?',
-          whereArgs: [id],
-          limit: 1,
-        );
-        if (rows.isEmpty) return null;
-        return _decode(rows.first['data'] as String);
+    for (final sale in await _ledger()) {
+      if (sale.id == id) return sale;
+    }
+    return null;
+  }
+
+  /// Sales of [customerId], newest first.
+  Future<List<Sale>> getSalesByCustomer(String customerId) async {
+    return [
+      for (final sale in await _ledger())
+        if (sale.customerId == customerId) sale,
+    ];
+  }
+
+  Future<int> getTotalSalesCount() async => (await _ledger()).length;
+
+  Future<double> getCustomerAmountDue(String customerId) async {
+    var due = 0.0;
+    for (final sale in await _ledger()) {
+      if (sale.customerId == customerId) due += sale.amountDue;
+    }
+    return due;
+  }
+
+  /// The cached ledger itself (never handed out: callers copy).
+  Future<List<Sale>> _ledger() async {
+    if (!await _useSqlite()) return _legacySales.readAll();
+    final cached = _cache;
+    if (cached != null) return cached;
+    final inFlight = _loading;
+    if (inFlight != null) return inFlight;
+    late final Future<List<Sale>> started;
+    started = _loadLedger().whenComplete(() {
+      if (identical(_loading, started)) _loading = null;
+    });
+    return _loading = started;
+  }
+
+  Future<List<Sale>> _loadLedger() async {
+    while (true) {
+      final generation = _generation;
+      final db = await _appDb.database;
+      final rows = await db.query(
+        AppDatabase.tableSales,
+        columns: ['data'],
+        orderBy: 'created_at DESC',
+      );
+      final raw = [for (final r in rows) r['data'] as String];
+      final sales = raw.length > _decodeInIsolateThreshold
+          ? await compute(_decodeSaleRows, raw)
+          : _decodeSaleRows(raw);
+      if (generation == _generation) {
+        _cache = sales;
+        return sales;
       }
-    } catch (e) {
-      print('Error getting sale by id: $e');
+      // A write committed while reading: read again.
     }
-    final all = await _legacyGetAll();
-    try {
-      return all.firstWhere((s) => s.id == id);
-    } catch (_) {
-      return null;
-    }
+  }
+
+  // ---- cache maintenance (after a committed SQLite write) ----
+
+  static void _cacheUpsert(Iterable<Sale> sales) {
+    _generation++;
+    final cache = _cache;
+    if (cache == null) return;
+    final byId = {for (final s in sales) s.id: s};
+    cache.removeWhere((s) => byId.containsKey(s.id));
+    cache
+      ..addAll(byId.values)
+      ..sort(_newestFirst);
+  }
+
+  static void _cacheRemove(Iterable<String> ids) {
+    _generation++;
+    final dead = ids.toSet();
+    _cache?.removeWhere((s) => dead.contains(s.id));
   }
 
   // ======================= WRITES =======================
 
+  /// Records a new sale. False when it could not be saved (the caller must
+  /// report the failure; nothing is written elsewhere).
   Future<bool> insertSale(Sale sale) async {
     try {
-      if (await _ready()) {
+      if (await _useSqlite()) {
         final db = await _appDb.database;
-        await _writeSale(db, sale, backedUp: false);
-        unawaited(UsageRecorder().recordSale(amount: sale.total));
-        return true;
+        await _writeSale(db, sale);
+        _cacheUpsert([sale]);
+      } else if (!await _legacySave(sale)) {
+        return false;
       }
-    } catch (e) {
-      print('Error inserting sale (sqlite): $e');
-    }
-    final sales = await _legacyGetAll();
-    sales.add(sale);
-    final saved = await _legacySaveAll(sales);
-    if (saved) {
       unawaited(UsageRecorder().recordSale(amount: sale.total));
+      return true;
+    } catch (e) {
+      debugPrint('SaleRepository: insert failed: $e');
+      return false;
     }
-    return saved;
   }
 
+  /// Saves an edited sale (stamping `updatedAt`). False when the sale does
+  /// not exist or could not be saved.
   Future<bool> updateSale(Sale updatedSale) async {
     final stamped = updatedSale.copyWith(updatedAt: DateTime.now());
     try {
-      if (await _ready()) {
+      if (await _useSqlite()) {
         final db = await _appDb.database;
-        final existing = await db.query(
-          AppDatabase.tableSales,
-          columns: ['id'],
-          where: 'id = ?',
-          whereArgs: [updatedSale.id],
-          limit: 1,
-        );
-        if (existing.isEmpty) return false;
-        await _writeSale(db, stamped, backedUp: false);
-        return true;
+        var found = false;
+        await db.transaction((txn) async {
+          final existing = await txn.query(
+            AppDatabase.tableSales,
+            columns: ['id'],
+            where: 'id = ?',
+            whereArgs: [stamped.id],
+            limit: 1,
+          );
+          if (existing.isEmpty) return;
+          found = true;
+          final batch = txn.batch();
+          _appDb.writeSaleMapToBatch(batch, stamped.toMap(), backedUp: false);
+          await batch.commit(noResult: true);
+        });
+        if (found) _cacheUpsert([stamped]);
+        return found;
       }
+      var found = false;
+      final saved = await _legacySales.mutate((sales) {
+        final index = sales.indexWhere((s) => s.id == stamped.id);
+        if (index == -1) return false;
+        sales[index] = stamped;
+        found = true;
+        return true;
+      });
+      if (found) await _markLegacyWritten();
+      return found && saved;
     } catch (e) {
-      print('Error updating sale (sqlite): $e');
+      debugPrint('SaleRepository: update failed: $e');
+      return false;
     }
-    final sales = await _legacyGetAll();
-    final index = sales.indexWhere((s) => s.id == updatedSale.id);
-    if (index == -1) return false;
-    sales[index] = stamped;
-    return _legacySaveAll(sales);
   }
 
+  /// Deletes a sale and records its tombstone in one transaction, so a
+  /// deleted receipt can never come back from a peer. False when the sale
+  /// does not exist or the delete failed.
   Future<bool> deleteSale(String id) async {
     try {
-      if (await _ready()) {
+      if (await _useSqlite()) {
         final db = await _appDb.database;
-        final count = await db.delete(
-          AppDatabase.tableSales,
-          where: 'id = ?',
-          whereArgs: [id],
-        );
-        await db.delete(
-          AppDatabase.tableSaleItems,
-          where: 'sale_id = ?',
-          whereArgs: [id],
-        );
-        if (count == 0) return false;
-        await addDeletedSaleIds([id]);
-        return true;
+        var removed = false;
+        await db.transaction((txn) async {
+          final count = await txn.delete(
+            AppDatabase.tableSales,
+            where: 'id = ?',
+            whereArgs: [id],
+          );
+          if (count == 0) return;
+          await txn.insert(
+            AppDatabase.tableDeletedSaleIds,
+            {'id': id},
+            conflictAlgorithm: ConflictAlgorithm.ignore,
+          );
+          removed = true;
+        });
+        if (removed) {
+          _cacheRemove([id]);
+          _deletedCache?.add(id);
+        }
+        return removed;
       }
+      var removed = false;
+      final saved = await _legacySales.mutate((sales) {
+        final before = sales.length;
+        sales.removeWhere((s) => s.id == id);
+        removed = sales.length < before;
+        return removed;
+      });
+      if (!removed || !saved) return false;
+      await _markLegacyWritten();
+      return await _legacyDeleted.addAll([id]);
     } catch (e) {
-      print('Error deleting sale (sqlite): $e');
+      debugPrint('SaleRepository: delete failed: $e');
+      return false;
     }
-    final sales = await _legacyGetAll();
-    final initialLength = sales.length;
-    sales.removeWhere((s) => s.id == id);
-    if (sales.length == initialLength) return false;
-    final saved = await _legacySaveAll(sales);
-    if (saved) {
-      await addDeletedSaleIds([id]);
-    }
-    return saved;
   }
 
   /// Sync import: upsert [incoming] sales by id, newest `updatedAt` wins.
   ///
   /// Runs as one SQLite transaction that reads the current row versions
   /// itself, so a checkout inserting a sale at the same time can never be
-  /// wiped by a stale snapshot (the old replace-all import did exactly that).
-  /// Tombstoned ids are skipped, and so are unknown paid sales older than the
-  /// retention watermark (evicted locally); a newer version of a row we still
-  /// hold always applies (e.g. a payment recorded on another device). Rows written from a cloud import are marked backed up (the
-  /// cloud already holds that version); when the cloud echoes the exact
-  /// version we already hold, the row is just marked backed up.
+  /// wiped by a stale snapshot. Tombstoned ids are skipped, and so are
+  /// unknown paid sales older than the retention watermark (evicted
+  /// locally); a newer version of a row we still hold always applies (e.g. a
+  /// payment recorded on another device). Rows written from a cloud import
+  /// are marked backed up (the cloud already holds that version); when the
+  /// cloud echoes the exact version we already hold, the row is just marked
+  /// backed up.
   ///
-  /// Returns the ids that were inserted or replaced.
+  /// Returns the ids that were inserted or replaced. Errors propagate so
+  /// callers do not advance their sync cursor.
   Future<List<String>> upsertSalesFromSync(
     List<Sale> incoming, {
     required bool fromCloud,
@@ -208,10 +325,9 @@ class SaleRepository {
     bool evicted(Sale s) =>
         watermark != null && s.isPaidInFull && s.createdAt.isBefore(watermark);
 
-    if (await _ready()) {
-      // Errors propagate so callers do not advance their sync cursor.
+    if (await _useSqlite()) {
       final db = await _appDb.database;
-      final applied = <String>[];
+      final applied = <String, Sale>{};
       await db.transaction((txn) async {
         final ids = incoming.map((s) => s.id).toSet().toList();
         final deleted = <String>{};
@@ -250,7 +366,7 @@ class SaleRepository {
             _appDb.writeSaleMapToBatch(batch, sale.toMap(),
                 backedUp: fromCloud);
             current[sale.id] = (version, fromCloud ? 1 : 0);
-            applied.add(sale.id);
+            applied[sale.id] = sale;
           } else if (fromCloud && version == existing.$1 && existing.$2 == 0) {
             batch.update(
               AppDatabase.tableSales,
@@ -263,312 +379,53 @@ class SaleRepository {
         }
         await batch.commit(noResult: true);
       });
-      return applied;
+      if (applied.isNotEmpty) _cacheUpsert(applied.values);
+      return applied.keys.toList();
     }
 
-    // Legacy blob fallback (no SQLite): same newest-wins rules.
-    final deletedIds = (await getDeletedSaleIds()).toSet();
-    final outcome = SyncMerge.newerWins<Sale>(
-      existing: await _legacyGetAll(),
-      incoming: incoming,
-      idOf: (s) => s.id,
-      versionOf: (s) => s.updatedAt,
-      deletedIds: deletedIds,
-      skipInsert: evicted,
-    );
-    if (!outcome.changed) return const [];
-    final saved = await _legacySaveAll(outcome.merged);
-    return saved ? outcome.applied.map((s) => s.id).toList() : const [];
-  }
-
-  /// Drops every local sale row (not the tombstones). Used only when this
-  /// phone switches to a different shop and the user chose to clear the
-  /// previous shop's data before syncing.
-  Future<void> clearAllLocalSales() async {
-    try {
-      if (await _ready()) {
-        final db = await _appDb.database;
-        await db.transaction((txn) async {
-          await txn.delete(AppDatabase.tableSales);
-          await txn.delete(AppDatabase.tableSaleItems);
-        });
-        return;
-      }
-    } catch (e) {
-      print('Error clearing local sales (sqlite): $e');
-    }
-    await _legacySaveAll(const []);
-  }
-
-  // ======================= DATE RANGE / AGGREGATES =======================
-
-  /// Sales strictly inside (start, end), preserving the legacy exclusive
-  /// boundary semantics.
-  Future<List<Sale>> getSalesByDateRange(DateTime start, DateTime end) async {
-    try {
-      if (await _ready()) {
-        final db = await _appDb.database;
-        final rows = await db.query(
-          AppDatabase.tableSales,
-          columns: ['data'],
-          where: 'created_at > ? AND created_at < ?',
-          whereArgs: [
-            start.millisecondsSinceEpoch,
-            end.millisecondsSinceEpoch,
-          ],
-          orderBy: 'created_at DESC',
-        );
-        return rows.map((r) => _decode(r['data'] as String)).toList();
-      }
-    } catch (e) {
-      print('Error getting sales by date range: $e');
-    }
-    final sales = await _legacyGetAll();
-    return sales
-        .where((s) => s.createdAt.isAfter(start) && s.createdAt.isBefore(end))
-        .toList();
-  }
-
-  Future<double> _revenueBetween(DateTime start, DateTime end) async {
-    if (await _ready()) {
-      final db = await _appDb.database;
-      final rows = await db.rawQuery(
-        'SELECT SUM(total) AS revenue FROM ${AppDatabase.tableSales} '
-        'WHERE created_at > ? AND created_at < ?',
-        [start.millisecondsSinceEpoch, end.millisecondsSinceEpoch],
+    // Legacy blob (no SQLite): same newest-wins rules.
+    final deletedIds = (await _legacyDeleted.readAll()).toSet();
+    var applied = const <String>[];
+    final saved = await _legacySales.mutate((sales) {
+      final outcome = SyncMerge.newerWins<Sale>(
+        existing: sales,
+        incoming: incoming,
+        idOf: (s) => s.id,
+        versionOf: (s) => s.updatedAt,
+        deletedIds: deletedIds,
+        skipInsert: evicted,
       );
-      return (rows.first['revenue'] as num?)?.toDouble() ?? 0.0;
+      if (!outcome.changed) return false;
+      sales
+        ..clear()
+        ..addAll(outcome.merged);
+      applied = outcome.applied.map((s) => s.id).toList();
+      return true;
+    });
+    if (!saved) throw StateError('Failed to save synced sales.');
+    if (applied.isNotEmpty) await _markLegacyWritten();
+    return applied;
+  }
+
+  /// Drops every local sale row (not the tombstones).
+  Future<void> clearAllLocalSales() async {
+    if (await _useSqlite()) {
+      final db = await _appDb.database;
+      await db.transaction((txn) async {
+        await txn.delete(AppDatabase.tableSales);
+        await txn.delete(AppDatabase.tableSaleItems);
+      });
+      _generation++;
+      _cache = <Sale>[];
+      return;
     }
-    final sales = await getSalesByDateRange(start, end);
-    return sales.fold<double>(0.0, (sum, s) => sum + s.total);
-  }
-
-  Future<List<Sale>> getTodaysSales() async {
-    final now = DateTime.now();
-    final startOfDay = DateTime(now.year, now.month, now.day);
-    final endOfDay = DateTime(now.year, now.month, now.day, 23, 59, 59);
-    return getSalesByDateRange(startOfDay, endOfDay);
-  }
-
-  Future<int> getTotalSalesCount() async {
-    try {
-      if (await _ready()) {
-        final db = await _appDb.database;
-        final rows = await db
-            .rawQuery('SELECT COUNT(*) AS c FROM ${AppDatabase.tableSales}');
-        return (rows.first['c'] as int?) ?? 0;
-      }
-    } catch (e) {
-      print('Error counting sales: $e');
-    }
-    return (await _legacyGetAll()).length;
-  }
-
-  Future<int> getTodaysSalesCount() async {
-    final now = DateTime.now();
-    final startOfDay = DateTime(now.year, now.month, now.day);
-    final endOfDay = DateTime(now.year, now.month, now.day, 23, 59, 59);
-    try {
-      if (await _ready()) {
-        final db = await _appDb.database;
-        final rows = await db.rawQuery(
-          'SELECT COUNT(*) AS c FROM ${AppDatabase.tableSales} '
-          'WHERE created_at > ? AND created_at < ?',
-          [startOfDay.millisecondsSinceEpoch, endOfDay.millisecondsSinceEpoch],
-        );
-        return (rows.first['c'] as int?) ?? 0;
-      }
-    } catch (e) {
-      print('Error counting today sales: $e');
-    }
-    return (await getTodaysSales()).length;
-  }
-
-  Future<double> getTotalRevenue() async {
-    try {
-      if (await _ready()) {
-        final db = await _appDb.database;
-        final rows = await db.rawQuery(
-          'SELECT SUM(total) AS revenue FROM ${AppDatabase.tableSales}',
-        );
-        return (rows.first['revenue'] as num?)?.toDouble() ?? 0.0;
-      }
-    } catch (e) {
-      print('Error summing revenue: $e');
-    }
-    final sales = await _legacyGetAll();
-    return sales.fold<double>(0.0, (sum, s) => sum + s.total);
-  }
-
-  Future<double> getTodaysRevenue() async {
-    final now = DateTime.now();
-    final startOfDay = DateTime(now.year, now.month, now.day);
-    final endOfDay = DateTime(now.year, now.month, now.day, 23, 59, 59);
-    return _revenueBetween(startOfDay, endOfDay);
-  }
-
-  Future<List<Sale>> getYesterdaysSales() async {
-    final yesterday = DateTime.now().subtract(const Duration(days: 1));
-    final startOfDay = DateTime(yesterday.year, yesterday.month, yesterday.day);
-    final endOfDay =
-        DateTime(yesterday.year, yesterday.month, yesterday.day, 23, 59, 59);
-    return getSalesByDateRange(startOfDay, endOfDay);
-  }
-
-  Future<int> getYesterdaysSalesCount() async {
-    return (await getYesterdaysSales()).length;
-  }
-
-  Future<double> getYesterdaysRevenue() async {
-    final yesterday = DateTime.now().subtract(const Duration(days: 1));
-    final startOfDay = DateTime(yesterday.year, yesterday.month, yesterday.day);
-    final endOfDay =
-        DateTime(yesterday.year, yesterday.month, yesterday.day, 23, 59, 59);
-    return _revenueBetween(startOfDay, endOfDay);
-  }
-
-  Future<List<Sale>> getWeeklySales() async {
-    final now = DateTime.now();
-    final startOfWeek = DateTime(now.year, now.month, now.day)
-        .subtract(const Duration(days: 6));
-    final endOfDay = DateTime(now.year, now.month, now.day, 23, 59, 59);
-    return getSalesByDateRange(startOfWeek, endOfDay);
-  }
-
-  Future<double> getWeeklyRevenue() async {
-    final now = DateTime.now();
-    final startOfWeek = DateTime(now.year, now.month, now.day)
-        .subtract(const Duration(days: 6));
-    final endOfDay = DateTime(now.year, now.month, now.day, 23, 59, 59);
-    return _revenueBetween(startOfWeek, endOfDay);
-  }
-
-  Future<double> getLastWeekRevenue() async {
-    final now = DateTime.now();
-    final startOfLastWeek = DateTime(now.year, now.month, now.day)
-        .subtract(const Duration(days: 13));
-    final endOfLastWeek = DateTime(now.year, now.month, now.day)
-        .subtract(const Duration(days: 7));
-    return _revenueBetween(startOfLastWeek, endOfLastWeek);
-  }
-
-  Future<List<Sale>> getSalesByPaymentMethod(String paymentMethod) async {
-    try {
-      if (await _ready()) {
-        final db = await _appDb.database;
-        final rows = await db.query(
-          AppDatabase.tableSales,
-          columns: ['data'],
-          where: 'payment_method = ?',
-          whereArgs: [paymentMethod],
-          orderBy: 'created_at DESC',
-        );
-        return rows.map((r) => _decode(r['data'] as String)).toList();
-      }
-    } catch (e) {
-      print('Error getting sales by payment method: $e');
-    }
-    final sales = await _legacyGetAll();
-    return sales.where((s) => s.paymentMethod == paymentMethod).toList();
-  }
-
-  Future<List<Sale>> getSalesByEmployee(String employeeId) async {
-    try {
-      if (await _ready()) {
-        final db = await _appDb.database;
-        final rows = await db.query(
-          AppDatabase.tableSales,
-          columns: ['data'],
-          where: 'employee_id = ?',
-          whereArgs: [employeeId],
-          orderBy: 'created_at DESC',
-        );
-        return rows.map((r) => _decode(r['data'] as String)).toList();
-      }
-    } catch (e) {
-      print('Error getting sales by employee: $e');
-    }
-    final sales = await _legacyGetAll();
-    return sales.where((s) => s.employeeId == employeeId).toList();
-  }
-
-  Future<List<Sale>> getSalesByCustomer(String customerId) async {
-    try {
-      if (await _ready()) {
-        final db = await _appDb.database;
-        final rows = await db.query(
-          AppDatabase.tableSales,
-          columns: ['data'],
-          where: 'customer_id = ?',
-          whereArgs: [customerId],
-          orderBy: 'created_at DESC',
-        );
-        return rows.map((r) => _decode(r['data'] as String)).toList();
-      }
-    } catch (e) {
-      print('Error getting sales by customer: $e');
-    }
-    final sales = await _legacyGetAll();
-    return sales.where((s) => s.customerId == customerId).toList();
-  }
-
-  /// Top selling products by base units sold, computed in SQL via the
-  /// `sale_items` child table (no full-ledger scan).
-  Future<Map<String, int>> getTopSellingProducts({int limit = 10}) async {
-    try {
-      if (await _ready()) {
-        final db = await _appDb.database;
-        final rows = await db.rawQuery(
-          'SELECT product_name AS name, SUM(base_units) AS units '
-          'FROM ${AppDatabase.tableSaleItems} '
-          'GROUP BY product_name ORDER BY units DESC LIMIT ?',
-          [limit],
-        );
-        return {
-          for (final r in rows)
-            (r['name'] as String? ?? ''): (r['units'] as num?)?.toInt() ?? 0,
-        };
-      }
-    } catch (e) {
-      print('Error computing top products: $e');
-    }
-    final sales = await _legacyGetAll();
-    final Map<String, int> productCounts = {};
-    for (var sale in sales) {
-      for (var item in sale.items) {
-        productCounts[item.productName] =
-            (productCounts[item.productName] ?? 0) + item.baseUnitsSold;
-      }
-    }
-    final sortedEntries = productCounts.entries.toList()
-      ..sort((a, b) => b.value.compareTo(a.value));
-    return Map.fromEntries(sortedEntries.take(limit));
-  }
-
-  /// Page of receipts (newest first) for paginated UI lists.
-  Future<List<Sale>> getSalesPage({int limit = 50, int offset = 0}) async {
-    try {
-      if (await _ready()) {
-        final db = await _appDb.database;
-        final rows = await db.query(
-          AppDatabase.tableSales,
-          columns: ['data'],
-          orderBy: 'created_at DESC',
-          limit: limit,
-          offset: offset,
-        );
-        return rows.map((r) => _decode(r['data'] as String)).toList();
-      }
-    } catch (e) {
-      print('Error paging sales: $e');
-    }
-    final sales = await _legacyGetAll();
-    if (offset >= sales.length) return const [];
-    return sales.skip(offset).take(limit).toList();
+    await _legacySales.clear();
   }
 
   // ======================= CUSTOMER PAYMENTS =======================
 
+  /// Applies a repayment of [amount] to [customerId]'s unpaid sales, oldest
+  /// first (or only to [saleId]).
   Future<CustomerPaymentResult> recordCustomerPayment({
     required String customerId,
     required double amount,
@@ -579,31 +436,13 @@ class SaleRepository {
           updatedSales: [], leftover: 0.0, totalApplied: 0.0);
     }
 
-    List<Sale> unpaid;
-    if (await _ready()) {
-      final db = await _appDb.database;
-      final rows = await db.query(
-        AppDatabase.tableSales,
-        columns: ['data'],
-        where: saleId == null
-            ? 'customer_id = ? AND amount_due > ?'
-            : 'customer_id = ? AND amount_due > ? AND id = ?',
-        whereArgs: saleId == null
-            ? [customerId, _epsilon]
-            : [customerId, _epsilon, saleId],
-        orderBy: 'created_at ASC',
-      );
-      unpaid = rows.map((r) => _decode(r['data'] as String)).toList();
-    } else {
-      final sales = await _legacyGetAll();
-      unpaid = sales
-          .where((s) =>
-              s.customerId == customerId &&
-              s.amountDue > _epsilon &&
-              (saleId == null || s.id == saleId))
-          .toList()
-        ..sort((a, b) => a.createdAt.compareTo(b.createdAt));
-    }
+    final unpaid = [
+      for (final s in await _ledger())
+        if (s.customerId == customerId &&
+            s.amountDue > _epsilon &&
+            (saleId == null || s.id == saleId))
+          s,
+    ]..sort((a, b) => a.createdAt.compareTo(b.createdAt));
 
     if (unpaid.isEmpty) {
       return CustomerPaymentResult(
@@ -620,8 +459,7 @@ class SaleRepository {
         amountPaid: sale.amountPaid + applied,
         updatedAt: DateTime.now(),
       );
-      final ok = await updateSale(updated);
-      if (ok) {
+      if (await updateSale(updated)) {
         updatedSales.add(updated);
         remaining -= applied;
       }
@@ -635,65 +473,36 @@ class SaleRepository {
     );
   }
 
-  Future<double> getCustomerAmountDue(String customerId) async {
-    try {
-      if (await _ready()) {
-        final db = await _appDb.database;
-        final rows = await db.rawQuery(
-          'SELECT SUM(amount_due) AS due FROM ${AppDatabase.tableSales} '
-          'WHERE customer_id = ?',
-          [customerId],
-        );
-        return (rows.first['due'] as num?)?.toDouble() ?? 0.0;
-      }
-    } catch (e) {
-      print('Error summing customer due: $e');
-    }
-    final sales = await _legacyGetAll();
-    return sales
-        .where((s) => s.customerId == customerId)
-        .fold<double>(0.0, (sum, s) => sum + s.amountDue);
-  }
-
   // ======================= TOMBSTONES =======================
 
   Future<List<String>> getDeletedSaleIds() async {
-    try {
-      if (await _ready()) {
-        final db = await _appDb.database;
-        final rows = await db.query(
-          AppDatabase.tableDeletedSaleIds,
-          columns: ['id'],
-        );
-        return rows.map((r) => r['id'] as String).toList();
-      }
-    } catch (e) {
-      print('Error reading deleted sale ids: $e');
-    }
-    final cached = _legacyDeletedIdsCache;
-    if (cached != null) return List<String>.of(cached);
-    final jsonData = await _storage.getData(_deletedSaleIdsKey);
-    if (jsonData == null) {
-      _legacyDeletedIdsCache = <String>[];
-      return [];
-    }
-    try {
-      final List<dynamic> decoded = await decodeJson(jsonData);
-      final ids = List<String>.of(decoded.cast<String>());
-      _legacyDeletedIdsCache = ids;
-      return List<String>.of(ids);
-    } catch (e) {
-      return [];
-    }
+    if (!await _useSqlite()) return _legacyDeleted.readAll();
+    final cached = _deletedCache;
+    if (cached != null) return cached.toList();
+    final db = await _appDb.database;
+    final rows = await db.query(
+      AppDatabase.tableDeletedSaleIds,
+      columns: ['id'],
+    );
+    final ids = {for (final r in rows) r['id'] as String};
+    _deletedCache = ids;
+    return ids.toList();
   }
 
-  Future<void> addDeletedSaleIds(List<String> ids) async {
-    if (ids.isEmpty) return;
-    try {
-      if (await _ready()) {
-        final db = await _appDb.database;
-        final batch = db.batch();
+  /// Applies tombstones from another device (row delete and tombstone in
+  /// one transaction). Returns whether any local sale was removed; errors
+  /// propagate so the import is retried.
+  Future<bool> applyDeletedSaleIds(List<String> ids) async {
+    if (ids.isEmpty) return false;
+    if (await _useSqlite()) {
+      final db = await _appDb.database;
+      var removed = false;
+      await db.transaction((txn) async {
+        const countSql = 'SELECT COUNT(*) AS c FROM ${AppDatabase.tableSales}';
+        final before = ((await txn.rawQuery(countSql)).first['c'] as int?) ?? 0;
+        final batch = txn.batch();
         for (final id in ids) {
+          batch.delete(AppDatabase.tableSales, where: 'id = ?', whereArgs: [id]);
           batch.insert(
             AppDatabase.tableDeletedSaleIds,
             {'id': id},
@@ -701,62 +510,25 @@ class SaleRepository {
           );
         }
         await batch.commit(noResult: true);
-        return;
-      }
-    } catch (e) {
-      print('Error adding deleted sale ids: $e');
+        final after = ((await txn.rawQuery(countSql)).first['c'] as int?) ?? 0;
+        removed = after < before;
+      });
+      _cacheRemove(ids);
+      _deletedCache?.addAll(ids);
+      return removed;
     }
-    final existing = (await getDeletedSaleIds()).toSet();
-    existing.addAll(ids);
-    final updated = existing.toList();
-    _legacyDeletedIdsCache = updated;
-    final saved =
-        await _storage.saveData(_deletedSaleIdsKey, await encodeJson(updated));
-    if (!saved) _legacyDeletedIdsCache = null;
-  }
-
-  /// Returns whether any local sale was actually removed.
-  Future<bool> applyDeletedSaleIds(List<String> ids) async {
-    if (ids.isEmpty) return false;
-    try {
-      if (await _ready()) {
-        final db = await _appDb.database;
-        var removed = false;
-        await db.transaction((txn) async {
-          final beforeRows = await txn
-              .rawQuery('SELECT COUNT(*) AS c FROM ${AppDatabase.tableSales}');
-          final before = (beforeRows.first['c'] as int?) ?? 0;
-          final batch = txn.batch();
-          for (final id in ids) {
-            batch.delete(AppDatabase.tableSales,
-                where: 'id = ?', whereArgs: [id]);
-            batch.delete(AppDatabase.tableSaleItems,
-                where: 'sale_id = ?', whereArgs: [id]);
-            batch.insert(
-              AppDatabase.tableDeletedSaleIds,
-              {'id': id},
-              conflictAlgorithm: ConflictAlgorithm.ignore,
-            );
-          }
-          await batch.commit(noResult: true);
-          final afterRows = await txn
-              .rawQuery('SELECT COUNT(*) AS c FROM ${AppDatabase.tableSales}');
-          final after = (afterRows.first['c'] as int?) ?? 0;
-          removed = after < before;
-        });
-        return removed;
-      }
-    } catch (e) {
-      print('Error applying deleted sale ids: $e');
+    final dead = ids.toSet();
+    var removed = false;
+    final saved = await _legacySales.mutate((sales) {
+      final before = sales.length;
+      sales.removeWhere((s) => dead.contains(s.id));
+      removed = sales.length < before;
+      return removed;
+    });
+    if (!saved || !await _legacyDeleted.addAll(dead)) {
+      throw StateError('Failed to save deleted sales.');
     }
-    final deletedSet = ids.toSet();
-    final sales = await _legacyGetAll();
-    final filtered = sales.where((s) => !deletedSet.contains(s.id)).toList();
-    final removed = filtered.length < sales.length;
-    if (removed) {
-      await _legacySaveAll(filtered);
-    }
-    await addDeletedSaleIds(ids);
+    if (removed) await _markLegacyWritten();
     return removed;
   }
 
@@ -767,17 +539,15 @@ class SaleRepository {
   /// Null when retention has never run (or SQLite unavailable) so callers
   /// never skip importing data.
   Future<DateTime?> getRetentionWatermark() async {
-    if (!await _ready()) return null;
+    if (!await _useSqlite()) return null;
     final raw = await _appDb.getMeta(AppDatabase.metaRetentionFromMs);
-    if (raw == null) return null;
-    final ms = int.tryParse(raw);
-    if (ms == null) return null;
-    return DateTime.fromMillisecondsSinceEpoch(ms);
+    final ms = raw == null ? null : int.tryParse(raw);
+    return ms == null ? null : DateTime.fromMillisecondsSinceEpoch(ms);
   }
 
+  /// Advances the retention watermark (never moves it backwards).
   Future<void> setRetentionWatermark(DateTime from) async {
-    if (!await _ready()) return;
-    // Monotonic: never move the watermark backwards.
+    if (!await _useSqlite()) return;
     final current = await getRetentionWatermark();
     if (current != null && current.isAfter(from)) return;
     await _appDb.setMeta(
@@ -791,23 +561,28 @@ class SaleRepository {
   /// unavailable (no `backed_up` bookkeeping) so callers fall back to an
   /// `updatedAt` delta.
   Future<List<Sale>?> getSalesNotBackedUp({int limit = 900}) async {
-    if (!await _ready()) return null;
+    if (!await _useSqlite()) return null;
     final db = await _appDb.database;
     final rows = await db.query(
       AppDatabase.tableSales,
-      columns: ['data'],
+      columns: ['id'],
       where: 'backed_up = 0',
       orderBy: 'updated_at ASC',
       limit: limit,
     );
-    return rows.map((r) => _decode(r['data'] as String)).toList();
+    if (rows.isEmpty) return const <Sale>[];
+    final byId = {for (final s in await _ledger()) s.id: s};
+    return [
+      for (final r in rows)
+        if (byId[r['id']] != null) byId[r['id']]!,
+    ];
   }
 
   /// Marks sales as confirmed-backed-up after the cloud acknowledged the
   /// push. Only rows still at the pushed version are marked, so an edit made
   /// while the upload was in flight stays pending for the next push.
   Future<void> markSalesBackedUp(Map<String, DateTime> pushedVersions) async {
-    if (pushedVersions.isEmpty || !await _ready()) return;
+    if (pushedVersions.isEmpty || !await _useSqlite()) return;
     final db = await _appDb.database;
     final batch = db.batch();
     pushedVersions.forEach((id, version) {
@@ -830,7 +605,7 @@ class SaleRepository {
     final prefs = await SharedPreferences.getInstance();
     if (prefs.getBool(_unpaidReuploadFlag) == true) return 0;
     var count = 0;
-    if (await _ready()) {
+    if (await _useSqlite()) {
       final db = await _appDb.database;
       count = await db.update(
         AppDatabase.tableSales,
@@ -848,7 +623,7 @@ class SaleRepository {
   /// Ids of paid, confirmed-backed-up sales created before [before].
   /// These are safe to evict locally (full history stays in the cloud).
   Future<List<String>> getEvictableSaleIds(DateTime before) async {
-    if (!await _ready()) return const [];
+    if (!await _useSqlite()) return const [];
     final db = await _appDb.database;
     final rows = await db.query(
       AppDatabase.tableSales,
@@ -862,7 +637,7 @@ class SaleRepository {
   /// Evict (drop locally) the given sales WITHOUT writing tombstones, so the
   /// cloud backup is preserved and the rows are not deleted on other devices.
   Future<int> evictSalesLocally(List<String> ids) async {
-    if (ids.isEmpty || !await _ready()) return 0;
+    if (ids.isEmpty || !await _useSqlite()) return 0;
     final db = await _appDb.database;
     var removed = 0;
     await db.transaction((txn) async {
@@ -872,58 +647,38 @@ class SaleRepository {
           where: 'id = ?',
           whereArgs: [id],
         );
-        await txn.delete(
-          AppDatabase.tableSaleItems,
-          where: 'sale_id = ?',
-          whereArgs: [id],
-        );
       }
     });
+    _cacheRemove(ids);
     return removed;
   }
 
   // ======================= INTERNALS =======================
 
-  Sale _decode(String json) =>
-      Sale.fromMap(Map<String, dynamic>.from(jsonDecode(json) as Map));
+  /// Upserts a single sale row. Any content write marks the row as not yet
+  /// backed up so retention won't evict unsynced edits.
+  Future<void> _writeSale(Database db, Sale sale) async {
+    final batch = db.batch();
+    _appDb.writeSaleMapToBatch(batch, sale.toMap(), backedUp: false);
+    await batch.commit(noResult: true);
+  }
 
-  /// Upsert a single sale (row + child items). Any content write marks the
-  /// row as not-yet-backed-up so retention won't evict unsynced edits.
-  Future<void> _writeSale(
-    Database db,
-    Sale sale, {
-    required bool backedUp,
-  }) async {
-    await db.transaction((txn) async {
-      final batch = txn.batch();
-      _appDb.writeSaleMapToBatch(batch, sale.toMap(), backedUp: backedUp);
-      await batch.commit(noResult: true);
+  Future<bool> _legacySave(Sale sale) async {
+    final saved = await _legacySales.mutate((sales) {
+      sales
+        ..removeWhere((s) => s.id == sale.id)
+        ..add(sale);
+      return true;
     });
+    if (saved) await _markLegacyWritten();
+    return saved;
   }
 
-  // ---- legacy SharedPreferences blob fallback ----
-
-  Future<List<Sale>> _legacyGetAll() async {
-    try {
-      final jsonData = await _storage.getData(_salesKey);
-      if (jsonData == null) return [];
-      final List<dynamic> decoded = await decodeJson(jsonData);
-      final sales = decoded.map((json) => Sale.fromMap(json)).toList();
-      sales.sort((a, b) => b.createdAt.compareTo(a.createdAt));
-      return sales;
-    } catch (e) {
-      print('Error getting all sales (legacy): $e');
-      return [];
-    }
-  }
-
-  Future<bool> _legacySaveAll(List<Sale> sales) async {
-    try {
-      final jsonList = sales.map((s) => s.toMap()).toList();
-      return await _storage.saveData(_salesKey, await encodeJson(jsonList));
-    } catch (e) {
-      print('Error saving sales (legacy): $e');
-      return false;
-    }
+  /// Tells [AppDatabase] that the legacy blob holds sales written while
+  /// SQLite was unavailable, so it merges them once SQLite opens again.
+  Future<void> _markLegacyWritten() async {
+    if (_legacyMarked) return;
+    _legacyMarked = true;
+    await StorageHelper().saveData(AppDatabase.legacyWrittenKey, '1');
   }
 }

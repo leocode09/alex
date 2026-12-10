@@ -1,5 +1,7 @@
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../models/category.dart';
+import '../models/sync_data.dart';
 import '../repositories/category_repository.dart';
 import '../services/data_sync_triggers.dart';
 import 'product_provider.dart';
@@ -21,16 +23,21 @@ class CategoriesNotifier extends StateNotifier<AsyncValue<List<Category>>> {
   final Ref _ref;
 
   CategoriesNotifier(this._ref) : super(const AsyncValue.loading()) {
-    _ref.listen(syncEventsProvider, (previous, next) {
-      if (next.hasValue) {
-        loadCategories();
-      }
-    });
+    // Product counts depend on the catalog too.
+    for (final scope in const [
+      SyncCollections.categories,
+      SyncCollections.products,
+    ]) {
+      _ref.listen(syncChangesProvider(scope), (previous, next) {
+        if (next.hasValue) loadCategories();
+      });
+    }
     loadCategories();
   }
 
   Future<void> loadCategories() async {
-    state = const AsyncValue.loading();
+    // Keep showing the current list while a sync refresh reloads it.
+    if (!state.hasValue) state = const AsyncValue.loading();
     try {
       final repository = _ref.read(categoryRepositoryProvider);
       final productRepository = _ref.read(productRepositoryProvider);
@@ -56,11 +63,11 @@ class CategoriesNotifier extends StateNotifier<AsyncValue<List<Category>>> {
       final success = await repository.insertCategory(category);
       if (success) {
         await loadCategories();
-        await DataSyncTriggers.trigger(reason: 'category_added');
+        DataSyncTriggers.trigger(reason: 'category_added');
       }
       return success;
     } catch (e) {
-      print('Error adding category: $e');
+      debugPrint('Error adding category: $e');
       return false;
     }
   }
@@ -71,11 +78,11 @@ class CategoriesNotifier extends StateNotifier<AsyncValue<List<Category>>> {
       final success = await repository.updateCategory(category);
       if (success) {
         await loadCategories();
-        await DataSyncTriggers.trigger(reason: 'category_updated');
+        DataSyncTriggers.trigger(reason: 'category_updated');
       }
       return success;
     } catch (e) {
-      print('Error updating category: $e');
+      debugPrint('Error updating category: $e');
       return false;
     }
   }
@@ -86,11 +93,11 @@ class CategoriesNotifier extends StateNotifier<AsyncValue<List<Category>>> {
       final success = await repository.deleteCategory(id);
       if (success) {
         await loadCategories();
-        await DataSyncTriggers.trigger(reason: 'category_deleted');
+        DataSyncTriggers.trigger(reason: 'category_deleted');
       }
       return success;
     } catch (e) {
-      print('Error deleting category: $e');
+      debugPrint('Error deleting category: $e');
       return false;
     }
   }
@@ -103,7 +110,7 @@ class CategoriesNotifier extends StateNotifier<AsyncValue<List<Category>>> {
 
 // Category names provider (for dropdowns)
 final categoryNamesProvider = FutureProvider<List<String>>((ref) async {
-  ref.watch(syncEventsProvider);
+  ref.watch(syncChangesProvider(SyncCollections.categories));
   final repository = ref.watch(categoryRepositoryProvider);
   return await repository.getCategoryNames();
 });
@@ -111,7 +118,7 @@ final categoryNamesProvider = FutureProvider<List<String>>((ref) async {
 // Single category provider
 final categoryProvider =
     FutureProvider.family<Category?, String>((ref, id) async {
-  ref.watch(syncEventsProvider);
+  ref.watch(syncChangesProvider(SyncCollections.categories));
   final repository = ref.watch(categoryRepositoryProvider);
   return await repository.getCategoryById(id);
 });

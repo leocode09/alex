@@ -34,6 +34,13 @@ class StockBaselineStore {
     return Map.of(map);
   }
 
+  /// Forgets every baseline (local data wiped).
+  Future<void> clear() async {
+    _cache = <String, DateTime>{};
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_prefsKey);
+  }
+
   Future<void> record(Map<String, DateTime> baselines) async {
     if (baselines.isEmpty) return;
     final map = await load();
