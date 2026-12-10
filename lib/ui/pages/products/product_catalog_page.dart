@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import '../../design_system/app_theme_extensions.dart';
 import '../../../models/license_policy.dart';
 import '../../../models/product.dart';
 import '../../../providers/product_provider.dart';
@@ -30,6 +31,9 @@ class _ProductCatalogPageState extends ConsumerState<ProductCatalogPage> {
   @override
   void initState() {
     super.initState();
+    // The query lives in a provider that outlives this page: show it, so
+    // the list is never filtered by text the user cannot see.
+    _searchController.text = ref.read(searchQueryProvider);
     _searchController.addListener(() {
       // Debounce so each keystroke doesn't trigger a full refilter + list
       // rebuild; only the settled query is pushed to the provider.
@@ -308,7 +312,7 @@ class _ProductCatalogPageState extends ConsumerState<ProductCatalogPage> {
                       key: Key(product.id),
                       direction: DismissDirection.endToStart,
                       background: Container(
-                        color: Colors.red,
+                        color: context.appExtras.danger,
                         alignment: Alignment.centerRight,
                         padding: const EdgeInsets.only(right: 20),
                         child: const Icon(Icons.delete, color: Colors.white),
@@ -337,49 +341,48 @@ class _ProductCatalogPageState extends ConsumerState<ProductCatalogPage> {
                         if (!context.mounted) {
                           return false;
                         }
-                        return await showDialog(
+                        final confirmed = await showDialog<bool>(
                           context: context,
-                          builder: (context) => AlertDialog(
-                            title: const Text('Delete Product'),
+                          builder: (dialogContext) => AlertDialog(
+                            title: const Text('Delete product?'),
                             content: Text(
-                                'Are you sure you want to delete ${product.name}?'),
+                                'Delete ${product.name}? Past receipts keep their lines.'),
                             actions: [
                               TextButton(
-                                onPressed: () => Navigator.pop(context, false),
+                                onPressed: () =>
+                                    Navigator.pop(dialogContext, false),
                                 child: const Text('Cancel'),
                               ),
                               TextButton(
-                                onPressed: () => Navigator.pop(context, true),
+                                onPressed: () =>
+                                    Navigator.pop(dialogContext, true),
                                 style: TextButton.styleFrom(
-                                    foregroundColor: Colors.red),
+                                    foregroundColor:
+                                        dialogContext.appExtras.danger),
                                 child: const Text('Delete'),
                               ),
                             ],
                           ),
                         );
-                      },
-                      onDismissed: (direction) async {
+                        if (confirmed != true || !context.mounted) {
+                          return false;
+                        }
+                        // Delete before the row leaves the tree: a failed
+                        // delete keeps the row instead of leaving a
+                        // dismissed Dismissible behind.
                         final deleted = await ref
                             .read(productNotifierProvider.notifier)
                             .deleteProduct(product.id);
-                        if (!deleted) {
-                          if (mounted) {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(
-                                content:
-                                    Text('Failed to delete ${product.name}'),
-                                backgroundColor: Colors.red,
-                              ),
-                            );
-                          }
-                          return;
-                        }
-
-                        if (mounted) {
+                        if (context.mounted) {
                           ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(content: Text('${product.name} deleted')),
+                            SnackBar(
+                              content: Text(deleted
+                                  ? '${product.name} deleted'
+                                  : 'Failed to delete ${product.name}'),
+                            ),
                           );
                         }
+                        return deleted;
                       },
                       child: ListTile(
                         onTap: () async {

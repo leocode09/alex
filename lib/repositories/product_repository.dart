@@ -195,7 +195,7 @@ class ProductRepository {
       return 0;
     }
 
-    products.add(product);
+    products.add(withStock(product, product.stock));
     final success = await _saveProducts(products);
     if (success) {
       unawaited(UsageRecorder().recordProductEdited());

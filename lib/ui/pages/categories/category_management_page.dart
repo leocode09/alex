@@ -3,8 +3,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:uuid/uuid.dart';
 import '../../../models/category.dart';
 import '../../../providers/category_provider.dart';
+import '../../../helpers/license_gate.dart';
+import '../../../models/license_policy.dart';
 import '../../../helpers/pin_protection.dart';
 import '../../../services/pin_service.dart';
+import '../../design_system/app_theme_extensions.dart';
 
 class CategoryManagementPage extends ConsumerStatefulWidget {
   const CategoryManagementPage({super.key});
@@ -28,6 +31,10 @@ class _CategoryManagementPageState
       ),
       floatingActionButton: FloatingActionButton(
         onPressed: () async {
+          if (!await LicenseGate.ensure(context, FeatureKey.inventoryEdit)) {
+            return;
+          }
+          if (!context.mounted) return;
           if (await PinProtection.requirePinIfNeeded(
             context,
             isRequired: () => PinService().isPinRequired(PinKeys.addCategory),
@@ -39,10 +46,11 @@ class _CategoryManagementPageState
             }
           }
         },
-        backgroundColor: Theme.of(context).colorScheme.primary,
-        child: const Icon(Icons.add, color: Colors.white),
+        child: const Icon(Icons.add),
       ),
       body: categoriesAsync.when(
+        skipLoadingOnReload: true,
+        skipLoadingOnRefresh: true,
         data: (categories) {
           if (categories.isEmpty) {
             return const Center(child: Text('No categories found'));
@@ -60,20 +68,20 @@ class _CategoryManagementPageState
                   width: 40,
                   height: 40,
                   decoration: BoxDecoration(
-                    color: Colors.grey[100],
+                    color: context.appExtras.panelAlt,
                     borderRadius: BorderRadius.circular(8),
                   ),
                   child: Icon(_getIconData(category.icon),
-                      color: Colors.black87, size: 20),
+                      color: Theme.of(context).colorScheme.onSurface, size: 20),
                 ),
                 title: Text(category.name,
                     style: const TextStyle(fontWeight: FontWeight.w500)),
                 subtitle: Text(
                   '${category.productCount} products',
-                  style: TextStyle(color: Colors.grey[500], fontSize: 12),
+                  style: TextStyle(color: context.appExtras.muted, fontSize: 12),
                 ),
                 trailing: PopupMenuButton(
-                  icon: const Icon(Icons.more_vert, color: Colors.grey),
+                  icon: const Icon(Icons.more_vert),
                   itemBuilder: (context) => [
                     const PopupMenuItem(value: 'edit', child: Text('Edit')),
                     const PopupMenuItem(
@@ -82,6 +90,11 @@ class _CategoryManagementPageState
                             style: TextStyle(color: Colors.red))),
                   ],
                   onSelected: (value) async {
+                    if (!await LicenseGate.ensure(
+                        context, FeatureKey.inventoryEdit)) {
+                      return;
+                    }
+                    if (!context.mounted) return;
                     if (value == 'edit') {
                       final allowed = await PinProtection.requirePinIfNeeded(
                         context,

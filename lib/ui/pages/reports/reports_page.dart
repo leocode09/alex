@@ -850,7 +850,7 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
         final totalProducts = products.length;
         final totalUnits = products.fold<int>(0, (sum, p) => sum + p.stock);
         final lowStockItems =
-            products.where((p) => p.stock > 0 && p.stock < 20).toList();
+            products.where((p) => StockLevels.isLow(p.stock)).toList();
         final outOfStockItems = products.where((p) => p.stock == 0).toList();
         final retailValue =
             products.fold<double>(0.0, (sum, p) => sum + (p.price * p.stock));
@@ -1058,7 +1058,7 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
                   return _buildListRow(
                     product.name,
                     '${_formatCount(product.stock)} left',
-                    product.stock < 10 ? 'Reorder' : 'Low',
+                    product.stock <= StockLevels.lowThreshold ~/ 2 ? 'Reorder' : 'Low',
                   );
                 }),
               if (outOfStockItems.isNotEmpty) ...[
@@ -1499,7 +1499,7 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
         case _StockState.all:
           break;
         case _StockState.low:
-          if (!(p.stock > 0 && p.stock < 20)) return false;
+          if (!StockLevels.isLow(p.stock)) return false;
           break;
         case _StockState.outOfStock:
           if (p.stock != 0) return false;

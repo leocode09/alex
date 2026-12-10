@@ -75,8 +75,19 @@ class CategoriesNotifier extends StateNotifier<AsyncValue<List<Category>>> {
   Future<bool> updateCategory(Category category) async {
     try {
       final repository = _ref.read(categoryRepositoryProvider);
+      final previous = await repository.getCategoryById(category.id);
       final success = await repository.updateCategory(category);
       if (success) {
+        // Products name their category, so a rename moves them along.
+        if (previous != null && previous.name != category.name) {
+          final moved = await _ref
+              .read(productRepositoryProvider)
+              .renameCategory(previous.name, category.name);
+          if (moved > 0) {
+            _ref.invalidate(productsProvider);
+            DataSyncTriggers.trigger(reason: 'product_updated');
+          }
+        }
         await loadCategories();
         DataSyncTriggers.trigger(reason: 'category_updated');
       }

@@ -86,4 +86,18 @@ void main() {
     );
     expect(sheet.rows.single.cells.single.count, 6);
   });
+
+  test('a delivery corrected downwards lowers the day\'s delivered total', () {
+    final sheet = StockSheet.build(
+      products: [product(stock: 17)],
+      dayCount: 1,
+      now: now,
+      movements: [
+        move(DateTime(2026, 12, 6, 9), 10, 'delivery'),
+        move(DateTime(2026, 12, 6, 10), -3, 'delivery'),
+      ],
+    );
+    expect(sheet.rows.single.cells.single.delivered, 7);
+    expect(sheet.deliveredToday, 7);
+  });
 }

@@ -11,7 +11,10 @@ import '../../../providers/product_provider.dart';
 import '../../../providers/sale_provider.dart';
 import '../../../helpers/license_gate.dart';
 import '../../../helpers/pin_protection.dart';
+import '../../../providers/receipt_provider.dart';
 import '../../../services/pin_service.dart';
+import '../../../utils/money_format.dart';
+import '../../design_system/app_theme_extensions.dart';
 
 class ProductDetailsPage extends ConsumerWidget {
   final String productId;
@@ -25,6 +28,7 @@ class ProductDetailsPage extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final productAsync = ref.watch(productProvider(productId));
     final salesAsync = ref.watch(salesProvider);
+    ref.watch(moneyFormatProvider);
     final movementsAsync =
         ref.watch(productInventoryMovementsProvider(productId));
     final dateFormatter = DateFormat('MMM d, yyyy - h:mm a');
@@ -37,18 +41,14 @@ class ProductDetailsPage extends ConsumerWidget {
           IconButton(
             icon: const Icon(Icons.edit_outlined),
             onPressed: () async {
-              final pinService = PinService();
-              final requirePin = await pinService.isPinRequired(PinKeys.editProduct);
-
-              if (requirePin) {
-                final verified = await PinProtection.requirePin(context);
-                if (verified && context.mounted) {
-                  context.push('/products/edit/$productId');
-                }
-              } else {
-                if (!context.mounted) {
-                  return;
-                }
+              final allowed = await PinProtection.requirePinIfNeeded(
+                context,
+                isRequired: () =>
+                    PinService().isPinRequired(PinKeys.editProduct),
+                title: 'Edit Product',
+                subtitle: 'Enter PIN to edit this product',
+              );
+              if (allowed && context.mounted) {
                 context.push('/products/edit/$productId');
               }
             },
@@ -56,33 +56,15 @@ class ProductDetailsPage extends ConsumerWidget {
           PopupMenuButton(
             icon: const Icon(Icons.more_vert),
             itemBuilder: (context) => [
-              const PopupMenuItem(
-                value: 'duplicate',
-                child: Row(
-                  children: [
-                    Icon(Icons.copy, size: 20),
-                    SizedBox(width: 8),
-                    Text('Duplicate'),
-                  ],
-                ),
-              ),
-              const PopupMenuItem(
-                value: 'print',
-                child: Row(
-                  children: [
-                    Icon(Icons.print, size: 20),
-                    SizedBox(width: 8),
-                    Text('Print Label'),
-                  ],
-                ),
-              ),
-              const PopupMenuItem(
+              PopupMenuItem(
                 value: 'delete',
                 child: Row(
                   children: [
-                    Icon(Icons.delete, size: 20, color: Colors.red),
-                    SizedBox(width: 8),
-                    Text('Delete', style: TextStyle(color: Colors.red)),
+                    Icon(Icons.delete_outline,
+                        size: 20, color: context.appExtras.danger),
+                    const SizedBox(width: 8),
+                    Text('Delete',
+                        style: TextStyle(color: context.appExtras.danger)),
                   ],
                 ),
               ),
@@ -105,6 +87,8 @@ class ProductDetailsPage extends ConsumerWidget {
         ],
       ),
       body: productAsync.when(
+        skipLoadingOnReload: true,
+        skipLoadingOnRefresh: true,
         data: (product) {
           if (product == null) {
             return const Center(child: Text('Product not found'));
@@ -138,11 +122,11 @@ class ProductDetailsPage extends ConsumerWidget {
                         width: 80,
                         height: 80,
                         decoration: BoxDecoration(
-                          color: Colors.grey[100],
+                          color: context.appExtras.panelAlt,
                           borderRadius: BorderRadius.circular(16),
                         ),
-                        child: const Icon(Icons.inventory_2_outlined,
-                            size: 40, color: Colors.grey),
+                        child: Icon(Icons.inventory_2_outlined,
+                            size: 40, color: context.appExtras.muted),
                       ),
                       const SizedBox(height: 16),
                       Text(
@@ -158,13 +142,13 @@ class ProductDetailsPage extends ConsumerWidget {
                           padding: const EdgeInsets.symmetric(
                               horizontal: 12, vertical: 4),
                           decoration: BoxDecoration(
-                            color: Colors.grey[100],
+                            color: context.appExtras.panelAlt,
                             borderRadius: BorderRadius.circular(12),
                           ),
                           child: Text(
                             product.category!,
                             style: TextStyle(
-                                color: Colors.grey[700],
+                                color: context.appExtras.muted,
                                 fontSize: 12,
                                 fontWeight: FontWeight.w500),
                           ),
@@ -183,23 +167,23 @@ class ProductDetailsPage extends ConsumerWidget {
                         context,
                         'Stock',
                         '${product.stock}',
-                        product.stock < 10
-                            ? Colors.red
+                        StockLevels.needsReorder(product.stock)
+                            ? context.appExtras.danger
                             : Theme.of(context).colorScheme.primary,
                       ),
                     ),
-                    Container(width: 1, height: 40, color: Colors.grey[200]),
+                    Container(width: 1, height: 40, color: context.appExtras.border),
                     Expanded(
                       child: _buildStatItem(
                         context,
                         'Price',
                         product.price > 0
-                            ? '\$${product.price.toInt()}'
+                            ? formatMoney(product.price)
                             : '—',
                         Theme.of(context).colorScheme.primary,
                       ),
                     ),
-                    Container(width: 1, height: 40, color: Colors.grey[200]),
+                    Container(width: 1, height: 40, color: context.appExtras.border),
                     Expanded(
                       child: _buildStatItem(
                         context,
@@ -207,7 +191,7 @@ class ProductDetailsPage extends ConsumerWidget {
                         product.price > 0
                             ? '\$${(product.price * product.stock).toInt()}'
                             : '—',
-                        Colors.green,
+                        context.appExtras.success,
                       ),
                     ),
                   ],
@@ -251,17 +235,18 @@ class ProductDetailsPage extends ConsumerWidget {
                     style:
                         TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
                 const SizedBox(height: 16),
-                _buildDetailRow('Barcode', product.barcode ?? '-'),
-                _buildDetailRow('Supplier', product.supplier ?? '-'),
+                _buildDetailRow(context, 'Barcode', product.barcode ?? '-'),
+                _buildDetailRow(context, 'Supplier', product.supplier ?? '-'),
                 _buildDetailRow(
+                    context,
                     'Cost Price',
                     product.costPrice != null
-                        ? '\$${product.costPrice!.toInt()}'
+                        ? formatMoney(product.costPrice!)
                         : '-'),
                 if (product.costPrice != null && product.price > 0)
-                  _buildDetailRow('Margin',
+                  _buildDetailRow(context, 'Margin',
                       '${((product.price - product.costPrice!) / product.price * 100).toStringAsFixed(1)}%'),
-                _buildDetailRow('Description', product.description ?? '-'),
+                _buildDetailRow(context, 'Description', product.description ?? '-'),
                 if (product.packages.isNotEmpty) ...[
                   const SizedBox(height: 16),
                   const Text('Packages',
@@ -277,9 +262,9 @@ class ProductDetailsPage extends ConsumerWidget {
                       margin: const EdgeInsets.only(bottom: 8),
                       padding: const EdgeInsets.all(12),
                       decoration: BoxDecoration(
-                        color: Colors.grey[50],
+                        color: context.appExtras.panelAlt,
                         borderRadius: BorderRadius.circular(10),
-                        border: Border.all(color: Colors.grey[200]!),
+                        border: Border.all(color: context.appExtras.border),
                       ),
                       child: Row(
                         children: [
@@ -319,7 +304,7 @@ class ProductDetailsPage extends ConsumerWidget {
                                 Text(
                                   '${p.unitsPerPackage} units per pack',
                                   style: TextStyle(
-                                      color: Colors.grey[600], fontSize: 12),
+                                      color: context.appExtras.muted, fontSize: 12),
                                 ),
                               ],
                             ),
@@ -328,23 +313,23 @@ class ProductDetailsPage extends ConsumerWidget {
                           crossAxisAlignment: CrossAxisAlignment.end,
                           children: [
                             Text(
-                              '\$${sell.toStringAsFixed(2)}',
+                              formatMoney(sell),
                               style: const TextStyle(
                                   fontWeight: FontWeight.bold, fontSize: 14),
                             ),
                             if (p.packageCostPrice != null)
                               Text(
-                                'Cost: \$${p.packageCostPrice!.toStringAsFixed(2)}',
+                                'Cost: ${formatMoney(p.packageCostPrice!)}',
                                 style: TextStyle(
-                                    color: Colors.grey[600], fontSize: 11),
+                                    color: context.appExtras.muted, fontSize: 11),
                               ),
                             if (p.packageCostPrice != null)
                               Text(
-                                'Profit: \$${(sell - p.packageCostPrice!).toStringAsFixed(2)}',
+                                'Profit: ${formatMoney((sell - p.packageCostPrice!))}',
                                 style: TextStyle(
                                   color: (sell - p.packageCostPrice!) >= 0
-                                      ? Colors.green[700]
-                                      : Colors.red[700],
+                                      ? context.appExtras.success
+                                      : context.appExtras.danger,
                                   fontSize: 11,
                                   fontWeight: FontWeight.w500,
                                 ),
@@ -353,7 +338,7 @@ class ProductDetailsPage extends ConsumerWidget {
                               Text(
                                 p.packagePrice != null ? 'fixed' : 'auto',
                                 style: TextStyle(
-                                    color: Colors.grey[500], fontSize: 11),
+                                    color: context.appExtras.muted, fontSize: 11),
                               ),
                           ],
                         ),
@@ -366,21 +351,21 @@ class ProductDetailsPage extends ConsumerWidget {
                       padding: const EdgeInsets.only(bottom: 8),
                       child: Row(
                         children: [
-                          Icon(Icons.grain, size: 16, color: Colors.grey[500]),
+                          Icon(Icons.grain, size: 16, color: context.appExtras.muted),
                           const SizedBox(width: 6),
                           Text(
                             '${product.looseStock} loose units',
                             style: TextStyle(
-                                color: Colors.grey[600], fontSize: 13),
+                                color: context.appExtras.muted, fontSize: 13),
                           ),
                         ],
                       ),
                     ),
                   const SizedBox(height: 8),
                 ],
-                _buildDetailRow('Created',
+                _buildDetailRow(context, 'Created',
                     dateFormatter.format(product.createdAt.toLocal())),
-                _buildDetailRow('Updated',
+                _buildDetailRow(context, 'Updated',
                     dateFormatter.format(product.updatedAt.toLocal())),
                 const SizedBox(height: 32),
 
@@ -401,21 +386,21 @@ class ProductDetailsPage extends ConsumerWidget {
                       title: 'Sold Units',
                       value: '$totalSoldUnits',
                       icon: Icons.sell_outlined,
-                      color: Colors.indigo,
+                      color: context.appExtras.muted,
                     ),
                     _buildMetricCard(
                       context,
                       title: 'Sales Count',
                       value: '$totalSalesCount',
                       icon: Icons.receipt_long_outlined,
-                      color: Colors.teal,
+                      color: context.appExtras.muted,
                     ),
                     _buildMetricCard(
                       context,
                       title: 'Revenue',
-                      value: '\$${totalSoldRevenue.toStringAsFixed(2)}',
+                      value: formatMoney(totalSoldRevenue),
                       icon: Icons.attach_money_outlined,
-                      color: Colors.green,
+                      color: context.appExtras.success,
                     ),
                     _buildMetricCard(
                       context,
@@ -424,7 +409,7 @@ class ProductDetailsPage extends ConsumerWidget {
                           ? 'Never'
                           : DateFormat('MMM d').format(lastSoldAt.toLocal()),
                       icon: Icons.schedule_outlined,
-                      color: Colors.orange,
+                      color: context.appExtras.muted,
                     ),
                   ],
                 ),
@@ -435,20 +420,24 @@ class ProductDetailsPage extends ConsumerWidget {
                         TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
                 const SizedBox(height: 12),
                 salesAsync.when(
+                  skipLoadingOnReload: true,
+                  skipLoadingOnRefresh: true,
                   data: (sales) {
                     final productSales =
                         _buildProductSaleEntries(sales, product.id);
                     if (productSales.isEmpty) {
                       return _buildEmptyStateCard(
+                        context,
                         icon: Icons.receipt_long_outlined,
                         text: 'No sales recorded for this product yet.',
                       );
                     }
-                    return _buildSalesHistoryList(productSales, dateFormatter);
+                    return _buildSalesHistoryList(context, productSales, dateFormatter);
                   },
                   loading: () => const Center(
                       child: CircularProgressIndicator(strokeWidth: 2)),
                   error: (err, _) => _buildEmptyStateCard(
+                        context,
                     icon: Icons.error_outline,
                     text: 'Failed to load sales history: $err',
                   ),
@@ -460,15 +449,19 @@ class ProductDetailsPage extends ConsumerWidget {
                         TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
                 const SizedBox(height: 12),
                 movementsAsync.when(
+                  skipLoadingOnReload: true,
+                  skipLoadingOnRefresh: true,
                   data: (movements) {
                     if (movements.isEmpty) {
                       return _buildEmptyStateCard(
+                        context,
                         icon: Icons.swap_vert_outlined,
                         text:
                             'No inventory movement logs yet. New stock changes will appear here.',
                       );
                     }
                     return _buildInventoryMovementsList(
+                      context,
                       movements: movements,
                       dateFormatter: dateFormatter,
                     );
@@ -476,6 +469,7 @@ class ProductDetailsPage extends ConsumerWidget {
                   loading: () => const Center(
                       child: CircularProgressIndicator(strokeWidth: 2)),
                   error: (err, _) => _buildEmptyStateCard(
+                        context,
                     icon: Icons.error_outline,
                     text: 'Failed to load inventory history: $err',
                   ),
@@ -494,7 +488,7 @@ class ProductDetailsPage extends ConsumerWidget {
       BuildContext context, String label, String value, Color valueColor) {
     return Column(
       children: [
-        Text(label, style: TextStyle(color: Colors.grey[500], fontSize: 12)),
+        Text(label, style: TextStyle(color: context.appExtras.muted, fontSize: 12)),
         const SizedBox(height: 4),
         Text(
           value,
@@ -505,7 +499,7 @@ class ProductDetailsPage extends ConsumerWidget {
     );
   }
 
-  Widget _buildDetailRow(String label, String value) {
+  Widget _buildDetailRow(BuildContext context, String label, String value) {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 8.0),
       child: Row(
@@ -514,7 +508,7 @@ class ProductDetailsPage extends ConsumerWidget {
           SizedBox(
             width: 100,
             child: Text(label,
-                style: TextStyle(color: Colors.grey[500], fontSize: 14)),
+                style: TextStyle(color: context.appExtras.muted, fontSize: 14)),
           ),
           Expanded(
             child: Text(value,
@@ -537,8 +531,8 @@ class ProductDetailsPage extends ConsumerWidget {
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: Colors.grey[200]!),
-        color: Colors.grey[50],
+        border: Border.all(color: context.appExtras.border),
+        color: context.appExtras.panelAlt,
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -554,14 +548,15 @@ class ProductDetailsPage extends ConsumerWidget {
           const SizedBox(height: 2),
           Text(
             title,
-            style: TextStyle(color: Colors.grey[600], fontSize: 12),
+            style: TextStyle(color: context.appExtras.muted, fontSize: 12),
           ),
         ],
       ),
     );
   }
 
-  Widget _buildEmptyStateCard({
+  Widget _buildEmptyStateCard(
+    BuildContext context, {
     required IconData icon,
     required String text,
   }) {
@@ -570,17 +565,17 @@ class ProductDetailsPage extends ConsumerWidget {
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: Colors.grey[200]!),
-        color: Colors.grey[50],
+        border: Border.all(color: context.appExtras.border),
+        color: context.appExtras.panelAlt,
       ),
       child: Row(
         children: [
-          Icon(icon, color: Colors.grey[600]),
+          Icon(icon, color: context.appExtras.muted),
           const SizedBox(width: 10),
           Expanded(
             child: Text(
               text,
-              style: TextStyle(color: Colors.grey[700], fontSize: 13),
+              style: TextStyle(color: context.appExtras.muted, fontSize: 13),
             ),
           ),
         ],
@@ -589,6 +584,7 @@ class ProductDetailsPage extends ConsumerWidget {
   }
 
   Widget _buildSalesHistoryList(
+    BuildContext context,
     List<_ProductSaleEntry> entries,
     DateFormat dateFormatter,
   ) {
@@ -596,7 +592,7 @@ class ProductDetailsPage extends ConsumerWidget {
     return Container(
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: Colors.grey[200]!),
+        border: Border.all(color: context.appExtras.border),
       ),
       child: Column(
         children: visibleEntries.asMap().entries.map((entry) {
@@ -608,7 +604,7 @@ class ProductDetailsPage extends ConsumerWidget {
               ? '${item.quantity} x ${item.packageName} (${item.baseUnitsSold} units)'
               : '${item.quantity} units';
           final subtitle =
-              '$qtyLabel - \$${item.price.toStringAsFixed(2)} each\n${dateFormatter.format(sale.createdAt.toLocal())} - Receipt #${_shortId(sale.id)}';
+              '$qtyLabel - ${formatMoney(item.price)} each\n${dateFormatter.format(sale.createdAt.toLocal())} - Receipt #${_shortId(sale.id)}';
 
           return Column(
             children: [
@@ -618,9 +614,9 @@ class ProductDetailsPage extends ConsumerWidget {
                     const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
                 leading: CircleAvatar(
                   radius: 16,
-                  backgroundColor: Colors.blue[50],
+                  backgroundColor: context.appExtras.accentSoft,
                   child: Icon(Icons.sell_outlined,
-                      size: 16, color: Colors.blue[700]),
+                      size: 16, color: Theme.of(context).colorScheme.primary),
                 ),
                 title: Text(
                   item.productName,
@@ -628,12 +624,12 @@ class ProductDetailsPage extends ConsumerWidget {
                       fontWeight: FontWeight.w600, fontSize: 14),
                 ),
                 subtitle:
-                    Text(subtitle, style: TextStyle(color: Colors.grey[600])),
+                    Text(subtitle, style: TextStyle(color: context.appExtras.muted)),
                 trailing: Text(
-                  '\$${item.subtotal.toStringAsFixed(2)}',
-                  style: const TextStyle(
+                  formatMoney(item.subtotal),
+                  style: TextStyle(
                     fontWeight: FontWeight.bold,
-                    color: Colors.green,
+                    color: context.appExtras.success,
                   ),
                 ),
               ),
@@ -646,7 +642,8 @@ class ProductDetailsPage extends ConsumerWidget {
     );
   }
 
-  Widget _buildInventoryMovementsList({
+  Widget _buildInventoryMovementsList(
+    BuildContext context, {
     required List<InventoryMovement> movements,
     required DateFormat dateFormatter,
   }) {
@@ -654,7 +651,7 @@ class ProductDetailsPage extends ConsumerWidget {
     return Container(
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: Colors.grey[200]!),
+        border: Border.all(color: context.appExtras.border),
       ),
       child: Column(
         children: visibleMovements.asMap().entries.map((entry) {
@@ -668,10 +665,10 @@ class ProductDetailsPage extends ConsumerWidget {
                   ? Icons.arrow_downward
                   : Icons.horizontal_rule;
           final arrowColor = isIn
-              ? Colors.green
+              ? context.appExtras.success
               : isOut
-                  ? Colors.red
-                  : Colors.grey;
+                  ? context.appExtras.danger
+                  : context.appExtras.muted;
           final deltaText =
               movement.delta > 0 ? '+${movement.delta}' : '${movement.delta}';
           final reasonText = _formatMovementReason(movement.reason);
@@ -695,12 +692,12 @@ class ProductDetailsPage extends ConsumerWidget {
                       fontWeight: FontWeight.w600, fontSize: 14),
                 ),
                 subtitle:
-                    Text(subtitle, style: TextStyle(color: Colors.grey[600])),
+                    Text(subtitle, style: TextStyle(color: context.appExtras.muted)),
                 trailing: movement.referenceId == null
                     ? null
                     : Text(
                         '#${_shortId(movement.referenceId!)}',
-                        style: TextStyle(color: Colors.grey[600], fontSize: 12),
+                        style: TextStyle(color: context.appExtras.muted, fontSize: 12),
                       ),
               ),
               if (index != visibleMovements.length - 1)
@@ -790,6 +787,8 @@ class ProductDetailsPage extends ConsumerWidget {
     WidgetRef ref,
     Product product,
   ) async {
+    if (!await LicenseGate.ensure(context, FeatureKey.inventoryEdit)) return;
+    if (!context.mounted) return;
     final allowed = await PinProtection.requirePinIfNeeded(
       context,
       isRequired: () => PinService().isPinRequired(PinKeys.adjustStock),
@@ -828,13 +827,15 @@ class ProductDetailsPage extends ConsumerWidget {
                 return;
               }
 
-              final updated =
-                  await ref.read(productNotifierProvider.notifier).updateStock(
-                        product.id,
-                        product.stock + quantity,
-                        reason: 'restock',
-                        note: 'Manual restock from product details',
-                      );
+              // A pure delta: correct even if the stock changed since the
+              // page loaded.
+              final updated = await ref
+                  .read(productNotifierProvider.notifier)
+                  .applyStockChanges(
+                    {product.id: quantity},
+                    movementReason: 'restock',
+                    note: 'Manual restock from product details',
+                  );
 
               if (!context.mounted) {
                 return;
@@ -865,6 +866,8 @@ class ProductDetailsPage extends ConsumerWidget {
     WidgetRef ref,
     Product product,
   ) async {
+    if (!await LicenseGate.ensure(context, FeatureKey.inventoryEdit)) return;
+    if (!context.mounted) return;
     final allowed = await PinProtection.requirePinIfNeeded(
       context,
       isRequired: () => PinService().isPinRequired(PinKeys.adjustStock),
@@ -940,6 +943,8 @@ class ProductDetailsPage extends ConsumerWidget {
     WidgetRef ref,
     Product product,
   ) async {
+    if (!await LicenseGate.ensure(context, FeatureKey.inventoryEdit)) return;
+    if (!context.mounted) return;
     final allowed = await PinProtection.requirePinIfNeeded(
       context,
       isRequired: () => PinService().isPinRequired(PinKeys.adjustStock),
@@ -1073,57 +1078,42 @@ class ProductDetailsPage extends ConsumerWidget {
     );
   }
 
-  void _confirmDelete(BuildContext context, WidgetRef ref) async {
+  Future<void> _confirmDelete(BuildContext context, WidgetRef ref) async {
     if (!await LicenseGate.ensure(context, FeatureKey.inventoryEdit)) {
       return;
     }
-    if (!context.mounted) {
-      return;
-    }
-    showDialog(
+    if (!context.mounted) return;
+    final confirmed = await showDialog<bool>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Delete Product'),
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Delete product?'),
         content: const Text(
-            'Are you sure you want to delete this product? This action cannot be undone.'),
+            'The product is removed from the catalog on every device. '
+            'Past receipts keep their lines.'),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context),
+            onPressed: () => Navigator.pop(dialogContext, false),
             child: const Text('Cancel'),
           ),
-          TextButton(
-            onPressed: () async {
-              Navigator.pop(context); // Close dialog
-
-              try {
-                final deleted = await ref
-                    .read(productNotifierProvider.notifier)
-                    .deleteProduct(productId);
-                if (!deleted) {
-                  throw Exception('Delete failed');
-                }
-
-                if (context.mounted) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(
-                        content: Text('Product deleted successfully')),
-                  );
-                  context.pop(); // Go back to list
-                }
-              } catch (e) {
-                if (context.mounted) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(content: Text('Error deleting product: $e')),
-                  );
-                }
-              }
-            },
-            style: TextButton.styleFrom(foregroundColor: Colors.red),
+          FilledButton(
+            style: FilledButton.styleFrom(
+                backgroundColor: dialogContext.appExtras.danger),
+            onPressed: () => Navigator.pop(dialogContext, true),
             child: const Text('Delete'),
           ),
         ],
       ),
     );
+    if (confirmed != true || !context.mounted) return;
+    final deleted =
+        await ref.read(productNotifierProvider.notifier).deleteProduct(productId);
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(deleted ? 'Product deleted' : 'The product could not be deleted'),
+      ),
+    );
+    if (deleted) context.pop();
   }
 }
 

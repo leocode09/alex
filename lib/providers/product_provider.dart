@@ -64,7 +64,7 @@ final searchProductsProvider =
 // sorted ascending by stock)
 final lowStockProductsProvider = FutureProvider<List<Product>>((ref) async {
   final products = await ref.watch(productsProvider.future);
-  final lowStock = products.where((p) => p.stock <= 20).toList()
+  final lowStock = products.where((p) => StockLevels.needsReorder(p.stock)).toList()
     ..sort((a, b) => a.stock.compareTo(b.stock));
   return lowStock;
 });
@@ -152,7 +152,7 @@ final inventoryLowStockItemsProvider =
     FutureProvider<List<Product>>((ref) async {
   final products = await ref.watch(productsProvider.future);
   final lowStock =
-      products.where((p) => p.stock > 0 && p.stock <= 20).toList()
+      products.where((p) => StockLevels.isLow(p.stock)).toList()
         ..sort((a, b) => a.stock.compareTo(b.stock));
   return lowStock;
 });
@@ -229,10 +229,11 @@ class ProductNotifier extends StateNotifier<AsyncValue<void>> {
     }
   }
 
-  Future<bool> updateProduct(Product product) async {
+  Future<bool> updateProduct(Product product, {bool keepStock = false}) async {
     state = const AsyncValue.loading();
     try {
-      final updated = await repository.updateProduct(product);
+      final updated =
+          await repository.updateProduct(product, keepStock: keepStock);
       if (updated <= 0) {
         throw Exception('Failed to update product');
       }

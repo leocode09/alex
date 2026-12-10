@@ -211,3 +211,17 @@ class Product {
     );
   }
 }
+
+/// Shared stock thresholds: one definition for the inventory pages, the
+/// stock sheet, reports and product details.
+abstract final class StockLevels {
+  /// At or below this many base units (and above zero) stock is "low".
+  static const int lowThreshold = 20;
+
+  static bool isOut(int stock) => stock <= 0;
+
+  static bool isLow(int stock) => stock > 0 && stock <= lowThreshold;
+
+  /// Out of stock or low: needs reordering.
+  static bool needsReorder(int stock) => stock <= lowThreshold;
+}

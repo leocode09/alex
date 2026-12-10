@@ -120,8 +120,9 @@ class StockSheet {
         if (day.isBefore(firstDay)) continue;
         final index = _daysBetween(firstDay, day);
         net[index] += movement.delta;
-        if (stockSheetDeliveryReasons.contains(movement.reason) &&
-            movement.delta > 0) {
+        // Corrections downwards are deliveries too (an over-recorded
+        // delivery edited back), so they reduce the day's total.
+        if (stockSheetDeliveryReasons.contains(movement.reason)) {
           delivered[index] += movement.delta;
         } else if (movement.reason.startsWith('sale')) {
           sold[index] -= movement.delta;
@@ -143,7 +144,7 @@ class StockSheet {
             (historyStart == null || !historyStart.isAfter(dayEnd));
         cells[i] = StockSheetCell(
           count: known ? (closing < 0 ? 0 : closing) : null,
-          delivered: delivered[i],
+          delivered: delivered[i] < 0 ? 0 : delivered[i],
           sold: sold[i] < 0 ? 0 : sold[i],
           counted: counted[i],
         );

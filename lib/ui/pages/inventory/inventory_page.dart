@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:intl/intl.dart';
+import '../../../helpers/license_gate.dart';
+import '../../../models/license_policy.dart';
 import '../../../helpers/pin_protection.dart';
 import '../../../models/inventory_movement.dart';
 import '../../../models/product.dart';
@@ -12,7 +14,7 @@ import '../../../services/pin_service.dart';
 class InventoryPage extends ConsumerWidget {
   const InventoryPage({super.key});
 
-  static const int _lowStockThreshold = 20;
+  static const int _lowStockThreshold = StockLevels.lowThreshold;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -366,6 +368,8 @@ class InventoryPage extends ConsumerWidget {
     WidgetRef ref,
     Product product,
   ) async {
+    if (!await LicenseGate.ensure(context, FeatureKey.inventoryEdit)) return;
+    if (!context.mounted) return;
     final allowed = await PinProtection.requirePinIfNeeded(
       context,
       isRequired: () => PinService().isPinRequired(PinKeys.adjustStock),
@@ -493,6 +497,8 @@ class InventoryPage extends ConsumerWidget {
       return;
     }
 
+    if (!await LicenseGate.ensure(context, FeatureKey.inventoryEdit)) return;
+    if (!context.mounted) return;
     final allowed = await PinProtection.requirePinIfNeeded(
       context,
       isRequired: () => PinService().isPinRequired(PinKeys.adjustStock),
@@ -591,6 +597,8 @@ class InventoryPage extends ConsumerWidget {
       return;
     }
 
+    if (!await LicenseGate.ensure(context, FeatureKey.inventoryEdit)) return;
+    if (!context.mounted) return;
     final allowed = await PinProtection.requirePinIfNeeded(
       context,
       isRequired: () => PinService().isPinRequired(PinKeys.adjustStock),

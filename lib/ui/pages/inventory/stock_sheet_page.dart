@@ -3,6 +3,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 
+import '../../../helpers/license_gate.dart';
+import '../../../models/license_policy.dart';
 import '../../../helpers/pin_protection.dart';
 import '../../../models/product.dart';
 import '../../../providers/product_provider.dart';
@@ -18,7 +20,7 @@ const double _headingHeight = 52;
 const double _cellWidth = 68;
 
 /// Same threshold as the Inventory page's low-stock alerts.
-const int _lowStockThreshold = 20;
+const int _lowStockThreshold = StockLevels.lowThreshold;
 
 /// Daily stock sheet (ported from Leonidas): one row per product, one column
 /// per day. Past days are read from the movement log; today's column can be
@@ -73,6 +75,10 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
 
   Future<bool> _ensureUnlocked() async {
     if (_unlocked) return true;
+    if (!await LicenseGate.ensure(context, FeatureKey.inventoryEdit)) {
+      return false;
+    }
+    if (!mounted) return false;
     final allowed = await PinProtection.requirePinIfNeeded(
       context,
       isRequired: () => PinService().isPinRequired(PinKeys.adjustStock),
