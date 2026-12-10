@@ -354,46 +354,42 @@ class SettingsPage extends ConsumerWidget {
   }) {
     final theme = Theme.of(context);
     final extras = context.appExtras;
+    // AppPanel is a Material, so the ListTile's ripple shows on it.
     return AppPanel(
       margin: const EdgeInsets.only(bottom: 8),
-      // The panel's coloured box sits above the page's Material, so without
-      // this layer the tap ripple is hidden and taps feel unresponsive.
-      child: Material(
-        type: MaterialType.transparency,
-        child: ListTile(
-          leading: Icon(icon, color: theme.colorScheme.primary, size: 22),
-          title: Text(
-            title,
-            style: theme.textTheme.titleSmall?.copyWith(
-              fontWeight: FontWeight.w700,
-            ),
+      child: ListTile(
+        leading: Icon(icon, color: theme.colorScheme.primary, size: 22),
+        title: Text(
+          title,
+          style: theme.textTheme.titleSmall?.copyWith(
+            fontWeight: FontWeight.w700,
           ),
-          subtitle: Text(
-            subtitle,
-            style: theme.textTheme.bodySmall?.copyWith(
-              color: extras.muted,
-              fontSize: 12,
-            ),
-          ),
-          trailing: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (badge != null) ...[
-                badge,
-                const SizedBox(width: 8),
-              ],
-              Icon(
-                Icons.arrow_forward_ios,
-                size: 14,
-                color: extras.muted,
-              ),
-            ],
-          ),
-          onTap: onTap,
-          onLongPress: onLongPress,
-          contentPadding:
-              const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
         ),
+        subtitle: Text(
+          subtitle,
+          style: theme.textTheme.bodySmall?.copyWith(
+            color: extras.muted,
+            fontSize: 12,
+          ),
+        ),
+        trailing: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (badge != null) ...[
+              badge,
+              const SizedBox(width: 8),
+            ],
+            Icon(
+              Icons.arrow_forward_ios,
+              size: 14,
+              color: extras.muted,
+            ),
+          ],
+        ),
+        onTap: onTap,
+        onLongPress: onLongPress,
+        contentPadding:
+            const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
       ),
     );
   }

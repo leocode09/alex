@@ -8,7 +8,9 @@ class AppTheme {
   static ThemeData get lightTheme {
     final scheme = ColorScheme(
       brightness: Brightness.light,
-      primary: AppTokens.accent,
+      // The brand orange is too light for white labels (and as text on
+      // white); the darker shade meets WCAG AA for both.
+      primary: AppTokens.accentStrong,
       onPrimary: Colors.white,
       secondary: AppTokens.ink,
       onSecondary: Colors.white,
@@ -19,15 +21,19 @@ class AppTheme {
       tertiary: AppTokens.warning,
       onTertiary: Colors.white,
       primaryContainer: AppTokens.accentSoft,
-      onPrimaryContainer: AppTokens.accent,
+      onPrimaryContainer: AppTokens.onAccentSoft,
       secondaryContainer: AppTokens.paperAlt,
       onSecondaryContainer: AppTokens.ink,
       errorContainer: const Color(0x14C62828),
       onErrorContainer: AppTokens.danger,
+      surfaceContainerLowest: AppTokens.paper,
+      surfaceContainerLow: AppTokens.paperAlt,
       surfaceContainerHighest: AppTokens.paperAlt,
       onSurfaceVariant: AppTokens.mutedText,
-      outline: AppTokens.line,
-      outlineVariant: AppTokens.lineStrong,
+      // Material 3 roles: outline for input borders (3:1), outlineVariant
+      // for the hairline around cards and dividers.
+      outline: AppTokens.lineStrong,
+      outlineVariant: AppTokens.line,
       shadow: Colors.transparent,
       scrim: AppTokens.ink.withValues(alpha: 0.4),
       inverseSurface: AppTokens.ink,
@@ -39,6 +45,7 @@ class AppTheme {
     return _buildTheme(
       scheme: scheme,
       extras: AppThemeExtras.light,
+      background: AppTokens.paperAlt,
     );
   }
 
@@ -61,10 +68,12 @@ class AppTheme {
       onSecondaryContainer: const Color(0xFFF1F1F1),
       errorContainer: const Color(0xFF5A2626),
       onErrorContainer: const Color(0xFFFFD2D2),
-      surfaceContainerHighest: const Color(0xFF1F1F1F),
+      surfaceContainerLowest: const Color(0xFF0B0B0B),
+      surfaceContainerLow: const Color(0xFF181818),
+      surfaceContainerHighest: const Color(0xFF242424),
       onSurfaceVariant: const Color(0xFFB8B8B8),
-      outline: const Color(0xFF343434),
-      outlineVariant: const Color(0xFF5C5C5C),
+      outline: AppThemeExtras.dark.borderStrong,
+      outlineVariant: AppThemeExtras.dark.border,
       shadow: Colors.transparent,
       scrim: Colors.black.withValues(alpha: 0.6),
       inverseSurface: const Color(0xFFEDEDED),
@@ -76,19 +85,26 @@ class AppTheme {
     return _buildTheme(
       scheme: scheme,
       extras: AppThemeExtras.dark,
+      background: scheme.surface,
     );
   }
 
+  /// Flat Material 3: every surface (page, card, menu, dialog, sheet, bar)
+  /// is opaque, outlined with a 1 px hairline and has no elevation shadow.
+  /// [background] is the page colour; panels and inputs use
+  /// [AppThemeExtras.panel] on top of it.
   static ThemeData _buildTheme({
     required ColorScheme scheme,
     required AppThemeExtras extras,
+    required Color background,
   }) {
     final base = ThemeData(
       useMaterial3: true,
       colorScheme: scheme,
-      scaffoldBackgroundColor: Colors.transparent,
-      canvasColor: Colors.transparent,
-      fontFamily: 'SpaceGrotesk',
+      scaffoldBackgroundColor: background,
+      // Dropdown menus and other canvas Materials paint with this colour.
+      canvasColor: extras.panel,
+      fontFamily: AppTokens.fontSans,
       visualDensity: VisualDensity.adaptivePlatformDensity,
       splashFactory: InkRipple.splashFactory,
       shadowColor: Colors.transparent,
@@ -162,6 +178,19 @@ class AppTheme {
       ),
     );
 
+    final menuStyle = MenuStyle(
+      backgroundColor: WidgetStatePropertyAll(extras.panel),
+      surfaceTintColor: const WidgetStatePropertyAll(Colors.transparent),
+      shadowColor: const WidgetStatePropertyAll(Colors.transparent),
+      elevation: const WidgetStatePropertyAll(0),
+      shape: WidgetStatePropertyAll(
+        RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(AppTokens.radiusM),
+          side: BorderSide(color: extras.border, width: AppTokens.border),
+        ),
+      ),
+    );
+
     return base.copyWith(
       textTheme: textTheme,
       extensions: [extras],
@@ -169,7 +198,7 @@ class AppTheme {
         centerTitle: false,
         elevation: 0,
         scrolledUnderElevation: 0,
-        backgroundColor: Colors.transparent,
+        backgroundColor: background,
         foregroundColor: scheme.onSurface,
         surfaceTintColor: Colors.transparent,
         titleTextStyle: textTheme.titleLarge?.copyWith(
@@ -178,17 +207,17 @@ class AppTheme {
         ),
         toolbarHeight: 56,
         shape: Border(
-          bottom: BorderSide(color: extras.glassBorder, width: AppTokens.border),
+          bottom: BorderSide(color: extras.border, width: AppTokens.border),
         ),
       ),
       cardTheme: CardThemeData(
-        color: extras.glassFill,
+        color: extras.panel,
         surfaceTintColor: Colors.transparent,
         elevation: 0,
         margin: EdgeInsets.zero,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(AppTokens.radiusL),
-          side: BorderSide(color: extras.glassBorder),
+          side: BorderSide(color: extras.border, width: AppTokens.border),
         ),
       ),
       dividerTheme: DividerThemeData(
@@ -198,7 +227,7 @@ class AppTheme {
       ),
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
-        fillColor: extras.glassFill,
+        fillColor: extras.panel,
         contentPadding:
             const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
         hintStyle:
@@ -207,11 +236,15 @@ class AppTheme {
             textTheme.bodyMedium?.copyWith(color: scheme.onSurfaceVariant),
         border: OutlineInputBorder(
           borderRadius: BorderRadius.circular(AppTokens.radiusM),
-          borderSide: BorderSide(color: extras.glassBorder),
+          borderSide: BorderSide(color: extras.borderStrong),
         ),
         enabledBorder: OutlineInputBorder(
           borderRadius: BorderRadius.circular(AppTokens.radiusM),
-          borderSide: BorderSide(color: extras.glassBorder),
+          borderSide: BorderSide(color: extras.borderStrong),
+        ),
+        disabledBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(AppTokens.radiusM),
+          borderSide: BorderSide(color: extras.border),
         ),
         focusedBorder: OutlineInputBorder(
           borderRadius: BorderRadius.circular(AppTokens.radiusM),
@@ -251,8 +284,8 @@ class AppTheme {
       outlinedButtonTheme: OutlinedButtonThemeData(
         style: OutlinedButton.styleFrom(
           foregroundColor: scheme.onSurface,
-          backgroundColor: extras.glassFill,
-          side: BorderSide(color: extras.glassBorder),
+          backgroundColor: extras.panel,
+          side: BorderSide(color: extras.borderStrong),
           minimumSize: const Size(0, 42),
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
           shape: RoundedRectangleBorder(
@@ -339,14 +372,26 @@ class AppTheme {
         }),
       ),
       popupMenuTheme: PopupMenuThemeData(
-        color: extras.glassFillStrong,
+        color: extras.panel,
         elevation: 0,
         surfaceTintColor: Colors.transparent,
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(AppTokens.radiusL),
-          side: BorderSide(color: extras.glassBorder),
+          borderRadius: BorderRadius.circular(AppTokens.radiusM),
+          side: BorderSide(color: extras.border, width: AppTokens.border),
         ),
         textStyle: textTheme.bodyMedium,
+      ),
+      // DropdownMenu / MenuAnchor menus (DropdownButton menus use
+      // canvasColor above).
+      menuTheme: MenuThemeData(style: menuStyle),
+      dropdownMenuTheme: DropdownMenuThemeData(menuStyle: menuStyle),
+      tooltipTheme: TooltipThemeData(
+        decoration: BoxDecoration(
+          color: scheme.inverseSurface,
+          borderRadius: BorderRadius.circular(AppTokens.radiusS),
+        ),
+        textStyle:
+            textTheme.bodySmall?.copyWith(color: scheme.onInverseSurface),
       ),
       tabBarTheme: TabBarThemeData(
         indicatorSize: TabBarIndicatorSize.tab,
@@ -361,9 +406,17 @@ class AppTheme {
       navigationBarTheme: NavigationBarThemeData(
         elevation: 0,
         shadowColor: Colors.transparent,
-        backgroundColor: Colors.transparent,
+        backgroundColor: extras.panel,
+        surfaceTintColor: Colors.transparent,
         indicatorColor: extras.accentSoft,
         height: 62,
+        iconTheme: WidgetStateProperty.resolveWith((states) {
+          return IconThemeData(
+            color: states.contains(WidgetState.selected)
+                ? scheme.primary
+                : scheme.onSurfaceVariant,
+          );
+        }),
         labelTextStyle: WidgetStateProperty.resolveWith((states) {
           final selected = states.contains(WidgetState.selected);
           return textTheme.labelSmall?.copyWith(
@@ -374,7 +427,7 @@ class AppTheme {
       ),
       navigationRailTheme: NavigationRailThemeData(
         elevation: 0,
-        backgroundColor: Colors.transparent,
+        backgroundColor: extras.panel,
         indicatorColor: extras.accentSoft,
         selectedIconTheme: IconThemeData(color: scheme.primary, size: 22),
         unselectedIconTheme: IconThemeData(
@@ -395,24 +448,24 @@ class AppTheme {
         shadowColor: Colors.transparent,
         // Sheets must be opaque: a transparent sheet lets the page behind
         // show through and its text collides with the sheet's own rows.
-        backgroundColor: scheme.surface,
+        backgroundColor: extras.panel,
         surfaceTintColor: Colors.transparent,
-        modalBackgroundColor: scheme.surface,
+        modalBackgroundColor: extras.panel,
         shape: RoundedRectangleBorder(
           borderRadius: const BorderRadius.vertical(
             top: Radius.circular(AppTokens.radiusXL),
           ),
-          side: BorderSide(color: extras.glassBorder),
+          side: BorderSide(color: extras.border, width: AppTokens.border),
         ),
       ),
       dialogTheme: DialogThemeData(
         elevation: 0,
         shadowColor: Colors.transparent,
-        backgroundColor: extras.glassFillStrong,
+        backgroundColor: extras.panel,
         surfaceTintColor: Colors.transparent,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(AppTokens.radiusXL),
-          side: BorderSide(color: extras.glassBorder),
+          side: BorderSide(color: extras.border, width: AppTokens.border),
         ),
       ),
     );

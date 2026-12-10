@@ -6,107 +6,122 @@ import '../../services/update_service.dart';
 import '../design_system/app_theme_extensions.dart';
 import '../design_system/app_tokens.dart';
 
-/// Slim app-wide strip shown once a newer build has been downloaded and
-/// verified by [UpdateService]. The check and download are silent; this is
-/// the one visible moment — offering to install now.
-class UpdateBanner extends StatelessWidget {
-  const UpdateBanner({super.key});
+/// Hosts the app's pages under an "update ready" strip.
+///
+/// Mounted in `MaterialApp.builder` (outside the Navigator, so it also
+/// shows on gate pages such as account login). The strip is part of the
+/// layout: it pushes the pages down instead of covering their app bars,
+/// and the pages below lose the top inset the strip already handles.
+///
+/// The tree shape never changes when the strip appears or goes away, so
+/// the Navigator below keeps its state.
+class UpdateBannerHost extends StatelessWidget {
+  const UpdateBannerHost({super.key, required this.child});
+
+  final Widget child;
 
   @override
   Widget build(BuildContext context) {
-    final reduceMotion =
-        MediaQuery.maybeOf(context)?.disableAnimations ?? false;
-
     return ValueListenableBuilder<ReadyUpdate?>(
       valueListenable: UpdateService.instance.ready,
-      builder: (context, update, _) {
-        final Widget strip = update == null
-            ? const SizedBox.shrink(key: ValueKey('update-none'))
-            : _Strip(key: const ValueKey('update-ready'), update: update);
-
-        // Overlay (not a dialog): works on every gate including account
-        // login, where a showDialog from MaterialApp.builder would fail
-        // because that context sits above the Navigator.
-        return IgnorePointer(
-          ignoring: update == null,
-          child: AnimatedSize(
-            duration: reduceMotion
-                ? Duration.zero
-                : const Duration(milliseconds: 220),
-            curve: Curves.easeOutCubic,
-            alignment: Alignment.topCenter,
-            child: AnimatedSwitcher(
-              duration: reduceMotion
-                  ? Duration.zero
-                  : const Duration(milliseconds: 200),
-              child: strip,
-            ),
-          ),
-        );
-      },
+      builder: (context, update, _) => ValueListenableBuilder<String?>(
+        valueListenable: UpdateBanner.dismissedVersion,
+        builder: (context, dismissed, _) {
+          final visible = update != null && update.version != dismissed;
+          final reduceMotion =
+              MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+          return Column(
+            children: [
+              AnimatedSize(
+                duration: reduceMotion
+                    ? Duration.zero
+                    : const Duration(milliseconds: 200),
+                curve: Curves.easeOutCubic,
+                alignment: Alignment.topCenter,
+                child: visible
+                    ? UpdateBanner(update: update)
+                    : const SizedBox(width: double.infinity),
+              ),
+              Expanded(
+                child: MediaQuery.removePadding(
+                  context: context,
+                  removeTop: visible,
+                  child: child,
+                ),
+              ),
+            ],
+          );
+        },
+      ),
     );
   }
 }
 
-class _Strip extends StatelessWidget {
-  const _Strip({super.key, required this.update});
+/// The strip shown once [UpdateService] has downloaded and verified a
+/// newer build: install now, or hide it until a newer build is staged.
+class UpdateBanner extends StatelessWidget {
+  const UpdateBanner({super.key, required this.update});
 
   final ReadyUpdate update;
 
+  /// Version the user chose "Later" for in this session. A newer staged
+  /// build shows the strip again; Settings → Check for Updates still
+  /// offers the install.
+  static final ValueNotifier<String?> dismissedVersion =
+      ValueNotifier<String?>(null);
+
+  @visibleForTesting
+  static void resetDismissed() => dismissedVersion.value = null;
+
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
     final extras = context.appExtras;
-    final topInset = MediaQuery.of(context).viewPadding.top;
+    final foreground = scheme.onPrimaryContainer;
 
     return Material(
-      color: extras.success,
-      elevation: 2,
+      color: scheme.primaryContainer,
+      shape: Border(
+        bottom: BorderSide(color: extras.border, width: AppTokens.border),
+      ),
       child: SafeArea(
         bottom: false,
-        minimum: EdgeInsets.only(
-          top: topInset > 0 ? AppTokens.space1 : AppTokens.space2,
-        ),
         child: Padding(
-          padding: const EdgeInsets.only(
-            bottom: AppTokens.space2,
-            left: AppTokens.space3,
-            right: AppTokens.space3,
+          padding: const EdgeInsets.fromLTRB(
+            AppTokens.space3,
+            AppTokens.space1,
+            AppTokens.space2,
+            AppTokens.space1,
           ),
           child: Row(
-            mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              const Icon(
-                Icons.system_update_alt_rounded,
-                color: Colors.white,
-                size: 16,
-              ),
+              Icon(Icons.system_update_alt_rounded,
+                  color: foreground, size: 20),
               const SizedBox(width: AppTokens.space2),
-              Flexible(
+              Expanded(
                 child: Text(
-                  'ALEX ${update.version} is ready.',
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
+                  'ALEX ${update.version} is ready to install.',
+                  style: theme.textTheme.labelLarge?.copyWith(
+                    color: foreground,
                   ),
                 ),
               ),
-              const SizedBox(width: AppTokens.space2),
               TextButton(
+                onPressed: () => dismissedVersion.value = update.version,
+                style: TextButton.styleFrom(foregroundColor: foreground),
+                child: const Text('Later'),
+              ),
+              const SizedBox(width: AppTokens.space1),
+              FilledButton(
                 onPressed: () => unawaited(UpdateService.instance.applyNow()),
-                style: TextButton.styleFrom(
-                  foregroundColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: AppTokens.space3,
+                style: FilledButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(AppTokens.radiusM),
                   ),
-                  minimumSize: Size.zero,
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  side: const BorderSide(color: Colors.white54),
                 ),
-                child: const Text(
-                  'Install',
-                  style: TextStyle(fontWeight: FontWeight.w600),
-                ),
+                child: const Text('Install'),
               ),
             ],
           ),

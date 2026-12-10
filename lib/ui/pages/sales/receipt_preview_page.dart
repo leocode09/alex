@@ -81,14 +81,11 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
                   width: 320,
                   padding: const EdgeInsets.fromLTRB(20, 22, 20, 22),
                   decoration: BoxDecoration(
+                    // White on purpose: it previews thermal paper.
                     color: Colors.white,
-                    boxShadow: [
-                      BoxShadow(
-                        color: Colors.black.withValues(alpha: 0.08),
-                        blurRadius: 12,
-                        offset: const Offset(0, 2),
-                      ),
-                    ],
+                    border: Border.all(
+                      color: Theme.of(context).colorScheme.outlineVariant,
+                    ),
                   ),
                   child: DefaultTextStyle(
                     style: const TextStyle(

@@ -11,7 +11,6 @@ import 'services/admin/usage_recorder.dart';
 import 'services/cloud/firebase_init.dart';
 import 'services/identity_label.dart';
 import 'services/update_service.dart';
-import 'ui/design_system/glass/glass_background.dart';
 import 'ui/themes/app_theme.dart';
 import 'ui/widgets/sync_coordinator_scope.dart';
 import 'ui/widgets/time_tamper_watcher.dart';
@@ -95,17 +94,8 @@ class POSApp extends ConsumerWidget {
         routerConfig: router,
         builder: (context, child) {
           return SyncCoordinatorScope(
-            child: Stack(
-              children: [
-                const Positioned.fill(child: GlassBackground()),
-                child ?? const SizedBox.shrink(),
-                const Positioned(
-                  top: 0,
-                  left: 0,
-                  right: 0,
-                  child: UpdateBanner(),
-                ),
-              ],
+            child: UpdateBannerHost(
+              child: child ?? const SizedBox.shrink(),
             ),
           );
         },
