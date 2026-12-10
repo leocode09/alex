@@ -7,7 +7,7 @@ import '../../../design_system/app_theme_extensions.dart';
 import '../../../design_system/app_tokens.dart';
 import '../../../design_system/widgets/app_panel.dart';
 import '../../../design_system/widgets/app_search_field.dart';
-import '../../customers/customer_list_page.dart';
+import '../../customers/widgets/customer_editor_sheet.dart';
 
 /// Bottom sheet for selecting an existing customer or creating a new one.
 /// Returns the chosen [Customer], or null if cancelled.

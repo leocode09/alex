@@ -11,7 +11,7 @@ import '../../../providers/printer_provider.dart';
 import '../../../helpers/pin_protection.dart';
 import '../../../services/cloud/cloud_history_service.dart';
 import '../../../services/pin_service.dart';
-import '../customers/customer_management_page.dart';
+import '../customers/widgets/customer_repayment_dialog.dart';
 import 'receipt_preview_page.dart';
 import 'widgets/customer_picker_sheet.dart';
 

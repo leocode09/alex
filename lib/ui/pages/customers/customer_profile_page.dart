@@ -17,8 +17,10 @@ import '../../design_system/widgets/app_page_scaffold.dart';
 import '../../design_system/widgets/app_panel.dart';
 import '../../design_system/widgets/app_section_header.dart';
 import '../../design_system/widgets/app_stat_tile.dart';
-import 'customer_list_page.dart';
-import 'customer_management_page.dart';
+import '../../../providers/receipt_provider.dart';
+import '../../../utils/money_format.dart';
+import 'widgets/customer_editor_sheet.dart';
+import 'widgets/customer_repayment_dialog.dart';
 
 class CustomerProfilePage extends ConsumerWidget {
   final String customerId;
@@ -31,7 +33,8 @@ class CustomerProfilePage extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final customerAsync = ref.watch(customerByIdProvider(customerId));
-    final salesAsync = ref.watch(salesProvider);
+    final salesAsync = ref.watch(customerSalesProvider(customerId));
+    ref.watch(moneyFormatProvider);
     final entriesAsync = ref.watch(creditEntriesForCustomerProvider(customerId));
     final unpaidAsync = ref.watch(customerUnpaidSalesProvider(customerId));
     final amountDueAsync = ref.watch(customerAmountDueProvider(customerId));
@@ -68,19 +71,32 @@ class CustomerProfilePage extends ConsumerWidget {
               subtitle: 'Enter PIN to delete customer',
             );
             if (!allowed || !context.mounted) return;
+            final due =
+                await ref.read(customerAmountDueProvider(customer.id).future);
+            if (!context.mounted) return;
+            final warning = customerDeleteWarning(
+              name: customer.name,
+              amountDue: due,
+              creditBalance: customer.creditBalance,
+            );
             final confirmed = await showDialog<bool>(
               context: context,
               builder: (dctx) => AlertDialog(
-                title: const Text('Delete Customer?'),
-                content: Text(
-                    'Remove ${customer.name}? Their credit balance and history will be lost.'),
+                title: const Text('Delete customer?'),
+                content: Text(warning.message),
                 actions: [
                   TextButton(
                       onPressed: () => Navigator.pop(dctx, false),
                       child: const Text('Cancel')),
                   FilledButton(
+                      style: warning.hasBalance
+                          ? FilledButton.styleFrom(
+                              backgroundColor: context.appExtras.danger)
+                          : null,
                       onPressed: () => Navigator.pop(dctx, true),
-                      child: const Text('Delete')),
+                      child: Text(warning.hasBalance
+                          ? 'Delete anyway'
+                          : 'Delete')),
                 ],
               ),
             );
@@ -97,6 +113,8 @@ class CustomerProfilePage extends ConsumerWidget {
       ],
       scrollable: true,
       child: customerAsync.when(
+        skipLoadingOnReload: true,
+        skipLoadingOnRefresh: true,
         loading: () => const Padding(
           padding: EdgeInsets.all(AppTokens.space3),
           child: Center(child: CircularProgressIndicator()),
@@ -112,11 +130,7 @@ class CustomerProfilePage extends ConsumerWidget {
               child: Text('Customer not found.'),
             );
           }
-          final customerSales = salesAsync
-                  .asData?.value
-                  .where((s) => s.customerId == customer.id)
-                  .toList() ??
-              [];
+          final customerSales = salesAsync.asData?.value ?? const <Sale>[];
           final entries = entriesAsync.asData?.value ?? [];
           return Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -136,7 +150,7 @@ class CustomerProfilePage extends ConsumerWidget {
                   Expanded(
                     child: AppStatTile(
                       label: 'Total spent',
-                      value: '\$${customer.totalSpent.toStringAsFixed(2)}',
+                      value: formatMoney(customer.totalSpent),
                       icon: Icons.attach_money_outlined,
                     ),
                   ),
@@ -150,7 +164,7 @@ class CustomerProfilePage extends ConsumerWidget {
                   children: [
                     _KvRow(
                       label: 'Current balance',
-                      value: '\$${customer.creditBalance.toStringAsFixed(2)}',
+                      value: formatMoney(customer.creditBalance),
                       valueColor: customer.creditBalance > 0
                           ? extras.success
                           : null,
@@ -160,13 +174,13 @@ class CustomerProfilePage extends ConsumerWidget {
                     _KvRow(
                       label: 'Bonuses earned',
                       value:
-                          '\$${customer.totalBonusEarned.toStringAsFixed(2)}',
+                          formatMoney(customer.totalBonusEarned),
                     ),
                     const SizedBox(height: 6),
                     _KvRow(
                       label: 'Credit redeemed',
                       value:
-                          '\$${customer.totalCreditRedeemed.toStringAsFixed(2)}',
+                          formatMoney(customer.totalCreditRedeemed),
                     ),
                     const SizedBox(height: AppTokens.space2),
                     OutlinedButton.icon(
@@ -277,53 +291,15 @@ class CustomerProfilePage extends ConsumerWidget {
       subtitle: 'Enter PIN to adjust customer credit',
     );
     if (!allowed || !context.mounted) return;
-    final amountCtrl = TextEditingController();
-    final reasonCtrl = TextEditingController();
-    final result = await showDialog<double>(
+    final adjustment = await showDialog<_Adjustment>(
       context: context,
-      builder: (dctx) => AlertDialog(
-        title: const Text('Manual credit adjustment'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: amountCtrl,
-              keyboardType:
-                  const TextInputType.numberWithOptions(decimal: true, signed: true),
-              decoration: const InputDecoration(
-                labelText: 'Amount (positive adds, negative deducts)',
-              ),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: reasonCtrl,
-              decoration: const InputDecoration(labelText: 'Reason (optional)'),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(dctx),
-              child: const Text('Cancel')),
-          FilledButton(
-            onPressed: () {
-              final v = double.tryParse(amountCtrl.text.trim());
-              if (v == null || v == 0) {
-                Navigator.pop(dctx);
-                return;
-              }
-              Navigator.pop(dctx, v);
-            },
-            child: const Text('Apply'),
-          ),
-        ],
-      ),
+      builder: (_) => _CreditAdjustDialog(balance: customer.creditBalance),
     );
-    if (result == null) return;
+    if (adjustment == null) return;
     await BonusEngine().recordManualAdjustment(
       customerId: customer.id,
-      amount: result,
-      reason: reasonCtrl.text.trim().isEmpty ? null : reasonCtrl.text.trim(),
+      amount: adjustment.amount,
+      reason: adjustment.reason,
     );
     SyncEventBus.instance.emit(reason: 'customer_credit_adjusted');
     DataSyncTriggers.trigger(reason: 'customer_credit_adjusted');
@@ -343,7 +319,7 @@ class _HeaderPanel extends StatelessWidget {
         children: [
           CircleAvatar(
             radius: 28,
-            backgroundColor: AppTokens.paper,
+            backgroundColor: context.appExtras.panelAlt,
             child: Text(
               customer.name.isEmpty
                   ? '?'
@@ -428,7 +404,7 @@ class _SaleRow extends StatelessWidget {
       title: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Text('\$${sale.total.toStringAsFixed(2)}',
+          Text(formatMoney(sale.total),
               style: const TextStyle(fontWeight: FontWeight.w700)),
           if (hasDue) ...[
             const SizedBox(width: 8),
@@ -441,7 +417,7 @@ class _SaleRow extends StatelessWidget {
                     Border.all(color: extras.danger.withValues(alpha: 0.4)),
               ),
               child: Text(
-                'DUE \$${sale.amountDue.toStringAsFixed(2)}',
+                'DUE ${formatMoney(sale.amountDue)}',
                 style: TextStyle(
                   color: extras.danger,
                   fontSize: 10,
@@ -454,8 +430,8 @@ class _SaleRow extends StatelessWidget {
       ),
       subtitle: Text(
         '${sale.items.length} items - ${sale.paymentMethod}'
-        '${sale.bonusEarned > 0 ? ' - +\$${sale.bonusEarned.toStringAsFixed(2)} bonus' : ''}'
-        '${sale.creditApplied > 0 ? ' - -\$${sale.creditApplied.toStringAsFixed(2)} credit' : ''}',
+        '${sale.bonusEarned > 0 ? ' - +${formatMoney(sale.bonusEarned)} bonus' : ''}'
+        '${sale.creditApplied > 0 ? ' - -${formatMoney(sale.creditApplied)} credit' : ''}',
         style: TextStyle(color: extras.muted, fontSize: 12),
       ),
       trailing: Text('$date\n$time',
@@ -491,7 +467,7 @@ class _AmountDuePanel extends StatelessWidget {
             children: [
               Text('Outstanding', style: TextStyle(color: extras.muted)),
               Text(
-                '\$${amountDue.toStringAsFixed(2)}',
+                formatMoney(amountDue),
                 style: TextStyle(
                   fontWeight: FontWeight.w800,
                   color: hasDue ? extras.danger : null,
@@ -549,18 +525,18 @@ class _UnpaidSaleRow extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  '\$${sale.total.toStringAsFixed(2)} \u00B7 ${sale.paymentMethod}',
+                  '${formatMoney(sale.total)} \u00B7 ${sale.paymentMethod}',
                   style: const TextStyle(fontWeight: FontWeight.w600),
                 ),
                 Text(
-                  '$date \u00B7 paid \$${sale.amountPaid.toStringAsFixed(2)}',
+                  '$date \u00B7 paid ${formatMoney(sale.amountPaid)}',
                   style: TextStyle(color: extras.muted, fontSize: 12),
                 ),
               ],
             ),
           ),
           Text(
-            'Due \$${sale.amountDue.toStringAsFixed(2)}',
+            'Due ${formatMoney(sale.amountDue)}',
             style: TextStyle(
               color: extras.danger,
               fontWeight: FontWeight.w700,
@@ -604,7 +580,7 @@ class _CreditRow extends StatelessWidget {
         style: TextStyle(color: extras.muted, fontSize: 12),
       ),
       trailing: Text(
-        '${isCredit ? '+' : '-'}\$${entry.amount.abs().toStringAsFixed(2)}\n$date',
+        '${isCredit ? '+' : '-'}${formatMoney(entry.amount.abs())}\n$date',
         textAlign: TextAlign.right,
         style: TextStyle(
           color: isCredit ? extras.success : extras.danger,
@@ -612,6 +588,131 @@ class _CreditRow extends StatelessWidget {
           fontSize: 12,
         ),
       ),
+    );
+  }
+}
+
+/// What deleting a customer leaves behind, for the confirmation dialog.
+@visibleForTesting
+({String message, bool hasBalance}) customerDeleteWarning({
+  required String name,
+  required double amountDue,
+  required double creditBalance,
+}) {
+  final parts = <String>[
+    if (amountDue > 0.000001) '${formatMoney(amountDue)} still due',
+    if (creditBalance > 0.000001) '${formatMoney(creditBalance)} store credit',
+  ];
+  if (parts.isEmpty) {
+    return (
+      message: 'Remove $name? Past receipts are kept.',
+      hasBalance: false,
+    );
+  }
+  return (
+    message: '$name has ${parts.join(' and ')}. Deleting removes them from '
+        'customer totals and the amount due list, and the credit can no '
+        'longer be used. Past receipts are kept. Settle the balance first '
+        'if you can.',
+    hasBalance: true,
+  );
+}
+
+class _Adjustment {
+  const _Adjustment(this.amount, this.reason);
+  final double amount;
+  final String? reason;
+}
+
+/// Adds or removes store credit by hand. A deduction cannot take the
+/// balance below zero.
+class _CreditAdjustDialog extends StatefulWidget {
+  const _CreditAdjustDialog({required this.balance});
+
+  final double balance;
+
+  @override
+  State<_CreditAdjustDialog> createState() => _CreditAdjustDialogState();
+}
+
+class _CreditAdjustDialogState extends State<_CreditAdjustDialog> {
+  final _amount = TextEditingController();
+  final _reason = TextEditingController();
+  bool _deduct = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _amount.dispose();
+    _reason.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final v = double.tryParse(_amount.text.trim().replaceAll(',', ''));
+    if (v == null || v <= 0) {
+      setState(() => _error = 'Enter an amount greater than zero');
+      return;
+    }
+    if (_deduct && v > widget.balance + 0.000001) {
+      setState(() => _error =
+          'Only ${formatMoney(widget.balance)} of credit is left to remove');
+      return;
+    }
+    final reason = _reason.text.trim();
+    Navigator.pop(
+      context,
+      _Adjustment(_deduct ? -v : v, reason.isEmpty ? null : reason),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Adjust store credit'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text('Current credit: ${formatMoney(widget.balance)}'),
+          const SizedBox(height: AppTokens.space2),
+          SegmentedButton<bool>(
+            segments: const [
+              ButtonSegment(value: false, label: Text('Add')),
+              ButtonSegment(value: true, label: Text('Remove')),
+            ],
+            selected: {_deduct},
+            onSelectionChanged: (v) => setState(() {
+              _deduct = v.first;
+              _error = null;
+            }),
+          ),
+          const SizedBox(height: AppTokens.space2),
+          TextField(
+            controller: _amount,
+            autofocus: true,
+            keyboardType:
+                const TextInputType.numberWithOptions(decimal: true),
+            decoration: InputDecoration(
+              labelText: 'Amount',
+              errorText: _error,
+            ),
+            onChanged: (_) => setState(() => _error = null),
+          ),
+          const SizedBox(height: AppTokens.space2),
+          TextField(
+            controller: _reason,
+            decoration: const InputDecoration(labelText: 'Reason (optional)'),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(onPressed: _submit, child: const Text('Apply')),
+      ],
     );
   }
 }

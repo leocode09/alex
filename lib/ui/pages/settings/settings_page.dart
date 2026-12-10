@@ -159,8 +159,8 @@ class SettingsPage extends ConsumerWidget {
               if (available('/customers'))
               _buildSettingTile(
                 context,
-                'Customer Management',
-                'Track amount due, store credit, and bonuses',
+                'Customers',
+                'Amount due, store credit and rewards',
                 Icons.dashboard_outlined,
                 onTap: () async {
                   if (await PinProtection.requirePinIfNeeded(
@@ -173,7 +173,7 @@ class SettingsPage extends ConsumerWidget {
                     if (!context.mounted) {
                       return;
                     }
-                    context.push('/customers/manage');
+                    context.push('/customers');
                   }
                 },
               ),

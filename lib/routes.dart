@@ -56,8 +56,7 @@ import 'ui/pages/inventory/inventory_page.dart';
 import 'ui/pages/inventory/stock_sheet_page.dart';
 
 // Customers
-import 'ui/pages/customers/customer_list_page.dart';
-import 'ui/pages/customers/customer_management_page.dart';
+import 'ui/pages/customers/customers_page.dart';
 import 'ui/pages/customers/customer_profile_page.dart';
 
 // Reports
@@ -422,12 +421,12 @@ final routerProvider = Provider<GoRouter>((ref) {
           _animatedRoute(
             path: '/customers',
             name: 'customers',
-            builder: (context, state) => const CustomerListPage(),
+            builder: (context, state) => const CustomersPage(),
             routes: [
-              _animatedRoute(
+              // Old address of the customer page; must stay before ':id'.
+              GoRoute(
                 path: 'manage',
-                name: 'customer-management',
-                builder: (context, state) => const CustomerManagementPage(),
+                redirect: (context, state) => '/customers',
               ),
               _animatedRoute(
                 path: ':id',

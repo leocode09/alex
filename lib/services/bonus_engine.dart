@@ -1,3 +1,4 @@
+import 'package:uuid/uuid.dart';
 import '../models/customer.dart';
 import '../models/customer_credit_entry.dart';
 import '../models/sale.dart';
@@ -165,7 +166,7 @@ class BonusEngine {
     final now = DateTime.now();
     await _creditRepo.insertEntry(
       CustomerCreditEntry(
-        id: 'adj-${now.millisecondsSinceEpoch}',
+        id: 'adj-${const Uuid().v4()}',
         customerId: customerId,
         type: CustomerCreditEntryType.manualAdjustment,
         amount: amount,
@@ -173,13 +174,9 @@ class BonusEngine {
         createdAt: now,
       ),
     );
+    // A manual correction is neither a bonus earned nor credit redeemed.
     final updated = customer.copyWith(
       creditBalance: customer.creditBalance + amount,
-      totalBonusEarned:
-          amount > 0 ? customer.totalBonusEarned + amount : customer.totalBonusEarned,
-      totalCreditRedeemed: amount < 0
-          ? customer.totalCreditRedeemed + amount.abs()
-          : customer.totalCreditRedeemed,
       updatedAt: now,
     );
     await _customerRepo.updateCustomer(updated);

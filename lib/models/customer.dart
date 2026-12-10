@@ -78,13 +78,17 @@ class Customer {
     );
   }
 
+  static const Object _keep = Object();
+
+  /// Copy with changes. Pass `null` for [phone], [email], [address] or
+  /// [notes] to clear them; leave them out to keep the current value.
   Customer copyWith({
     String? id,
     String? name,
-    String? phone,
-    String? email,
-    String? address,
-    String? notes,
+    Object? phone = _keep,
+    Object? email = _keep,
+    Object? address = _keep,
+    Object? notes = _keep,
     int? totalPurchases,
     double? totalSpent,
     double? creditBalance,
@@ -96,10 +100,10 @@ class Customer {
     return Customer(
       id: id ?? this.id,
       name: name ?? this.name,
-      phone: phone ?? this.phone,
-      email: email ?? this.email,
-      address: address ?? this.address,
-      notes: notes ?? this.notes,
+      phone: identical(phone, _keep) ? this.phone : phone as String?,
+      email: identical(email, _keep) ? this.email : email as String?,
+      address: identical(address, _keep) ? this.address : address as String?,
+      notes: identical(notes, _keep) ? this.notes : notes as String?,
       totalPurchases: totalPurchases ?? this.totalPurchases,
       totalSpent: totalSpent ?? this.totalSpent,
       creditBalance: creditBalance ?? this.creditBalance,

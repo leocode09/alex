@@ -148,6 +148,14 @@ final _salesByCustomerProvider =
   return byCustomer;
 });
 
+/// Every sale of [customerId], newest first.
+final customerSalesProvider =
+    FutureProvider.family<List<Sale>, String>((ref, customerId) async {
+  final salesByCustomer = await ref.watch(_salesByCustomerProvider.future);
+  return [...?salesByCustomer[customerId]]
+    ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
+});
+
 /// Sales (oldest first) where the customer still owes money.
 final customerUnpaidSalesProvider =
     FutureProvider.family<List<Sale>, String>((ref, customerId) async {

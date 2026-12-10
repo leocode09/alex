@@ -8,8 +8,7 @@ import 'package:alex/ui/pages/auth/pin_entry_page.dart';
 import 'package:alex/ui/pages/auth/pin_preferences_page.dart';
 import 'package:alex/ui/pages/auth/pin_setup_page.dart';
 import 'package:alex/ui/pages/categories/category_management_page.dart';
-import 'package:alex/ui/pages/customers/customer_list_page.dart';
-import 'package:alex/ui/pages/customers/customer_management_page.dart';
+import 'package:alex/ui/pages/customers/customers_page.dart';
 import 'package:alex/ui/pages/customers/customer_profile_page.dart';
 import 'package:alex/ui/pages/hardware/hardware_setup_page.dart';
 import 'package:alex/ui/pages/inventory/inventory_page.dart';
@@ -34,8 +33,7 @@ void main() {
     'Product catalog': () => const ProductCatalogPage(),
     'Restock & Variance': () => const InventoryPage(),
     'Categories': () => const CategoryManagementPage(),
-    'Customers': () => const CustomerListPage(),
-    'Customer management': () => const CustomerManagementPage(),
+    'Customers': () => const CustomersPage(),
     'Customer profile': () => const CustomerProfilePage(customerId: '1'),
     'Reports': () => const ReportsPage(),
     'Bonus rule': () => const BonusRulePage(),

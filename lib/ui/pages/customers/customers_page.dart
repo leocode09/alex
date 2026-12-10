@@ -2,19 +2,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
-import '../../../helpers/license_gate.dart';
 import '../../../helpers/pin_protection.dart';
 import '../../../models/customer.dart';
-import '../../../models/license_policy.dart';
-import '../../../models/sale.dart';
-import '../../../providers/printer_provider.dart';
-import '../../../repositories/sale_repository.dart';
-import '../../../providers/receipt_provider.dart';
 import '../../../providers/sale_provider.dart';
-import '../../../services/data_sync_triggers.dart';
 import '../../../services/pin_service.dart';
-import '../../../services/receipt_print_service.dart';
-import '../../../services/sync_event_bus.dart';
 import '../../design_system/app_theme_extensions.dart';
 import '../../design_system/app_tokens.dart';
 import '../../design_system/widgets/app_empty_state.dart';
@@ -22,22 +13,26 @@ import '../../design_system/widgets/app_page_scaffold.dart';
 import '../../design_system/widgets/app_panel.dart';
 import '../../design_system/widgets/app_search_field.dart';
 import '../../design_system/widgets/app_stat_tile.dart';
-import 'customer_list_page.dart';
+import '../../../providers/receipt_provider.dart';
+import '../../../utils/money_format.dart';
+import 'widgets/customer_editor_sheet.dart';
+import 'widgets/customer_repayment_dialog.dart';
 
 enum _CustomerFilter { all, hasDue, hasCredit, active30 }
 
 enum _CustomerSort { name, amountDue, credit, totalSpent, lastSale }
 
-class CustomerManagementPage extends ConsumerStatefulWidget {
-  const CustomerManagementPage({super.key});
+/// The customer book: totals (amount due, store credit, bonuses), search,
+/// filters and sorting. Route `/customers` (`/customers/manage` redirects
+/// here).
+class CustomersPage extends ConsumerStatefulWidget {
+  const CustomersPage({super.key});
 
   @override
-  ConsumerState<CustomerManagementPage> createState() =>
-      _CustomerManagementPageState();
+  ConsumerState<CustomersPage> createState() => _CustomersPageState();
 }
 
-class _CustomerManagementPageState
-    extends ConsumerState<CustomerManagementPage> {
+class _CustomersPageState extends ConsumerState<CustomersPage> {
   final _searchController = TextEditingController();
   String _query = '';
   _CustomerFilter _filter = _CustomerFilter.all;
@@ -56,9 +51,10 @@ class _CustomerManagementPageState
     final totalCreditAsync = ref.watch(totalCreditOutstandingProvider);
     final totalBonusAsync = ref.watch(totalBonusEarnedProvider);
     final extras = context.appExtras;
+    ref.watch(moneyFormatProvider);
 
     return AppPageScaffold(
-      title: 'Customer Management',
+      title: 'Customers',
       actions: [
         PopupMenuButton<_CustomerSort>(
           icon: const Icon(Icons.sort),
@@ -90,6 +86,8 @@ class _CustomerManagementPageState
         ),
       ],
       child: summariesAsync.when(
+        skipLoadingOnReload: true,
+        skipLoadingOnRefresh: true,
         loading: () => const Center(child: CircularProgressIndicator()),
         error: (e, _) => Center(child: Text('Error: $e')),
         data: (summaries) {
@@ -225,7 +223,29 @@ class _CustomerManagementPageState
     }
   }
 
+  // Last result of [_filterAndSort], reused while its inputs are unchanged
+  // (rebuilds for unrelated reasons do not re-filter the whole book).
+  List<CustomerSummary>? _lastInput;
+  String? _lastQuery;
+  _CustomerFilter? _lastFilter;
+  _CustomerSort? _lastSort;
+  List<CustomerSummary> _lastOutput = const [];
+
   List<CustomerSummary> _filterAndSort(List<CustomerSummary> input) {
+    if (identical(input, _lastInput) &&
+        _query == _lastQuery &&
+        _filter == _lastFilter &&
+        _sort == _lastSort) {
+      return _lastOutput;
+    }
+    _lastInput = input;
+    _lastQuery = _query;
+    _lastFilter = _filter;
+    _lastSort = _sort;
+    return _lastOutput = _compute(input);
+  }
+
+  List<CustomerSummary> _compute(List<CustomerSummary> input) {
     final cutoff = DateTime.now().subtract(const Duration(days: 30));
     final filtered = input.where((s) {
       if (_query.isNotEmpty) {
@@ -263,7 +283,9 @@ class _CustomerManagementPageState
         case _CustomerSort.amountDue:
           final cmp = b.amountDue.compareTo(a.amountDue);
           if (cmp != 0) return cmp;
-          return a.customer.name.compareTo(b.customer.name);
+          return a.customer.name
+              .toLowerCase()
+              .compareTo(b.customer.name.toLowerCase());
         case _CustomerSort.credit:
           return b.customer.creditBalance.compareTo(a.customer.creditBalance);
         case _CustomerSort.totalSpent:
@@ -336,7 +358,7 @@ class _SummaryGrid extends StatelessWidget {
             Expanded(
               child: AppStatTile(
                 label: 'Amount due',
-                value: '\$${amountDue.toStringAsFixed(2)}',
+                value: formatMoney(amountDue, grouped: true),
                 icon: Icons.report_outlined,
                 tone: amountDue > 0.000001 ? extras.danger : null,
               ),
@@ -349,7 +371,7 @@ class _SummaryGrid extends StatelessWidget {
             Expanded(
               child: AppStatTile(
                 label: 'Store credit out',
-                value: '\$${storeCredit.toStringAsFixed(2)}',
+                value: formatMoney(storeCredit, grouped: true),
                 icon: Icons.account_balance_wallet_outlined,
                 tone: storeCredit > 0.000001 ? extras.success : null,
               ),
@@ -358,7 +380,7 @@ class _SummaryGrid extends StatelessWidget {
             Expanded(
               child: AppStatTile(
                 label: 'Bonuses earned',
-                value: '\$${bonuses.toStringAsFixed(2)}',
+                value: formatMoney(bonuses, grouped: true),
                 icon: Icons.star_outline,
               ),
             ),
@@ -392,7 +414,7 @@ class _CustomerRow extends StatelessWidget {
         children: [
           CircleAvatar(
             radius: 22,
-            backgroundColor: AppTokens.paperAlt,
+            backgroundColor: extras.panelAlt,
             child: Text(
               c.name.isEmpty ? '?' : c.name.substring(0, 1).toUpperCase(),
               style: TextStyle(
@@ -428,7 +450,7 @@ class _CustomerRow extends StatelessWidget {
             children: [
               if (summary.amountDue > 0.000001)
                 _Pill(
-                  text: 'Due \$${summary.amountDue.toStringAsFixed(2)}',
+                  text: 'Due ${formatMoney(summary.amountDue)}',
                   background: extras.danger.withValues(alpha: 0.12),
                   foreground: extras.danger,
                 ),
@@ -437,14 +459,14 @@ class _CustomerRow extends StatelessWidget {
                 const SizedBox(height: 4),
               if (c.creditBalance > 0.000001)
                 _Pill(
-                  text: 'Credit \$${c.creditBalance.toStringAsFixed(2)}',
+                  text: 'Credit ${formatMoney(c.creditBalance)}',
                   background: extras.accentSoft,
                   foreground: extras.success,
                 ),
               if (summary.amountDue <= 0.000001 &&
                   c.creditBalance <= 0.000001)
                 Text(
-                  '\$${c.totalSpent.toStringAsFixed(2)} lifetime',
+                  '${formatMoney(c.totalSpent)} lifetime',
                   style: TextStyle(color: extras.muted, fontSize: 12),
                 ),
             ],
@@ -513,234 +535,6 @@ class _Pill extends StatelessWidget {
           fontWeight: FontWeight.w700,
           fontSize: 12,
         ),
-      ),
-    );
-  }
-}
-
-/// Reprint each receipt whose paid / amount-due figures changed after
-/// [recordCustomerPayment]. Skipped silently when the printing license is
-/// disabled or there is nothing to print. Each printout is registered with
-/// [ReceiptPrintService] so reprint numbering stays consistent with the
-/// rest of the app.
-Future<void> reprintRepaidReceipts(
-  WidgetRef ref,
-  List<Sale> updatedSales,
-) async {
-  if (updatedSales.isEmpty) return;
-  if (!LicenseGate.isAllowed(FeatureKey.printing)) return;
-  final printerService = ref.read(printerServiceProvider);
-  final receiptSettings = ref.read(receiptSettingsProvider);
-  final receiptPrintService = ReceiptPrintService();
-  for (final sale in updatedSales) {
-    try {
-      final next = await receiptPrintService.getNextPrintNumber(sale.id);
-      await printerService.printReceipt(
-        sale,
-        receiptSettings,
-        printNumber: next,
-      );
-      await receiptPrintService.markPrinted(sale.id, printNumber: next);
-    } catch (_) {
-      // Swallow per-receipt errors so one failed printout doesn't block
-      // the rest of the batch (e.g. printer offline, paper out).
-    }
-  }
-}
-
-String _buildPaymentSummary(CustomerPaymentResult result) {
-  if (!result.didApplyAnything) {
-    return 'No outstanding balance to apply this payment to.';
-  }
-  final cleared = result.updatedSales.where((s) => s.isPaidInFull).length;
-  final partial = result.updatedSales.length - cleared;
-  final parts = <String>[
-    'Applied \$${result.totalApplied.toStringAsFixed(2)}',
-  ];
-  if (cleared > 0) parts.add('$cleared cleared');
-  if (partial > 0) parts.add('$partial partial');
-  if (result.leftover > 0.000001) {
-    parts.add('\$${result.leftover.toStringAsFixed(2)} unapplied');
-  }
-  return parts.join(' \u00B7 ');
-}
-
-/// Shared "Record payment" dialog. Applies the entered amount FIFO across
-/// the customer's unpaid sales via [SaleRepository.recordCustomerPayment]
-/// and refreshes the providers + sync peers. When [saleId] is provided the
-/// payment is restricted to that one receipt instead of fanning out across
-/// the customer's full ledger.
-Future<void> showCustomerRepaymentDialog(
-  BuildContext context, {
-  required WidgetRef ref,
-  required Customer customer,
-  required double defaultAmount,
-  String? saleId,
-}) async {
-  final amountCtrl = TextEditingController(
-    text: defaultAmount > 0 ? defaultAmount.toStringAsFixed(2) : '',
-  );
-  final noteCtrl = TextEditingController();
-  final allUnpaid =
-      await ref.read(customerUnpaidSalesProvider(customer.id).future);
-  if (!context.mounted) return;
-  final unpaid = saleId == null
-      ? allUnpaid
-      : allUnpaid.where((s) => s.id == saleId).toList();
-  final extras = context.appExtras;
-
-  await showDialog<void>(
-    context: context,
-    builder: (dctx) {
-      double? typed = double.tryParse(amountCtrl.text);
-      return StatefulBuilder(
-        builder: (dctx, setLocal) {
-          typed = double.tryParse(amountCtrl.text);
-          final overpayment = (typed != null && typed! > defaultAmount)
-              ? typed! - defaultAmount
-              : 0.0;
-          return AlertDialog(
-            title: Text('Record Payment \u2014 ${customer.name}'),
-            content: SingleChildScrollView(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    'Outstanding: \$${defaultAmount.toStringAsFixed(2)}',
-                    style: TextStyle(
-                      color: defaultAmount > 0
-                          ? extras.danger
-                          : extras.muted,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: amountCtrl,
-                    autofocus: true,
-                    keyboardType: const TextInputType.numberWithOptions(
-                        decimal: true),
-                    decoration: const InputDecoration(
-                      labelText: 'Amount received',
-                      prefixText: '\$',
-                    ),
-                    onChanged: (_) => setLocal(() {}),
-                  ),
-                  if (overpayment > 0.000001) ...[
-                    const SizedBox(height: 8),
-                    Text(
-                      'Overpayment of \$${overpayment.toStringAsFixed(2)} will not be applied (no remaining due).',
-                      style: TextStyle(color: extras.muted, fontSize: 12),
-                    ),
-                  ],
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: noteCtrl,
-                    decoration: const InputDecoration(
-                      labelText: 'Note (optional)',
-                    ),
-                  ),
-                  if (unpaid.isNotEmpty) ...[
-                    const SizedBox(height: 12),
-                    Text(
-                      saleId != null
-                          ? 'Applies to this receipt:'
-                          : 'Will clear oldest first:',
-                      style: TextStyle(color: extras.muted, fontSize: 12),
-                    ),
-                    const SizedBox(height: 6),
-                    ...unpaid.take(3).map((s) => _OutstandingPreview(sale: s)),
-                    if (unpaid.length > 3)
-                      Padding(
-                        padding: const EdgeInsets.only(top: 4),
-                        child: Text(
-                          '+${unpaid.length - 3} more',
-                          style:
-                              TextStyle(color: extras.muted, fontSize: 12),
-                        ),
-                      ),
-                  ],
-                ],
-              ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(dctx),
-                child: const Text('Cancel'),
-              ),
-              FilledButton(
-                onPressed: () async {
-                  final v = double.tryParse(amountCtrl.text.trim());
-                  if (v == null || v <= 0) {
-                    Navigator.pop(dctx);
-                    return;
-                  }
-                  final messenger = ScaffoldMessenger.maybeOf(context);
-                  Navigator.pop(dctx);
-                  final result = await ref
-                      .read(saleRepositoryProvider)
-                      .recordCustomerPayment(
-                        customerId: customer.id,
-                        amount: v,
-                        saleId: saleId,
-                      );
-                  SyncEventBus.instance
-                      .emit(reason: 'customer_repayment');
-                  DataSyncTriggers.trigger(
-                      reason: 'customer_repayment');
-                  // Reprint each updated receipt so the customer leaves
-                  // with paper proof of the new paid / amount-due totals.
-                  await reprintRepaidReceipts(ref, result.updatedSales);
-                  if (messenger != null) {
-                    messenger.showSnackBar(
-                      SnackBar(
-                        content: Text(_buildPaymentSummary(result)),
-                      ),
-                    );
-                  }
-                },
-                child: const Text('Record'),
-              ),
-            ],
-          );
-        },
-      );
-    },
-  );
-  amountCtrl.dispose();
-  noteCtrl.dispose();
-}
-
-class _OutstandingPreview extends StatelessWidget {
-  final Sale sale;
-  const _OutstandingPreview({required this.sale});
-
-  @override
-  Widget build(BuildContext context) {
-    final extras = context.appExtras;
-    final d = sale.createdAt;
-    final date =
-        '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 2),
-      child: Row(
-        children: [
-          Expanded(
-            child: Text(
-              '$date \u00B7 \$${sale.total.toStringAsFixed(2)}',
-              style: TextStyle(color: extras.muted, fontSize: 12),
-            ),
-          ),
-          Text(
-            'Due \$${sale.amountDue.toStringAsFixed(2)}',
-            style: TextStyle(
-              color: extras.danger,
-              fontWeight: FontWeight.w700,
-              fontSize: 12,
-            ),
-          ),
-        ],
       ),
     );
   }
