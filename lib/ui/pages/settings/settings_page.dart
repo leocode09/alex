@@ -8,7 +8,7 @@ import '../../../providers/language_provider.dart';
 import '../../../providers/pin_unlock_provider.dart';
 import '../../../providers/theme_mode_provider.dart';
 import '../../../services/update_service.dart';
-import '../../../services/database_helper.dart';
+import '../../../services/local_data_wiper.dart';
 import '../../../helpers/pin_protection.dart';
 import '../../../providers/account_provider.dart';
 import '../../../services/cloud/firestore_paths.dart';
@@ -681,81 +681,63 @@ class SettingsPage extends ConsumerWidget {
       title: 'Clear All Data',
       subtitle: 'Enter PIN to clear all data',
     ).then((verified) {
-      if (!verified) {
-        return;
-      }
-      if (!context.mounted) {
-        return;
-      }
+      if (!verified || !context.mounted) return;
+      // Captured from the page: the dialogs below have their own contexts,
+      // which are gone by the time the wipe finishes.
+      final navigator = Navigator.of(context);
+      final messenger = ScaffoldMessenger.of(context);
+      final router = GoRouter.of(context);
+      final danger = context.appExtras.danger;
 
-      showDialog(
+      showDialog<void>(
         context: context,
-        builder: (context) => AlertDialog(
-          title: const Row(
+        builder: (dialogContext) => AlertDialog(
+          title: Row(
             children: [
-              Icon(Icons.warning_amber_rounded, color: Colors.red),
-              SizedBox(width: 8),
-              Text('Clear All Data?'),
+              Icon(Icons.warning_amber_rounded, color: danger),
+              const SizedBox(width: 8),
+              const Text('Clear All Data?'),
             ],
           ),
           content: const Text(
-            'This will permanently delete:\n\n'
-            '- All products\n'
-            '- All sales records\n'
-            '- All customers\n'
-            '- All settings\n'
-            '- Cart data\n\n'
-            'This action cannot be undone!',
+            'This removes the shop data stored on this phone:\n\n'
+            '- Products, stock history and categories\n'
+            '- Sales and receipts\n'
+            '- Customers, credit and expenses\n\n'
+            'Your login, PIN and settings stay. If cloud sync or LAN '
+            'sharing is on, the shop data downloads again from the cloud '
+            'or nearby phones. Otherwise it cannot be recovered.',
             style: TextStyle(height: 1.5),
           ),
           actions: [
             TextButton(
-              onPressed: () => Navigator.pop(context),
+              onPressed: () => Navigator.pop(dialogContext),
               child: const Text('Cancel'),
             ),
-            ElevatedButton(
+            FilledButton(
+              style: FilledButton.styleFrom(backgroundColor: danger),
               onPressed: () async {
-                Navigator.pop(context);
-                // Show loading
-                showDialog(
-                  context: context,
+                Navigator.pop(dialogContext);
+                showDialog<void>(
+                  context: navigator.context,
                   barrierDismissible: false,
-                  builder: (context) => const Center(
-                    child: CircularProgressIndicator(),
-                  ),
+                  builder: (_) =>
+                      const Center(child: CircularProgressIndicator()),
                 );
-
                 try {
-                  final storage = StorageHelper();
-                  await storage.clearAll();
-
-                  if (context.mounted) {
-                    Navigator.pop(context); // Close loading
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(
-                        content: Text('All data cleared successfully'),
-                        backgroundColor: Colors.green,
-                      ),
-                    );
-                    // Navigate to home to refresh
-                    context.go('/');
-                  }
+                  await const LocalDataWiper().wipe();
+                  navigator.pop(); // Close the progress dialog.
+                  messenger.showSnackBar(
+                    const SnackBar(content: Text('Data cleared on this phone')),
+                  );
+                  router.go('/');
                 } catch (e) {
-                  if (context.mounted) {
-                    Navigator.pop(context); // Close loading
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(
-                        content: Text('Error clearing data: $e'),
-                        backgroundColor: Colors.red,
-                      ),
-                    );
-                  }
+                  navigator.pop(); // Close the progress dialog.
+                  messenger.showSnackBar(
+                    SnackBar(content: Text('Error clearing data: $e')),
+                  );
                 }
               },
-              style: ElevatedButton.styleFrom(
-                backgroundColor: Colors.red,
-                foregroundColor: Colors.white,
-              ),
               child: const Text('Clear All Data'),
             ),
           ],

@@ -167,6 +167,28 @@ class SyncCoordinator {
     return cleared;
   }
 
+  /// Stops cloud sync and LAN sharing, runs [body] (e.g. wiping local data,
+  /// see `LocalDataWiper`), then re-applies the plan so whatever should run
+  /// starts again from the new local state. Serialized with every other
+  /// transition; errors from [body] reach the caller.
+  Future<void> runWithTransportsStopped(Future<void> Function() body) {
+    final run = _queue.then((_) async {
+      _cloudShopId = null;
+      _lanShopId = null;
+      await CloudSyncService().stop();
+      await LanSyncService().stop();
+      try {
+        await body();
+      } finally {
+        await _apply(resumed: false);
+      }
+    });
+    _queue = run.catchError((Object e, StackTrace st) {
+      debugPrint('SyncCoordinator: paused run failed: $e\n$st');
+    });
+    return run;
+  }
+
   /// LAN page Start / Stop.
   Future<void> setLanSharingEnabled(bool enabled) async {
     lanSharingEnabled.value = enabled;

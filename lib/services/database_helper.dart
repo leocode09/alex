@@ -31,7 +31,11 @@ Future<dynamic> decodeJson(String raw) async {
   return jsonDecode(raw);
 }
 
-/// Simple storage helper using SharedPreferences
+/// String values in SharedPreferences (the blob repositories' storage).
+///
+/// There is deliberately no "clear everything": SharedPreferences also
+/// holds the install id, account, PIN and sync state. Wiping local business
+/// data goes through `LocalDataWiper`.
 class StorageHelper {
   static final StorageHelper _instance = StorageHelper._internal();
   static SharedPreferences? _prefs;
@@ -45,7 +49,6 @@ class StorageHelper {
   Future<SharedPreferences> get prefs async {
     if (_prefs != null) return _prefs!;
     _prefs = await SharedPreferences.getInstance();
-    print('✓ Storage initialized');
     return _prefs!;
   }
 
@@ -65,12 +68,6 @@ class StorageHelper {
   Future<bool> deleteData(String key) async {
     final storage = await prefs;
     return await storage.remove(key);
-  }
-
-  // Clear all data
-  Future<bool> clearAll() async {
-    final storage = await prefs;
-    return await storage.clear();
   }
 
   // Check if key exists
