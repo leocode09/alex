@@ -271,6 +271,12 @@ class LanSyncService extends ChangeNotifier {
   List<String> get connectedPeers =>
       _connections.values.map((connection) => connection.displayName).toList();
 
+  /// Connected peer id -> display name.
+  Map<String, String> get connectedPeerNames => {
+        for (final entry in _connections.entries)
+          entry.key: entry.value.displayName,
+      };
+
   Stream<LanConnectionEvent> get connectionEvents =>
       _connectionEventController.stream;
 

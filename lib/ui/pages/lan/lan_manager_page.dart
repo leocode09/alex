@@ -9,14 +9,8 @@ import '../../../services/shop_peer_gate.dart';
 import '../../../services/sync_coordinator.dart';
 import '../../design_system/app_theme_extensions.dart';
 import '../../design_system/app_tokens.dart';
-
-enum LanActionTimeRange {
-  today,
-  thisWeek,
-  thisMonth,
-  thisYear,
-  allTime,
-}
+import '../../design_system/widgets/app_page_scaffold.dart';
+import '../../design_system/widgets/app_panel.dart';
 
 /// LAN sharing status and controls. Never starts the service itself: the
 /// Start / Stop buttons flip the persisted preference and the
@@ -34,7 +28,6 @@ class _LanManagerPageState extends State<LanManagerPage> {
   final SyncCoordinator _coordinator = SyncCoordinator.instance;
   final TextEditingController _hostController = TextEditingController();
   String _selectedDeviceFilter = _allDevicesFilter;
-  LanActionTimeRange _selectedTimeRange = LanActionTimeRange.today;
   bool _showAdvancedTools = false;
   bool _toggling = false;
 
@@ -70,19 +63,13 @@ class _LanManagerPageState extends State<LanManagerPage> {
         _coordinator.lanSharingEnabled,
       ]),
       builder: (context, _) {
-        return Scaffold(
-          appBar: AppBar(
-            title: const Text(
-              'LAN Sharing',
-              style: TextStyle(fontWeight: FontWeight.w600),
-            ),
-          ),
-          body: ListView(
-            padding: const EdgeInsets.all(AppTokens.space3),
+        return AppPageScaffold(
+          title: 'LAN Sharing',
+          child: ListView(
+            padding: const EdgeInsets.only(bottom: 32),
             children: [
               _buildStatusCard(context),
               _buildControlsCard(context),
-              _buildConnectedCard(context),
               _buildNearbyCard(context),
               _buildIdentityCard(context),
               _buildQuickStartCard(context),
@@ -208,69 +195,60 @@ class _LanManagerPageState extends State<LanManagerPage> {
     );
   }
 
-  Widget _buildConnectedCard(BuildContext context) {
-    final clients = _lanService.connectedPeers;
-    return _card(
-      context,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          _sectionTitle('Connected devices'),
-          const SizedBox(height: AppTokens.space2),
-          if (clients.isEmpty)
-            Text(
-              'No connected devices yet.',
-              style: TextStyle(color: context.appExtras.muted),
-            )
-          else
-            ...clients.map(
-              (client) => ListTile(
-                contentPadding: EdgeInsets.zero,
-                dense: true,
-                leading: const Icon(Icons.devices, size: 18),
-                title: Text(client),
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-
+  /// Discovered peers and live connections in one list, connected first.
+  /// A connection made by IP that discovery never announced still shows.
   Widget _buildNearbyCard(BuildContext context) {
+    final muted = context.appExtras.muted;
+    final connected = _lanService.connectedPeerNames;
     final peers = _lanService.peers;
+    final discoveredIds = {for (final peer in peers) peer.id};
+    final rows = <Widget>[
+      for (final entry in connected.entries)
+        if (!discoveredIds.contains(entry.key))
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            dense: true,
+            leading: const Icon(Icons.devices, size: 18),
+            title: Text(entry.value),
+            trailing: const Text('Connected'),
+          ),
+      for (final peer in [
+        ...peers.where((p) => connected.containsKey(p.id)),
+        ...peers.where((p) => !connected.containsKey(p.id)),
+      ])
+        ListTile(
+          contentPadding: EdgeInsets.zero,
+          dense: true,
+          leading: const Icon(Icons.devices, size: 18),
+          title: Text(peer.name),
+          subtitle: Text('${peer.address.address}:${peer.port}'),
+          trailing: connected.containsKey(peer.id)
+              ? const Text('Connected')
+              : TextButton(
+                  onPressed: () => _lanService.connectToHost(
+                    peer.address.address,
+                    port: peer.port,
+                  ),
+                  child: const Text('Connect'),
+                ),
+        ),
+    ];
     return _card(
       context,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          _sectionTitle('Nearby devices of this shop'),
+          _sectionTitle('Devices of this shop'),
           const SizedBox(height: AppTokens.space2),
-          if (peers.isEmpty)
+          if (rows.isEmpty)
             Text(
               _lanService.isRunning
                   ? 'Looking for nearby devices of this shop…'
                   : 'Start sharing to look for nearby devices.',
-              style: TextStyle(color: context.appExtras.muted),
+              style: TextStyle(color: muted),
             )
           else
-            ...peers.map((peer) {
-              final connected = _lanService.connectedPeerIds.contains(peer.id);
-              return ListTile(
-                contentPadding: EdgeInsets.zero,
-                dense: true,
-                title: Text(peer.name),
-                subtitle: Text('${peer.address.address}:${peer.port}'),
-                trailing: connected
-                    ? const Text('Connected')
-                    : TextButton(
-                        onPressed: () => _lanService.connectToHost(
-                          peer.address.address,
-                          port: peer.port,
-                        ),
-                        child: const Text('Connect'),
-                      ),
-              );
-            }),
+            ...rows,
         ],
       ),
     );
@@ -422,13 +400,12 @@ class _LanManagerPageState extends State<LanManagerPage> {
         deviceFilters.any((filter) => filter.id == _selectedDeviceFilter)
             ? _selectedDeviceFilter
             : _allDevicesFilter;
-    final filteredActions = allActions.where((action) {
-      if (selectedDevice != _allDevicesFilter &&
-          action.deviceId != selectedDevice) {
-        return false;
-      }
-      return _matchesTimeRange(action.timestamp, _selectedTimeRange);
-    }).toList();
+    // The log is in memory only (and capped), so it covers this app run.
+    final filteredActions = allActions
+        .where((action) =>
+            selectedDevice == _allDevicesFilter ||
+            action.deviceId == selectedDevice)
+        .toList();
 
     return _card(
       context,
@@ -464,34 +441,11 @@ class _LanManagerPageState extends State<LanManagerPage> {
                   },
                 ),
               ),
-              SizedBox(
-                width: 220,
-                child: DropdownButtonFormField<LanActionTimeRange>(
-                  initialValue: _selectedTimeRange,
-                  decoration: const InputDecoration(
-                    labelText: 'Time',
-                    border: OutlineInputBorder(),
-                    isDense: true,
-                  ),
-                  items: LanActionTimeRange.values
-                      .map(
-                        (value) => DropdownMenuItem<LanActionTimeRange>(
-                          value: value,
-                          child: Text(_timeRangeLabel(value)),
-                        ),
-                      )
-                      .toList(),
-                  onChanged: (value) {
-                    if (value == null) return;
-                    setState(() => _selectedTimeRange = value);
-                  },
-                ),
-              ),
             ],
           ),
           const SizedBox(height: AppTokens.space3),
           Text(
-            '${filteredActions.length} action(s)',
+            '${filteredActions.length} action(s) since the app opened',
             style: TextStyle(color: muted, fontSize: 12),
           ),
           const SizedBox(height: AppTokens.space2),
@@ -595,76 +549,15 @@ class _LanManagerPageState extends State<LanManagerPage> {
     ];
   }
 
-  bool _matchesTimeRange(DateTime timestamp, LanActionTimeRange range) {
-    final now = DateTime.now();
-    switch (range) {
-      case LanActionTimeRange.today:
-        return timestamp.year == now.year &&
-            timestamp.month == now.month &&
-            timestamp.day == now.day;
-      case LanActionTimeRange.thisWeek:
-        final today = DateTime(now.year, now.month, now.day);
-        final weekStart = today.subtract(Duration(days: now.weekday - 1));
-        final weekEnd = weekStart.add(const Duration(days: 7));
-        return !timestamp.isBefore(weekStart) && timestamp.isBefore(weekEnd);
-      case LanActionTimeRange.thisMonth:
-        return timestamp.year == now.year && timestamp.month == now.month;
-      case LanActionTimeRange.thisYear:
-        return timestamp.year == now.year;
-      case LanActionTimeRange.allTime:
-        return true;
-    }
-  }
-
-  String _timeRangeLabel(LanActionTimeRange range) {
-    switch (range) {
-      case LanActionTimeRange.today:
-        return 'Today';
-      case LanActionTimeRange.thisWeek:
-        return 'This week';
-      case LanActionTimeRange.thisMonth:
-        return 'This month';
-      case LanActionTimeRange.thisYear:
-        return 'This year';
-      case LanActionTimeRange.allTime:
-        return 'All time';
-    }
-  }
-
   String _formatActionTimestamp(DateTime timestamp) {
     return DateFormat('MMM d, yyyy h:mm a').format(timestamp);
   }
 
   Future<void> _changeIdentity(BuildContext context) async {
-    final controller = TextEditingController(text: IdentityLabel.current);
     final name = await showDialog<String>(
       context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('Change your name'),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          textCapitalization: TextCapitalization.words,
-          decoration: const InputDecoration(
-            labelText: 'Your name',
-            helperText: 'This becomes your identity everywhere in ALEX.',
-          ),
-          onSubmitted: (value) => Navigator.of(dialogContext).pop(value.trim()),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () =>
-                Navigator.of(dialogContext).pop(controller.text.trim()),
-            child: const Text('Save'),
-          ),
-        ],
-      ),
+      builder: (_) => _ChangeNameDialog(initial: IdentityLabel.current),
     );
-    controller.dispose();
     if (name == null || name.isEmpty) return;
     final result = await AccountService().updateDisplayName(name);
     if (!context.mounted) return;
@@ -674,15 +567,9 @@ class _LanManagerPageState extends State<LanManagerPage> {
   }
 
   Widget _card(BuildContext context, {required Widget child}) {
-    final extras = context.appExtras;
-    return Container(
+    return AppPanel(
       margin: const EdgeInsets.only(bottom: AppTokens.space2),
       padding: const EdgeInsets.all(AppTokens.space3),
-      decoration: BoxDecoration(
-        color: extras.panel,
-        border: Border.all(color: extras.border, width: AppTokens.border),
-        borderRadius: BorderRadius.circular(AppTokens.radiusM),
-      ),
       child: child,
     );
   }
@@ -690,11 +577,61 @@ class _LanManagerPageState extends State<LanManagerPage> {
   Widget _sectionTitle(String title) {
     return Text(
       title,
-      style: const TextStyle(
-        fontSize: 14,
-        fontWeight: FontWeight.bold,
-        letterSpacing: 0.2,
+      style: Theme.of(context)
+          .textTheme
+          .titleSmall
+          ?.copyWith(fontWeight: FontWeight.w800),
+    );
+  }
+}
+
+/// Owns its controller so the field outlives the dialog's exit animation.
+/// Pops the trimmed name, or nothing when it is empty or cancelled.
+class _ChangeNameDialog extends StatefulWidget {
+  const _ChangeNameDialog({required this.initial});
+
+  final String initial;
+
+  @override
+  State<_ChangeNameDialog> createState() => _ChangeNameDialogState();
+}
+
+class _ChangeNameDialogState extends State<_ChangeNameDialog> {
+  late final TextEditingController _controller =
+      TextEditingController(text: widget.initial);
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final name = _controller.text.trim();
+    Navigator.of(context).pop(name.isEmpty ? null : name);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Change your name'),
+      content: TextField(
+        controller: _controller,
+        autofocus: true,
+        textCapitalization: TextCapitalization.words,
+        decoration: const InputDecoration(
+          labelText: 'Your name',
+          helperText: 'This becomes your identity everywhere in ALEX.',
+        ),
+        onSubmitted: (_) => _submit(),
       ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(onPressed: _submit, child: const Text('Save')),
+      ],
     );
   }
 }
