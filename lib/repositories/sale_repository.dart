@@ -8,7 +8,6 @@ import 'package:sqflite/sqflite.dart';
 import '../models/sale.dart';
 import '../models/sync_data.dart';
 import '../services/admin/usage_recorder.dart';
-import '../services/database_helper.dart';
 import '../services/db/app_database.dart';
 import 'json_blob_store.dart';
 
@@ -50,12 +49,13 @@ int _newestFirst(Sale a, Sale b) => b.createdAt.compareTo(a.createdAt);
 
 /// Sales ledger repository.
 ///
-/// Storage is the SQLite `sales` table ([AppDatabase]). The backend is
-/// decided once per process and shared by every instance: once SQLite has
-/// opened, every read and write goes to it and an error is reported to the
-/// caller (never silently redirected to another store, where the sale would
-/// be invisible and never synced). Only when SQLite cannot be opened at all
-/// does the repository use the legacy SharedPreferences blob.
+/// Storage is the SQLite `sales` table ([AppDatabase]), shared by every
+/// instance: once SQLite has opened, every read and write goes to it and an
+/// error is reported to the caller (never silently redirected to another
+/// store, where the sale would be invisible and never synced). Only while
+/// SQLite cannot be opened does the repository use the fallback
+/// SharedPreferences blob; the open is retried every [_sqliteRetryAfter],
+/// and the first successful open merges the fallback blob into SQLite.
 ///
 /// The decoded ledger is cached in memory (newest first): it is read from
 /// the table once, in a background isolate when large, and every write
@@ -66,8 +66,13 @@ class SaleRepository {
   static const String _unpaidReuploadFlag = 'sales_unpaid_reupload_v1';
   static const double _epsilon = 0.000001;
 
+  /// How long after a failed SQLite open the next attempt waits.
+  static const Duration _sqliteRetryAfter = Duration(seconds: 30);
+
   // ---- shared state (static: repositories are instantiated everywhere) ----
-  static Future<bool>? _sqlite;
+  static bool _sqliteOpen = false;
+  static Future<bool>? _sqliteProbe;
+  static DateTime? _sqliteFailedAt;
   static List<Sale>? _cache;
   static Future<List<Sale>>? _loading;
 
@@ -76,39 +81,81 @@ class SaleRepository {
   static int _generation = 0;
   static Set<String>? _deletedCache;
 
-  // Fallback store, used only when SQLite cannot be opened.
-  static final JsonBlobStore<Sale> _legacySales = JsonBlobStore.records<Sale>(
-    key: AppDatabase.legacySalesKey,
+  // Fallback store, used only while SQLite cannot be opened.
+  static final JsonBlobStore<Sale> _fallbackSales = JsonBlobStore.records<Sale>(
+    key: AppDatabase.fallbackSalesKey,
     fromMap: Sale.fromMap,
     toMap: (s) => s.toMap(),
     compare: _newestFirst,
   );
-  static final TombstoneStore _legacyDeleted =
-      TombstoneStore(AppDatabase.legacyDeletedSaleIdsKey);
-  static bool _legacyMarked = false;
+  static final TombstoneStore _fallbackDeleted =
+      TombstoneStore(AppDatabase.fallbackDeletedSaleIdsKey);
 
-  /// Whether the SQLite ledger is in use (decided once per process).
-  Future<bool> _useSqlite() => _sqlite ??= () async {
-        try {
-          await _appDb.database;
-          return true;
-        } catch (e) {
-          debugPrint('SaleRepository: SQLite unavailable, using prefs: $e');
-          return false;
-        }
-      }();
+  /// Whether the SQLite ledger is in use. Only success is remembered: after
+  /// a failed open the fallback blob is used and the open is retried once
+  /// [_sqliteRetryAfter] has passed.
+  Future<bool> _useSqlite() {
+    if (_sqliteOpen) return Future<bool>.value(true);
+    final inFlight = _sqliteProbe;
+    if (inFlight != null) return inFlight;
+    final failedAt = _sqliteFailedAt;
+    if (failedAt != null &&
+        DateTime.now().difference(failedAt) < _sqliteRetryAfter) {
+      return Future<bool>.value(false);
+    }
+    late final Future<bool> probe;
+    probe = _probeSqlite().whenComplete(() {
+      if (identical(_sqliteProbe, probe)) _sqliteProbe = null;
+    });
+    return _sqliteProbe = probe;
+  }
+
+  Future<bool> _probeSqlite() async {
+    try {
+      // Fallback writes must be on disk before the open merges them.
+      await _fallbackSales.flush();
+      await _fallbackDeleted.flush();
+      await _appDb.database;
+    } catch (e) {
+      debugPrint('SaleRepository: SQLite unavailable, using prefs: $e');
+      _sqliteFailedAt = DateTime.now();
+      return false;
+    }
+    if (_sqliteFailedAt != null) {
+      // Switching over mid-session: the open merged (and removed) the
+      // fallback blob, so read everything again from SQLite.
+      _fallbackSales.resetCache();
+      _fallbackDeleted.resetCache();
+      _cache = null;
+      _loading = null;
+      _deletedCache = null;
+      _generation++;
+    }
+    _sqliteFailedAt = null;
+    _sqliteOpen = true;
+    return true;
+  }
+
+  /// Tests: lets the next call retry a failed SQLite open right away.
+  @visibleForTesting
+  static void debugExpireSqliteRetry() {
+    if (_sqliteFailedAt != null) {
+      _sqliteFailedAt = DateTime.fromMillisecondsSinceEpoch(0);
+    }
+  }
 
   /// Tests: forget every cached decision and row.
   @visibleForTesting
   static void debugReset() {
-    _sqlite = null;
+    _sqliteOpen = false;
+    _sqliteProbe = null;
+    _sqliteFailedAt = null;
     _cache = null;
     _loading = null;
     _deletedCache = null;
     _generation++;
-    _legacyMarked = false;
-    _legacySales.resetCache();
-    _legacyDeleted.resetCache();
+    _fallbackSales.resetCache();
+    _fallbackDeleted.resetCache();
   }
 
   // ======================= READS =======================
@@ -144,7 +191,7 @@ class SaleRepository {
 
   /// The cached ledger itself (never handed out: callers copy).
   Future<List<Sale>> _ledger() async {
-    if (!await _useSqlite()) return _legacySales.readAll();
+    if (!await _useSqlite()) return _fallbackSales.readAll();
     final cached = _cache;
     if (cached != null) return cached;
     final inFlight = _loading;
@@ -206,7 +253,7 @@ class SaleRepository {
         final db = await _appDb.database;
         await _writeSale(db, sale);
         _cacheUpsert([sale]);
-      } else if (!await _legacySave(sale)) {
+      } else if (!await _fallbackSave(sale)) {
         return false;
       }
       unawaited(UsageRecorder().recordSale(amount: sale.total));
@@ -243,14 +290,13 @@ class SaleRepository {
         return found;
       }
       var found = false;
-      final saved = await _legacySales.mutate((sales) {
+      final saved = await _fallbackSales.mutate((sales) {
         final index = sales.indexWhere((s) => s.id == stamped.id);
         if (index == -1) return false;
         sales[index] = stamped;
         found = true;
         return true;
       });
-      if (found) await _markLegacyWritten();
       return found && saved;
     } catch (e) {
       debugPrint('SaleRepository: update failed: $e');
@@ -287,15 +333,14 @@ class SaleRepository {
         return removed;
       }
       var removed = false;
-      final saved = await _legacySales.mutate((sales) {
+      final saved = await _fallbackSales.mutate((sales) {
         final before = sales.length;
         sales.removeWhere((s) => s.id == id);
         removed = sales.length < before;
         return removed;
       });
       if (!removed || !saved) return false;
-      await _markLegacyWritten();
-      return await _legacyDeleted.addAll([id]);
+      return await _fallbackDeleted.addAll([id]);
     } catch (e) {
       debugPrint('SaleRepository: delete failed: $e');
       return false;
@@ -383,10 +428,10 @@ class SaleRepository {
       return applied.keys.toList();
     }
 
-    // Legacy blob (no SQLite): same newest-wins rules.
-    final deletedIds = (await _legacyDeleted.readAll()).toSet();
+    // Fallback blob (no SQLite): same newest-wins rules.
+    final deletedIds = (await _fallbackDeleted.readAll()).toSet();
     var applied = const <String>[];
-    final saved = await _legacySales.mutate((sales) {
+    final saved = await _fallbackSales.mutate((sales) {
       final outcome = SyncMerge.newerWins<Sale>(
         existing: sales,
         incoming: incoming,
@@ -403,7 +448,6 @@ class SaleRepository {
       return true;
     });
     if (!saved) throw StateError('Failed to save synced sales.');
-    if (applied.isNotEmpty) await _markLegacyWritten();
     return applied;
   }
 
@@ -419,7 +463,7 @@ class SaleRepository {
       _cache = <Sale>[];
       return;
     }
-    await _legacySales.clear();
+    await _fallbackSales.clear();
   }
 
   // ======================= CUSTOMER PAYMENTS =======================
@@ -476,7 +520,7 @@ class SaleRepository {
   // ======================= TOMBSTONES =======================
 
   Future<List<String>> getDeletedSaleIds() async {
-    if (!await _useSqlite()) return _legacyDeleted.readAll();
+    if (!await _useSqlite()) return _fallbackDeleted.readAll();
     final cached = _deletedCache;
     if (cached != null) return cached.toList();
     final db = await _appDb.database;
@@ -519,16 +563,15 @@ class SaleRepository {
     }
     final dead = ids.toSet();
     var removed = false;
-    final saved = await _legacySales.mutate((sales) {
+    final saved = await _fallbackSales.mutate((sales) {
       final before = sales.length;
       sales.removeWhere((s) => dead.contains(s.id));
       removed = sales.length < before;
       return removed;
     });
-    if (!saved || !await _legacyDeleted.addAll(dead)) {
+    if (!saved || !await _fallbackDeleted.addAll(dead)) {
       throw StateError('Failed to save deleted sales.');
     }
-    if (removed) await _markLegacyWritten();
     return removed;
   }
 
@@ -663,22 +706,12 @@ class SaleRepository {
     await batch.commit(noResult: true);
   }
 
-  Future<bool> _legacySave(Sale sale) async {
-    final saved = await _legacySales.mutate((sales) {
+  Future<bool> _fallbackSave(Sale sale) {
+    return _fallbackSales.mutate((sales) {
       sales
         ..removeWhere((s) => s.id == sale.id)
         ..add(sale);
       return true;
     });
-    if (saved) await _markLegacyWritten();
-    return saved;
-  }
-
-  /// Tells [AppDatabase] that the legacy blob holds sales written while
-  /// SQLite was unavailable, so it merges them once SQLite opens again.
-  Future<void> _markLegacyWritten() async {
-    if (_legacyMarked) return;
-    _legacyMarked = true;
-    await StorageHelper().saveData(AppDatabase.legacyWrittenKey, '1');
   }
 }

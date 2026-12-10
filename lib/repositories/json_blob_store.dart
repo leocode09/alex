@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:path_provider/path_provider.dart';
 
 import '../models/sync_data.dart';
 import '../services/database_helper.dart';
@@ -54,10 +56,13 @@ int compareNames(String a, String b) {
 ///    cache (newer writes are not dropped) and is retried by the next write.
 ///  - Large lists are encoded/decoded off the UI isolate (`encodeJson` /
 ///    `decodeJson`).
-///  - A malformed record is skipped (and the original blob is copied to
-///    `<key>.corrupt_backup` once) instead of failing the whole read; an
+///  - A malformed record is skipped instead of failing the whole read; an
 ///    unreadable root throws [BlobReadException] and leaves the stored data
-///    untouched.
+///    untouched. Either way the original blob is first copied to a file
+///    (`<app documents>/corrupt_<key>_<ms>.json`, the last
+///    [backupsKept] distinct ones per key), never into SharedPreferences.
+///  - A load waits for queued storage work (persists, the delete of
+///    [clear]), so it can never read a value that is about to be replaced.
 class JsonBlobStore<T> {
   JsonBlobStore({
     required this.key,
@@ -106,7 +111,17 @@ class JsonBlobStore<T> {
   final Future<List<T>> Function()? _seed;
   final StorageHelper _storage;
 
-  String get backupKey => '$key.corrupt_backup';
+  /// Folder that receives corrupt-blob backups (tests point it elsewhere).
+  @visibleForTesting
+  static Future<Directory> Function() backupDirectory =
+      getApplicationDocumentsDirectory;
+
+  /// Distinct backups kept per key (oldest deleted first).
+  static const int backupsKept = 3;
+
+  /// File name prefix of this store's corrupt-blob backups.
+  String get backupPrefix =>
+      'corrupt_${key.replaceAll(RegExp(r'[^A-Za-z0-9_.-]'), '_')}_';
 
   List<T>? _cache;
   Future<List<T>>? _loading;
@@ -204,6 +219,9 @@ class JsonBlobStore<T> {
   }
 
   Future<List<T>> _load() async {
+    // Queued storage work first: a persist still writing, or the delete
+    // queued by [clear], must land before the stored value is read.
+    await _persistTail;
     final generation = _generation;
     final String? raw;
     try {
@@ -260,15 +278,44 @@ class JsonBlobStore<T> {
     return items;
   }
 
-  /// Keeps the original blob once, before anything can overwrite it.
+  /// Copies the original blob to a timestamped file before anything can
+  /// overwrite it. The same content is not copied twice, and only the last
+  /// [backupsKept] files per key are kept.
   Future<void> _backup(String raw) async {
     try {
-      if (!await _storage.hasData(backupKey)) {
-        await _storage.saveData(backupKey, raw);
+      final dir = await backupDirectory();
+      final prefix = backupPrefix;
+      final existing = <File>[
+        await for (final entity in dir.list())
+          if (entity is File && _isBackup(entity, prefix)) entity,
+      ]..sort((a, b) => _fileName(a).compareTo(_fileName(b)));
+      if (existing.isNotEmpty && await existing.last.readAsString() == raw) {
+        return; // This corruption is already kept.
+      }
+      final file = File(
+        '${dir.path}${Platform.pathSeparator}'
+        '$prefix${DateTime.now().millisecondsSinceEpoch}.json',
+      );
+      await file.writeAsString(raw, flush: true);
+      _log('original kept in ${file.path}');
+      existing.add(file);
+      while (existing.length > backupsKept) {
+        await existing.removeAt(0).delete();
       }
     } catch (e) {
       _log('backup failed: $e');
     }
+  }
+
+  static String _fileName(File f) => f.uri.pathSegments.last;
+
+  static final RegExp _stamp = RegExp(r'^\d+\.json$');
+
+  static bool _isBackup(File f, String prefix) {
+    final name = _fileName(f);
+    // `corrupt_<key>_<ms>.json` exactly, so key "a" never matches "a_b".
+    return name.startsWith(prefix) &&
+        _stamp.hasMatch(name.substring(prefix.length));
   }
 
   Future<bool> _persist() {

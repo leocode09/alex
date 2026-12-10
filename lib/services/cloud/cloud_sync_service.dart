@@ -389,11 +389,65 @@ class CloudSyncService extends ChangeNotifier {
 
   /// Local data was wiped on purpose (Settings → Clear All Data): forget
   /// [shopId]'s pull cursors and push watermark so the next start downloads
-  /// the shop from scratch. Call while sync is stopped.
+  /// the shop from scratch. The record of which tombstones really reached
+  /// the cloud is kept, so a deletion that was never uploaded still goes up
+  /// on the next push (and uploaded ones are not sent twice). Call while
+  /// sync is stopped.
   Future<void> resetForFreshPull(String shopId) async {
     final state = await CloudSyncState.load(shopId);
-    await _prepareFreshPull(state);
+    final uploadedTombstones = Set<String>.of(state.pushedTombstones);
+    state
+      ..reset()
+      ..pushedTombstones.addAll(uploadedTombstones);
     await _saveState(state);
+  }
+
+  /// How many local changes of [shopId] are not confirmed in the cloud yet:
+  /// everything the next push would upload (changed records, sales not
+  /// marked backed up, records relayed from LAN peers, deletions not
+  /// uploaded), including changes held back for a LAN peer. Works whether
+  /// or not sync is running (it reads the persisted bookkeeping).
+  Future<int> countUnsyncedChanges(String shopId) async {
+    final running = _state;
+    final state = running != null && running.shopId == shopId
+        ? running
+        : await CloudSyncState.load(shopId);
+    final pending = await _planPush(
+      state,
+      DateTime.now(),
+      salesLimit: 1 << 30,
+    );
+    return pending.plan.writes.length + pending.plan.deferredCount;
+  }
+
+  /// Uploads [shopId]'s pending changes now and waits, at most [timeout],
+  /// until the cloud acknowledged all of them. Returns how many are still
+  /// not confirmed (0 when everything is backed up). When sync is not
+  /// running for [shopId] nothing is uploaded and the pending count is
+  /// returned as is.
+  Future<int> uploadPendingAndWait(
+    String shopId, {
+    Duration timeout = const Duration(seconds: 20),
+  }) async {
+    var remaining = await countUnsyncedChanges(shopId);
+    bool canUpload() =>
+        _running && !_blockedByShopMismatch && _shopId == shopId;
+    if (remaining == 0 || !canUpload()) return remaining;
+    final deadline = DateTime.now().add(timeout);
+    var lastKick = DateTime.now();
+    syncNow();
+    while (DateTime.now().isBefore(deadline) && canUpload()) {
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      if (_pushing) continue; // Waiting for the server acknowledgement.
+      remaining = await countUnsyncedChanges(shopId);
+      if (remaining == 0) return 0;
+      // Backlog or a failed attempt: upload again, but not in a busy loop.
+      if (DateTime.now().difference(lastKick) >= const Duration(seconds: 3)) {
+        lastKick = DateTime.now();
+        syncNow();
+      }
+    }
+    return countUnsyncedChanges(shopId);
   }
 
   /// Fresh first sync for [state]'s shop, without re-uploading the local
@@ -472,53 +526,10 @@ class CloudSyncService extends ChangeNotifier {
     try {
       final capturedAt = DateTime.now();
       final watermarkMs = state.pushWatermarkMs;
-      final since = watermarkMs == null
-          ? null
-          : DateTime.fromMillisecondsSinceEpoch(
-              watermarkMs - _deltaGrace.inMilliseconds);
-
-      final delta = await _syncService.exportChangedSince(
-        since ?? DateTime.fromMillisecondsSinceEpoch(0),
-        includeSales: false,
-      );
-      var sales = await _saleRepo.getSalesNotBackedUp(limit: _salesPerPush);
-      if (sales != null) {
-        hasBacklog = sales.length >= _salesPerPush;
-      } else {
-        // No SQLite bookkeeping on this device: fall back to timestamps.
-        sales = (await _saleRepo.getAllSales())
-            .where((s) =>
-                since == null ||
-                SyncService.isChangedSince(since, s.updatedAt, s.createdAt))
-            .toList();
-      }
-
-      // Records imported from LAN peers go up whatever their timestamps
-      // (they usually predate our watermark).
-      final relayKeys = await SyncService.pendingCloudRelay();
-      final relayRecords = await _syncService.recordsForKeys(relayKeys);
-
-      final firstSyncFloor = capturedAt.subtract(firstSyncWindow);
-      final records = <SyncRecord>[
-        for (final r in delta.records())
-          // A phone upgrading from the old full-snapshot sync already
-          // uploaded its history: its first upload bounds inventory
-          // movements like the pull does.
-          if (!(since == null &&
-              state.legacyUpgrade &&
-              r.collection == SyncCollections.inventoryMovements &&
-              r.version.isBefore(firstSyncFloor)))
-            r,
-        ...relayRecords,
-        for (final s in sales) SyncRecord.of(SyncCollections.sales, s),
-      ];
-      final plan = CloudPushPlanner.plan(
-        records: records,
-        tombstones: delta.tombstonesByCollection(),
-        knownRemoteVersions: state.knownRemote,
-        pushedTombstones: state.pushedTombstones,
-        isDeferred: SyncService.importedFromPeerRecently,
-      );
+      final pending = await _planPush(state, capturedAt);
+      final plan = pending.plan;
+      final relayKeys = pending.relayKeys;
+      hasBacklog = pending.hasBacklog;
       if (relayKeys.isNotEmpty) {
         // Not uploaded and not held back for the peer: the cloud already has
         // this version or a newer one (or the record is gone locally).
@@ -586,6 +597,68 @@ class CloudSyncService extends ChangeNotifier {
         triggerSync(reason: 'coalesced');
       }
     }
+  }
+
+  /// What the next push would upload for [state]: records changed since the
+  /// watermark that the cloud does not hold yet, sales not confirmed backed
+  /// up (at most [salesLimit]), records relayed from LAN peers and
+  /// tombstones not uploaded yet.
+  Future<({CloudPushPlan plan, Set<String> relayKeys, bool hasBacklog})>
+      _planPush(
+    CloudSyncState state,
+    DateTime capturedAt, {
+    int salesLimit = _salesPerPush,
+  }) async {
+    final watermarkMs = state.pushWatermarkMs;
+    final since = watermarkMs == null
+        ? null
+        : DateTime.fromMillisecondsSinceEpoch(
+            watermarkMs - _deltaGrace.inMilliseconds);
+
+    final delta = await _syncService.exportChangedSince(
+      since ?? DateTime.fromMillisecondsSinceEpoch(0),
+      includeSales: false,
+    );
+    var hasBacklog = false;
+    var sales = await _saleRepo.getSalesNotBackedUp(limit: salesLimit);
+    if (sales != null) {
+      hasBacklog = sales.length >= salesLimit;
+    } else {
+      // No SQLite bookkeeping on this device: fall back to timestamps.
+      sales = (await _saleRepo.getAllSales())
+          .where((s) =>
+              since == null ||
+              SyncService.isChangedSince(since, s.updatedAt, s.createdAt))
+          .toList();
+    }
+
+    // Records imported from LAN peers go up whatever their timestamps
+    // (they usually predate our watermark).
+    final relayKeys = await SyncService.pendingCloudRelay();
+    final relayRecords = await _syncService.recordsForKeys(relayKeys);
+
+    final firstSyncFloor = capturedAt.subtract(firstSyncWindow);
+    final records = <SyncRecord>[
+      for (final r in delta.records())
+        // A phone upgrading from the old full-snapshot sync already
+        // uploaded its history: its first upload bounds inventory
+        // movements like the pull does.
+        if (!(since == null &&
+            state.legacyUpgrade &&
+            r.collection == SyncCollections.inventoryMovements &&
+            r.version.isBefore(firstSyncFloor)))
+          r,
+      ...relayRecords,
+      for (final s in sales) SyncRecord.of(SyncCollections.sales, s),
+    ];
+    final plan = CloudPushPlanner.plan(
+      records: records,
+      tombstones: delta.tombstonesByCollection(),
+      knownRemoteVersions: state.knownRemote,
+      pushedTombstones: state.pushedTombstones,
+      isDeferred: SyncService.importedFromPeerRecently,
+    );
+    return (plan: plan, relayKeys: relayKeys, hasBacklog: hasBacklog);
   }
 
   /// Writes [writes] (+ settings) in batches of ≤ [_batchLimit]. Completes

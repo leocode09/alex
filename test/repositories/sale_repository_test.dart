@@ -43,7 +43,8 @@ void main() {
     for (final key in [
       AppDatabase.legacySalesKey,
       AppDatabase.legacyDeletedSaleIdsKey,
-      AppDatabase.legacyWrittenKey,
+      AppDatabase.fallbackSalesKey,
+      AppDatabase.fallbackDeletedSaleIdsKey,
     ]) {
       await storage.deleteData(key);
     }
@@ -194,6 +195,76 @@ void main() {
       final archive = File(
           '${tmp.path}${Platform.pathSeparator}legacy_sales_backup.json');
       expect(archive.readAsStringSync(), contains('l1'));
+    });
+
+    test('after an older app migrated, only rows it wrote later are copied',
+        () async {
+      final file = '${tmp.path}${Platform.pathSeparator}upgrade.db';
+      await openFresh(path: file);
+      final repo = SaleRepository();
+      final t0 = DateTime.now().subtract(const Duration(days: 2));
+      final kept = _sale('kept', t0, paid: 4);
+      await repo.insertSale(kept);
+      await AppDatabase.instance.setMeta(AppDatabase.metaSalesMigrated, '1');
+
+      // The old app never removed the blob: it still holds the migrated
+      // history, a sale cleared with another shop's data (older, not in
+      // SQLite), a repayment and a sale it wrote after a SQLite write failed.
+      await storage.saveData(
+        AppDatabase.legacySalesKey,
+        jsonEncode([
+          _sale('kept', t0,
+                  updatedAt: t0.add(const Duration(hours: 2)), paid: 10)
+              .toMap(),
+          _sale('other-shop', t0.subtract(const Duration(hours: 1))).toMap(),
+          _sale('late', t0.add(const Duration(hours: 1))).toMap(),
+        ]),
+      );
+      await openFresh(path: file);
+
+      final ids = (await SaleRepository().getAllSales()).map((s) => s.id);
+      expect(ids, unorderedEquals(['kept', 'late']));
+      // The newer blob version wins and is queued for upload.
+      expect((await SaleRepository().getSaleById('kept'))!.amountPaid, 10);
+      final pending = (await SaleRepository().getSalesNotBackedUp())!
+          .map((s) => s.id);
+      expect(pending, containsAll(['kept', 'late']));
+      expect(await storage.hasData(AppDatabase.legacySalesKey), isFalse);
+    });
+
+    test('a migrated ledger with no legacy row left copies nothing', () async {
+      final file = '${tmp.path}${Platform.pathSeparator}switched.db';
+      await openFresh(path: file);
+      await AppDatabase.instance.setMeta(AppDatabase.metaSalesMigrated, '1');
+      // Every blob row is another shop's (SQLite was cleared on the switch).
+      await storage.saveData(
+        AppDatabase.legacySalesKey,
+        jsonEncode([_sale('previous-shop', DateTime.now()).toMap()]),
+      );
+      await openFresh(path: file);
+      expect(await SaleRepository().getAllSales(), isEmpty);
+      expect(await storage.hasData(AppDatabase.legacySalesKey), isFalse);
+    });
+
+    test('a failed open falls back to prefs and switches back to SQLite',
+        () async {
+      // A directory is not a database file: the open fails.
+      await openFresh(path: tmp.path);
+      final repo = SaleRepository();
+      final now = DateTime.now();
+      expect(await repo.insertSale(_sale('offline', now)), isTrue);
+      expect((await repo.getAllSales()).single.id, 'offline');
+      expect(await storage.hasData(AppDatabase.fallbackSalesKey), isTrue);
+
+      // SQLite works again: the next attempt opens it and merges the blob.
+      await AppDatabase.instance.debugReset(
+          path: inMemoryDatabasePath, archiveDir: tmp);
+      SaleRepository.debugExpireSqliteRetry();
+      expect(await repo.getSalesNotBackedUp(), isNotNull);
+      expect((await repo.getAllSales()).single.id, 'offline');
+      expect(await storage.hasData(AppDatabase.fallbackSalesKey), isFalse);
+      expect(await repo.insertSale(_sale('online', now)), isTrue);
+      expect(await storage.hasData(AppDatabase.fallbackSalesKey), isFalse);
     });
 
     test('an unreadable blob is left in place and not marked migrated',

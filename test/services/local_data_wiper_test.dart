@@ -69,7 +69,7 @@ void main() {
     expect(await StorageHelper().getData('unrelated_pref'), 'kept');
   });
 
-  test('a fresh pull forgets cursors but not the uploaded tombstones',
+  test('a fresh pull forgets cursors; only uploaded tombstones stay marked',
       () async {
     final products = ProductRepository();
     await products.insertProduct(
@@ -80,13 +80,51 @@ void main() {
     state
       ..pushWatermarkMs = 123
       ..cursors['products'] = 456
-      ..knownRemote['products/x'] = 1;
+      ..knownRemote['products/x'] = 1
+      ..pushedTombstones.add('products/uploaded');
 
     await CloudSyncService().resetForFreshPull('shop-wipe-test');
 
     expect(state.pushWatermarkMs, isNull);
     expect(state.cursors, isEmpty);
     expect(state.knownRemote, isEmpty);
-    expect(state.pushedTombstones, contains('products/gone'));
+    expect(state.pushedTombstones, contains('products/uploaded'));
+    // Deleted offline, never uploaded: the next push still sends it.
+    expect(state.pushedTombstones, isNot(contains('products/gone')));
+  });
+
+  test('counts local changes the cloud has not confirmed', () async {
+    const shopId = 'shop-unsynced-test';
+    final cloud = CloudSyncService();
+    final state = await CloudSyncState.load(shopId);
+    // The default categories (seeded on first read) were never uploaded.
+    final baseline = await cloud.countUnsyncedChanges(shopId);
+
+    final now = DateTime.now();
+    final product =
+        Product(id: 'u1', name: 'Soap', price: 1, stock: 3, updatedAt: now);
+    await ProductRepository().insertProduct(product);
+    final sale = Sale(
+      id: 'us1',
+      items: [SaleItem(productId: 'u1', productName: 'Soap', quantity: 1, price: 1)],
+      total: 1,
+      paymentMethod: 'cash',
+      employeeId: 'tester',
+      createdAt: now,
+    );
+    await SaleRepository().insertSale(sale);
+    await ProductRepository().insertProduct(
+        Product(id: 'u2', name: 'Salt', price: 1, stock: 1, updatedAt: now));
+    await ProductRepository().deleteProduct('u2');
+    // The product, the sale and the deletion.
+    expect(await cloud.countUnsyncedChanges(shopId), baseline + 3);
+
+    // What the cloud acknowledged no longer counts.
+    final stored = (await ProductRepository().getProductById('u1'))!;
+    state.rememberRemote(
+        'products/u1', stored.updatedAt.millisecondsSinceEpoch);
+    await SaleRepository().markSalesBackedUp({sale.id: sale.updatedAt});
+    state.pushedTombstones.add('products/u2');
+    expect(await cloud.countUnsyncedChanges(shopId), baseline);
   });
 }

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -70,6 +71,14 @@ bool Function(List<_Rec>) _add(_Rec rec) => (items) {
       return true;
     };
 
+/// Backup files of `recs` in [dir], oldest first.
+List<File> _backups(Directory dir) => dir
+    .listSync()
+    .whereType<File>()
+    .where((f) => f.uri.pathSegments.last.startsWith('corrupt_recs_'))
+    .toList()
+  ..sort((a, b) => a.path.compareTo(b.path));
+
 List<Map<String, dynamic>> _stored(_FakeStorage storage) =>
     (jsonDecode(storage.data['recs']!) as List).cast<Map<String, dynamic>>();
 
@@ -77,7 +86,20 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   group('JsonBlobStore', () {
-    test('a malformed record is skipped and the blob backed up once',
+    late Directory backupDir;
+    final defaultBackupDir = JsonBlobStore.backupDirectory;
+
+    setUp(() {
+      backupDir = Directory.systemTemp.createTempSync('blob_backup_test');
+      JsonBlobStore.backupDirectory = () async => backupDir;
+    });
+
+    tearDown(() {
+      JsonBlobStore.backupDirectory = defaultBackupDir;
+      backupDir.deleteSync(recursive: true);
+    });
+
+    test('a malformed record is skipped and the blob backed up to a file',
         () async {
       final storage = _FakeStorage()
         ..data['recs'] = jsonEncode([
@@ -88,12 +110,63 @@ void main() {
       final store = _store(storage);
       final items = await store.readAll();
       expect(items.map((r) => r.id), ['a']);
-      expect(storage.data[store.backupKey], contains('junk'));
+      expect(_backups(backupDir), hasLength(1));
+      expect(_backups(backupDir).single.readAsStringSync(), contains('junk'));
+      // Nothing is copied into SharedPreferences.
+      expect(storage.data.keys, ['recs']);
 
       // Writing works and the backup keeps the original.
       await store.mutate(_add(const _Rec('c', 1)));
       expect(_stored(storage).map((m) => m['id']), ['a', 'c']);
-      expect(storage.data[store.backupKey], contains('junk'));
+      expect(_backups(backupDir).single.readAsStringSync(), contains('junk'));
+    });
+
+    test('each distinct corruption gets its own backup, the last 3 kept',
+        () async {
+      final storage = _FakeStorage();
+      final store = _store(storage);
+      for (var i = 0; i < 5; i++) {
+        storage.data['recs'] = jsonEncode([
+          {'id': 'a', 'v': 1},
+          'junk-$i',
+        ]);
+        store.resetCache();
+        await store.readAll();
+        // The same corruption read again is not copied twice.
+        store.resetCache();
+        await store.readAll();
+        await Future<void>.delayed(const Duration(milliseconds: 2));
+      }
+      final kept = _backups(backupDir);
+      expect(kept, hasLength(JsonBlobStore.backupsKept));
+      expect(kept.first.readAsStringSync(), contains('junk-2'));
+      expect(kept.last.readAsStringSync(), contains('junk-4'));
+    });
+
+    test('a read right after clear never brings back the cleared data',
+        () async {
+      final storage = _FakeStorage()
+        ..data['recs'] = jsonEncode([
+          {'id': 'a', 'v': 1},
+        ]);
+      final store = _store(storage);
+      await store.readAll();
+
+      // A persist is still writing when the store is cleared and read.
+      final gate = storage.gate = Completer<void>();
+      final writing = store.mutate(_add(const _Rec('b', 1)));
+      await Future<void>.delayed(Duration.zero);
+      final cleared = store.clear();
+      final read = store.readAll();
+      storage.gate = null;
+      gate.complete();
+      await writing;
+      await cleared;
+
+      expect(await read, isEmpty);
+      expect(storage.data.containsKey('recs'), isFalse);
+      await store.mutate(_add(const _Rec('c', 1)));
+      expect(_stored(storage).map((m) => m['id']), ['c']);
     });
 
     test('an unreadable root throws and no write overwrites it', () async {
@@ -105,7 +178,9 @@ void main() {
         throwsA(isA<BlobReadException>()),
       );
       expect(storage.data['recs'], '{not json');
-      expect(storage.data[store.backupKey], '{not json');
+      // Read twice (read and mutate), backed up once.
+      expect(_backups(backupDir), hasLength(1));
+      expect(_backups(backupDir).single.readAsStringSync(), '{not json');
       expect(
         await guardBlobWrite('test', () async {
           return store.mutate((items) => true);

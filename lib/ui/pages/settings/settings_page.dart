@@ -9,6 +9,7 @@ import '../../../providers/pin_unlock_provider.dart';
 import '../../../providers/theme_mode_provider.dart';
 import '../../../services/update_service.dart';
 import '../../../services/local_data_wiper.dart';
+import '../../../services/cloud/cloud_sync_service.dart';
 import '../../../helpers/pin_protection.dart';
 import '../../../providers/account_provider.dart';
 import '../../../services/cloud/firestore_paths.dart';
@@ -680,34 +681,91 @@ class SettingsPage extends ConsumerWidget {
       isRequired: () => PinService().isPinRequiredForClearAllData(),
       title: 'Clear All Data',
       subtitle: 'Enter PIN to clear all data',
-    ).then((verified) {
+    ).then((verified) async {
       if (!verified || !context.mounted) return;
       // Captured from the page: the dialogs below have their own contexts,
       // which are gone by the time the wipe finishes.
       final navigator = Navigator.of(context);
       final messenger = ScaffoldMessenger.of(context);
       final router = GoRouter.of(context);
-      final danger = context.appExtras.danger;
+      final extras = context.appExtras;
 
+      // Upload what is pending first, so the dialog can say exactly what
+      // would be lost.
       showDialog<void>(
         context: context,
+        barrierDismissible: false,
+        builder: (_) => const _BusyDialog(message: 'Checking the backup…'),
+      );
+      WipeReadiness readiness;
+      try {
+        readiness = await const LocalDataWiper().prepare();
+      } catch (e) {
+        debugPrint('Clear All Data: backup check failed: $e');
+        readiness =
+            const WipeReadiness(cloudActive: false, unsyncedChanges: null);
+      }
+      navigator.pop(); // Close the progress dialog.
+      if (!navigator.mounted) return;
+
+      final unsynced = readiness.unsyncedChanges;
+      final days = CloudSyncService.firstSyncWindow.inDays;
+      final String recovery;
+      if (unsynced == null) {
+        recovery = 'This phone is not linked to a shop, so nothing is '
+            'backed up in the cloud. Data that is not on another phone '
+            'cannot be recovered.';
+      } else if (unsynced > 0) {
+        final many = unsynced != 1;
+        recovery = '$unsynced change${many ? 's' : ''} on this phone '
+            '(sales, stock, customers or deletions) '
+            '${many ? 'have' : 'has'} not reached the cloud yet and will be '
+            'lost, unless another phone of the shop already has '
+            '${many ? 'them' : 'it'}. '
+            '${readiness.cloudActive ? 'Connect to the internet, wait for '
+                'the upload to finish, then try again.' : 'Cloud sync is '
+                'not running on this phone.'}';
+      } else {
+        recovery = 'Everything on this phone is backed up in the cloud. '
+            '${readiness.cloudActive ? 'After clearing' : 'When cloud sync '
+                'runs again'}, products, customers and stock download '
+            'again, with sales and stock history from the last $days days '
+            'and every unpaid sale. Older paid sales stay in the cloud '
+            'backup only.';
+      }
+
+      showDialog<void>(
+        context: navigator.context,
         builder: (dialogContext) => AlertDialog(
           title: Row(
             children: [
-              Icon(Icons.warning_amber_rounded, color: danger),
+              Icon(Icons.warning_amber_rounded, color: extras.danger),
               const SizedBox(width: 8),
               const Text('Clear All Data?'),
             ],
           ),
-          content: const Text(
-            'This removes the shop data stored on this phone:\n\n'
-            '- Products, stock history and categories\n'
-            '- Sales and receipts\n'
-            '- Customers, credit and expenses\n\n'
-            'Your login, PIN and settings stay. If cloud sync or LAN '
-            'sharing is on, the shop data downloads again from the cloud '
-            'or nearby phones. Otherwise it cannot be recovered.',
-            style: TextStyle(height: 1.5),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'This removes the shop data stored on this phone:\n\n'
+                '- Products, stock history and categories\n'
+                '- Sales and receipts\n'
+                '- Customers, credit and expenses\n\n'
+                'Your login, PIN and settings stay.',
+                style: TextStyle(height: 1.5),
+              ),
+              const SizedBox(height: 12),
+              Text(
+                recovery,
+                style: TextStyle(
+                  height: 1.5,
+                  color: unsynced == 0 ? null : extras.danger,
+                  fontWeight: unsynced == 0 ? null : FontWeight.w600,
+                ),
+              ),
+            ],
           ),
           actions: [
             TextButton(
@@ -715,22 +773,33 @@ class SettingsPage extends ConsumerWidget {
               child: const Text('Cancel'),
             ),
             FilledButton(
-              style: FilledButton.styleFrom(backgroundColor: danger),
+              style: FilledButton.styleFrom(backgroundColor: extras.danger),
               onPressed: () async {
                 Navigator.pop(dialogContext);
                 showDialog<void>(
                   context: navigator.context,
                   barrierDismissible: false,
                   builder: (_) =>
-                      const Center(child: CircularProgressIndicator()),
+                      const _BusyDialog(message: 'Clearing data…'),
                 );
                 try {
-                  await const LocalDataWiper().wipe();
+                  await const LocalDataWiper()
+                      .wipe(acceptedUnsynced: unsynced);
                   navigator.pop(); // Close the progress dialog.
                   messenger.showSnackBar(
                     const SnackBar(content: Text('Data cleared on this phone')),
                   );
                   router.go('/');
+                } on WipeAbortedException catch (e) {
+                  navigator.pop(); // Close the progress dialog.
+                  messenger.showSnackBar(
+                    SnackBar(
+                      content: Text(
+                        'New changes arrived that are not backed up yet '
+                        '(${e.unsyncedChanges}). Nothing was cleared.',
+                      ),
+                    ),
+                  );
                 } catch (e) {
                   navigator.pop(); // Close the progress dialog.
                   messenger.showSnackBar(
@@ -738,7 +807,7 @@ class SettingsPage extends ConsumerWidget {
                   );
                 }
               },
-              child: const Text('Clear All Data'),
+              child: Text(unsynced == 0 ? 'Clear All Data' : 'Clear anyway'),
             ),
           ],
         ),
@@ -984,6 +1053,33 @@ class _PendingStaffBadgeState extends State<_PendingStaffBadge> {
           ),
         );
       },
+    );
+  }
+}
+
+/// Non-dismissible progress dialog with a short status line.
+class _BusyDialog extends StatelessWidget {
+  const _BusyDialog({required this.message});
+
+  final String message;
+
+  @override
+  Widget build(BuildContext context) {
+    return PopScope(
+      canPop: false,
+      child: AlertDialog(
+        content: Row(
+          children: [
+            const SizedBox(
+              width: 24,
+              height: 24,
+              child: CircularProgressIndicator(strokeWidth: 2.5),
+            ),
+            const SizedBox(width: 16),
+            Expanded(child: Text(message)),
+          ],
+        ),
+      ),
     );
   }
 }
