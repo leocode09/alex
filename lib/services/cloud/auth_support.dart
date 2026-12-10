@@ -3,9 +3,6 @@ import 'package:firebase_auth/firebase_auth.dart';
 /// Result of a Firebase email/password auth attempt (login or sign-up),
 /// shared by the phone-identity flow (`UserAuthService`) and the admin
 /// flow (`AdminAuthService`).
-///
-/// Named distinctly from `AuthResult` (shop_service.dart), which represents
-/// a session-ensure outcome rather than a login attempt.
 class AuthAttemptResult {
   final bool success;
   final String message;

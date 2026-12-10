@@ -10,8 +10,6 @@ class SyncMessageUtils {
   static const String syncChunkType = 'sync_chunk';
   static const String syncChunkEncoding = 'base64_utf8';
 
-  static int utf8Size(String value) => utf8.encode(value).length;
-
   static String nextMessageId(String deviceId) {
     final normalizedDeviceId = deviceId.trim().isEmpty ? 'unknown' : deviceId;
     final timestamp = DateTime.now().microsecondsSinceEpoch;
@@ -28,33 +26,6 @@ class SyncMessageUtils {
       return 'msg:$id';
     }
     return 'hash:${_fnv1a32(payload)}';
-  }
-
-  static List<String> splitPayloadToBase64Chunks(
-    String payload, {
-    int chunkRawSize = chunkRawBytes,
-  }) {
-    if (chunkRawSize <= 0) {
-      throw ArgumentError.value(chunkRawSize, 'chunkRawSize');
-    }
-    final bytes = utf8.encode(payload);
-    if (bytes.isEmpty) {
-      return const <String>[];
-    }
-    if (bytes.length > maxAssembledPayloadBytes) {
-      throw StateError(
-        'Payload exceeded ${_formatMaxMb(maxAssembledPayloadBytes)} MB limit.',
-      );
-    }
-
-    final chunks = <String>[];
-    for (var index = 0; index < bytes.length; index += chunkRawSize) {
-      final end = (index + chunkRawSize < bytes.length)
-          ? index + chunkRawSize
-          : bytes.length;
-      chunks.add(base64Encode(bytes.sublist(index, end)));
-    }
-    return chunks;
   }
 
   static bool isValidChunkEnvelope(Map<String, dynamic> json) {

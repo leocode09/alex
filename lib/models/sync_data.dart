@@ -215,20 +215,6 @@ class SyncData {
         SyncCollections.customerCreditEntries: deletedCustomerCreditEntryIds,
       };
 
-  factory SyncData.empty(String deviceId) {
-    return SyncData(
-      products: const [],
-      categories: const [],
-      customers: const [],
-      employees: const [],
-      expenses: const [],
-      sales: const [],
-      stores: const [],
-      inventoryMovements: const [],
-      deviceId: deviceId,
-    );
-  }
-
   SyncData copyWith({
     List<Product>? products,
     List<Category>? categories,
