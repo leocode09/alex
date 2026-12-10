@@ -393,9 +393,11 @@ class AppTheme {
       bottomSheetTheme: BottomSheetThemeData(
         elevation: 0,
         shadowColor: Colors.transparent,
-        backgroundColor: Colors.transparent,
+        // Sheets must be opaque: a transparent sheet lets the page behind
+        // show through and its text collides with the sheet's own rows.
+        backgroundColor: scheme.surface,
         surfaceTintColor: Colors.transparent,
-        modalBackgroundColor: Colors.transparent,
+        modalBackgroundColor: scheme.surface,
         shape: RoundedRectangleBorder(
           borderRadius: const BorderRadius.vertical(
             top: Radius.circular(AppTokens.radiusXL),
