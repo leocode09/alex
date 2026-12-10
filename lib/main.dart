@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'providers/receipt_provider.dart';
 import 'providers/theme_mode_provider.dart';
 import 'routes.dart';
 import 'services/admin/device_heartbeat_service.dart';
@@ -52,6 +53,8 @@ void main() async {
 /// Sync transports are not started here: [SyncCoordinatorScope] starts
 /// and stops them from the account / license state.
 Future<void> _bootstrapBackgroundServices() async {
+  // Shop currency for money formatted outside widgets (printing).
+  unawaited(ReceiptSettings.restoreMoneyFormat());
   await IdentityLabel.initialize();
   await FirebaseInit.ensureInitialized();
 

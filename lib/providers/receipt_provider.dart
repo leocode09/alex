@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../services/data_sync_triggers.dart';
 import '../services/shop_app_settings_service.dart';
+import '../utils/money_format.dart';
 import 'sync_events_provider.dart';
 
 class ReceiptSettings {
@@ -12,12 +13,17 @@ class ReceiptSettings {
   final String phone;
   final String footerMessage;
 
+  /// Shop currency (symbol + decimals), stored in this map so it syncs
+  /// with the rest of the shop settings. See [MoneyFormat].
+  final MoneyFormat money;
+
   ReceiptSettings({
     this.shopName = 'Alex Shop',
     this.addressLine1 = 'Mbare musika',
     this.addressLine2 = 'Harare',
     this.phone = '0784712870',
     this.footerMessage = 'Thank You',
+    this.money = MoneyFormat.defaults,
   });
 
   ReceiptSettings copyWith({
@@ -26,6 +32,7 @@ class ReceiptSettings {
     String? addressLine2,
     String? phone,
     String? footerMessage,
+    MoneyFormat? money,
   }) {
     return ReceiptSettings(
       shopName: shopName ?? this.shopName,
@@ -33,6 +40,7 @@ class ReceiptSettings {
       addressLine2: addressLine2 ?? this.addressLine2,
       phone: phone ?? this.phone,
       footerMessage: footerMessage ?? this.footerMessage,
+      money: money ?? this.money,
     );
   }
 
@@ -43,6 +51,7 @@ class ReceiptSettings {
       'addressLine2': addressLine2,
       'phone': phone,
       'footerMessage': footerMessage,
+      ...money.toMap(),
     };
   }
 
@@ -53,8 +62,26 @@ class ReceiptSettings {
       addressLine2: map['addressLine2'] ?? 'Harare',
       phone: map['phone'] ?? '0784712870',
       footerMessage: map['footerMessage'] ?? 'Thank You',
+      money: MoneyFormat.fromMap(map),
     );
   }
+
+  /// Loads the stored shop currency into [MoneyFormat.current] at boot,
+  /// for code that formats money before any page read the settings.
+  static Future<void> restoreMoneyFormat() async {
+    final prefs = await SharedPreferences.getInstance();
+    final json = prefs.getString(_prefsKey);
+    if (json == null) return;
+    try {
+      MoneyFormat.current = MoneyFormat.fromMap(
+        Map<String, dynamic>.from(jsonDecode(json) as Map),
+      );
+    } catch (_) {
+      // Unreadable settings keep the default format.
+    }
+  }
+
+  static const String _prefsKey = 'receipt_settings';
 }
 
 class ReceiptSettingsNotifier extends StateNotifier<ReceiptSettings> {
@@ -68,6 +95,13 @@ class ReceiptSettingsNotifier extends StateNotifier<ReceiptSettings> {
   }
 
   final Ref _ref;
+
+  @override
+  set state(ReceiptSettings value) {
+    super.state = value;
+    // Keep the synchronous accessor in step for non-widget code.
+    MoneyFormat.current = value.money;
+  }
 
   Future<void> _loadSettings() async {
     final prefs = await SharedPreferences.getInstance();
@@ -94,4 +128,10 @@ class ReceiptSettingsNotifier extends StateNotifier<ReceiptSettings> {
 final receiptSettingsProvider =
     StateNotifierProvider<ReceiptSettingsNotifier, ReceiptSettings>((ref) {
   return ReceiptSettingsNotifier(ref);
+});
+
+/// The shop's money format; rebuilds when the owner (or a sync) changes
+/// the currency.
+final moneyFormatProvider = Provider<MoneyFormat>((ref) {
+  return ref.watch(receiptSettingsProvider.select((s) => s.money));
 });
