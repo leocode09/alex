@@ -17,18 +17,12 @@ import '../../../providers/sale_provider.dart';
 import '../../../helpers/pin_protection.dart';
 import '../../../services/cloud/cloud_history_service.dart';
 import '../../../services/data_sync_triggers.dart';
-import '../../../services/lan_sync_service.dart';
 import '../../../services/pin_service.dart';
+import '../../../services/report_metrics.dart';
+import '../../../providers/receipt_provider.dart';
+import '../../../utils/money_format.dart';
 import '../../../services/retention/local_retention_service.dart';
 import '../sales/receipt_preview_page.dart';
-
-enum SyncActionTimeRange {
-  today,
-  thisWeek,
-  thisMonth,
-  thisYear,
-  allTime,
-}
 
 enum _StockState { all, low, outOfStock }
 
@@ -41,22 +35,15 @@ class ReportsPage extends ConsumerStatefulWidget {
 
 class _ReportsPageState extends ConsumerState<ReportsPage>
     with TickerProviderStateMixin {
-  static const String _allDevicesFilter = '__all_devices__';
   static const int _tabSales = 0;
   static const int _tabInvoices = 1;
   static const int _tabInventory = 2;
   static const int _tabStaff = 3;
-  static const int _tabSync = 4;
   late TabController _tabController;
   late AnimationController _chartController;
   late Animation<double> _chartAnimation;
-  final LanSyncService _lanSyncService = LanSyncService();
   String _selectedPeriod = 'Today';
   DateTimeRange? _customDateTimeRange;
-  String _selectedSyncDeviceFilter = _allDevicesFilter;
-  SyncActionTimeRange _selectedSyncTimeRange = SyncActionTimeRange.today;
-  final NumberFormat _currencyFormat =
-      NumberFormat.currency(symbol: '\$', decimalDigits: 2);
   final NumberFormat _countFormat = NumberFormat.decimalPattern();
   final Uuid _uuid = const Uuid();
 
@@ -82,7 +69,7 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
   @override
   void initState() {
     super.initState();
-    _tabController = TabController(length: 5, vsync: this);
+    _tabController = TabController(length: 4, vsync: this);
     _tabController.addListener(_handleTabChanged);
     _checkCloudHistory();
     _chartController = AnimationController(
@@ -93,7 +80,6 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
       parent: _chartController,
       curve: Curves.easeOutCubic,
     );
-    _lanSyncService.initialize();
   }
 
   @override
@@ -134,6 +120,14 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
       byId.putIfAbsent(s.id, () => s);
     }
     return byId.values.toList();
+  }
+
+  /// True for a sale that came only from the cloud archive (not on this
+  /// device), which must not be edited from here.
+  bool _isArchivedOnly(Sale sale) {
+    if (!_cloudHistorySales.any((s) => s.id == sale.id)) return false;
+    final local = ref.read(salesProvider).asData?.value ?? const <Sale>[];
+    return !local.any((s) => s.id == sale.id);
   }
 
   /// Kick off a cloud fetch when the selected period reaches earlier than the
@@ -220,6 +214,7 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
 
   @override
   Widget build(BuildContext context) {
+    ref.watch(moneyFormatProvider);
     return Scaffold(
       appBar: AppBar(
         title: _isSearching
@@ -245,7 +240,6 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
             Tab(text: 'Invoices'),
             Tab(text: 'Inventory'),
             Tab(text: 'Staff'),
-            Tab(text: 'Sync'),
           ],
         ),
         actions: [
@@ -294,7 +288,6 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
                 _buildInvoicesTab(),
                 _buildInventoryTab(),
                 _buildStaffTab(),
-                _buildSyncTab(),
               ],
             ),
           ),
@@ -323,8 +316,6 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
         return 'Search inventory, categories, variances';
       case _tabStaff:
         return 'Search employees';
-      case _tabSync:
-        return 'Search sync actions, devices';
       default:
         return 'Search...';
     }
@@ -336,6 +327,8 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
     final expensesAsync = ref.watch(expensesProvider);
 
     return salesAsync.when(
+      skipLoadingOnReload: true,
+      skipLoadingOnRefresh: true,
       data: (allSales) {
         final products = productsAsync.maybeWhen(
           data: (items) => items,
@@ -352,13 +345,19 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
             _filterSalesByQueryAndChips(periodSales, products);
         final periodExpenses = _filterExpensesByRange(allExpenses, range);
         final filteredExpenses = _filterExpensesByQuery(periodExpenses);
-        final metrics = _calculateSalesMetrics(filteredSales, products);
+        final itemFilter = _categoryItemFilter(products);
+        final metrics = ReportMetrics.sales(
+          filteredSales,
+          products: products,
+          itemFilter: itemFilter,
+        );
         final totalExpenses = filteredExpenses.fold<double>(
             0.0, (sum, expense) => sum + expense.amount);
         final incomeMinusExpenses = metrics.recordedSales - totalExpenses;
         final balance = metrics.grossProfit - totalExpenses;
         final chartSpots = _buildRevenueSeries(filteredSales, range);
-        final productStats = _buildProductStats(filteredSales);
+        final productStats =
+            ReportMetrics.productStats(filteredSales, itemFilter: itemFilter);
         final productSummaryEntries = productStats.entries.toList()
           ..sort((a, b) => b.value.revenue.compareTo(a.value.revenue));
         final topByUnits = productStats.entries.toList()
@@ -370,68 +369,70 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
         final hasSales = filteredSales.isNotEmpty;
         final hasCostData = metrics.costedItems > 0;
         final hasMissingCost = metrics.missingCostItems > 0;
-        final isCostLoading = productsAsync.isLoading;
+        final isCostLoading = !productsAsync.hasValue;
         final hasCostError = productsAsync.hasError;
-        final isExpenseLoading = expensesAsync.isLoading;
+        final isExpenseLoading = !expensesAsync.hasValue;
         final hasExpenseError = expensesAsync.hasError;
 
         String costSubtitle = '';
         Color? costSubtitleColor;
         if (hasCostError) {
           costSubtitle = 'Cost data unavailable';
-          costSubtitleColor = Colors.red;
+          costSubtitleColor = context.appExtras.danger;
         } else if (isCostLoading && !hasCostData) {
           costSubtitle = 'Cost data loading';
-          costSubtitleColor = Colors.orange[700];
+          costSubtitleColor = context.appExtras.warning;
         } else if (hasMissingCost) {
           costSubtitle =
               'Missing cost: ${_formatCount(metrics.missingCostItems)} items';
-          costSubtitleColor = Colors.orange[700];
+          costSubtitleColor = context.appExtras.warning;
         }
 
         String profitSubtitle = '';
         Color? profitSubtitleColor;
         if (hasCostError) {
           profitSubtitle = 'Cost data unavailable';
-          profitSubtitleColor = Colors.red;
+          profitSubtitleColor = context.appExtras.danger;
         } else if (isCostLoading && !hasCostData) {
           profitSubtitle = 'Cost data loading';
-          profitSubtitleColor = Colors.orange[700];
+          profitSubtitleColor = context.appExtras.warning;
         } else if (hasMissingCost) {
           profitSubtitle = 'Partial cost';
-          profitSubtitleColor = Colors.orange[700];
+        } else if (metrics.estimatedCostItems > 0) {
+          profitSubtitle = 'Some costs estimated';
+          profitSubtitleColor = context.appExtras.warning;
         }
 
         String expenseSubtitle = '';
         Color? expenseSubtitleColor;
         if (hasExpenseError) {
           expenseSubtitle = 'Expense data unavailable';
-          expenseSubtitleColor = Colors.red;
+          expenseSubtitleColor = context.appExtras.danger;
         } else if (isExpenseLoading && filteredExpenses.isEmpty) {
           expenseSubtitle = 'Expense data loading';
-          expenseSubtitleColor = Colors.orange[700];
+          expenseSubtitleColor = context.appExtras.warning;
         } else if (filteredExpenses.isNotEmpty) {
           expenseSubtitle = '${_formatCount(filteredExpenses.length)} entries';
-          expenseSubtitleColor = Colors.grey[600];
+          expenseSubtitleColor = context.appExtras.muted;
         }
 
         String balanceSubtitle = '';
         Color? balanceSubtitleColor;
         if (hasCostError) {
           balanceSubtitle = 'Cost data unavailable';
-          balanceSubtitleColor = Colors.red;
+          balanceSubtitleColor = context.appExtras.danger;
         } else if (isCostLoading && !hasCostData) {
           balanceSubtitle = 'Cost data loading';
-          balanceSubtitleColor = Colors.orange[700];
+          balanceSubtitleColor = context.appExtras.warning;
         } else if (hasMissingCost) {
           balanceSubtitle = 'Partial cost';
-          balanceSubtitleColor = Colors.orange[700];
+          balanceSubtitleColor = context.appExtras.warning;
         } else if (hasExpenseError) {
           balanceSubtitle = 'Expense data unavailable';
-          balanceSubtitleColor = Colors.red;
+          balanceSubtitleColor = context.appExtras.danger;
         } else {
           balanceSubtitle = 'Profit - Expenses';
-          balanceSubtitleColor = Colors.grey[600];
+          balanceSubtitleColor = context.appExtras.muted;
         }
 
         if (hasSales && _chartController.status == AnimationStatus.dismissed) {
@@ -452,7 +453,7 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
                   'Income',
                   _formatCurrency(metrics.recordedSales),
                   'Gross sales',
-                  subtitleColor: Colors.grey[600],
+                  subtitleColor: context.appExtras.muted,
                 ),
                 _SummaryData('Orders', _formatCount(metrics.orders), ''),
                 _SummaryData(
@@ -461,7 +462,7 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
                   totalProductsSold > 0
                       ? '${_formatCount(totalProductsSold)} products'
                       : '',
-                  subtitleColor: Colors.grey[600],
+                  subtitleColor: context.appExtras.muted,
                 ),
               ]),
               const SizedBox(height: 12),
@@ -521,7 +522,7 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
                   'Expense Entries',
                   _formatCount(filteredExpenses.length),
                   _periodLabel(_selectedPeriod),
-                  subtitleColor: Colors.grey[600],
+                  subtitleColor: context.appExtras.muted,
                 ),
               ]),
               const SizedBox(height: 10),
@@ -529,7 +530,7 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
                 'Formula: Income - Cost = Profit, Profit - Expenses = Balance',
                 style: TextStyle(
                   fontSize: 12,
-                  color: Colors.grey[700],
+                  color: context.appExtras.muted,
                   fontWeight: FontWeight.w500,
                 ),
               ),
@@ -630,7 +631,7 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
                 const SizedBox(height: 6),
                 Text(
                   '${_formatCount(totalProductsSold)} products | ${_formatCount(metrics.itemsSold)} units',
-                  style: TextStyle(color: Colors.grey[600], fontSize: 12),
+                  style: TextStyle(color: context.appExtras.muted, fontSize: 12),
                 ),
                 const SizedBox(height: 16),
                 if (productSummaryEntries.isEmpty)
@@ -638,7 +639,7 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
                 else
                   ...productSummaryEntries.map((entry) {
                     return _buildListRow(
-                      entry.key,
+                      entry.value.name,
                       _formatCurrency(entry.value.revenue),
                       '${_formatCount(entry.value.units)} units',
                     );
@@ -653,7 +654,7 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
                 else
                   ...topByUnits.map((entry) {
                     return _buildListRow(
-                      entry.key,
+                      entry.value.name,
                       _formatCount(entry.value.units),
                       'Revenue: ${_formatCurrency(entry.value.revenue)}',
                     );
@@ -834,7 +835,10 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
         );
         if (!allowed || !mounted) return;
         await Navigator.of(context).push(MaterialPageRoute(
-          builder: (_) => ReceiptPreviewPage(sale: sale),
+          builder: (_) => ReceiptPreviewPage(
+            sale: sale,
+            readOnly: _isArchivedOnly(sale),
+          ),
         ));
       },
     );
@@ -845,27 +849,21 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
     final varianceMovementsAsync = ref.watch(inventoryVariancesProvider);
 
     return productsAsync.when(
+      skipLoadingOnReload: true,
+      skipLoadingOnRefresh: true,
       data: (allProducts) {
         final products = _filterProductsByQueryAndChips(allProducts);
         final totalProducts = products.length;
         final totalUnits = products.fold<int>(0, (sum, p) => sum + p.stock);
         final lowStockItems =
             products.where((p) => StockLevels.isLow(p.stock)).toList();
-        final outOfStockItems = products.where((p) => p.stock == 0).toList();
-        final retailValue =
-            products.fold<double>(0.0, (sum, p) => sum + (p.price * p.stock));
-        double costValue = 0.0;
-        int costedUnits = 0;
-        int missingCostUnits = 0;
-        for (var product in products) {
-          if (product.costPrice != null) {
-            costValue += product.costPrice! * product.stock;
-            costedUnits += product.stock;
-          } else if (product.stock > 0) {
-            missingCostUnits += product.stock;
-          }
-        }
-        final hasCostData = costedUnits > 0;
+        final outOfStockItems =
+            products.where((p) => StockLevels.isOut(p.stock)).toList();
+        final value = ReportMetrics.stockValue(products);
+        final retailValue = value.retail;
+        final costValue = value.cost;
+        final missingCostUnits = value.missingCostUnits;
+        final hasCostData = value.costedUnits > 0;
 
         // Calculate stock distribution by category
         final categoryStock = <String, int>{};
@@ -879,14 +877,11 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
             categoryStock.values.fold<int>(0, (sum, val) => sum + val);
         final categoryEntries = categoryStock.entries.toList()
           ..sort((a, b) => b.value.compareTo(a.value));
+        // One hue at stepped strengths instead of a rainbow.
+        final primary = Theme.of(context).colorScheme.primary;
         final palette = [
-          Theme.of(context).colorScheme.primary,
-          Colors.blue.shade300,
-          Colors.orange.shade300,
-          Colors.green.shade300,
-          Colors.purple.shade300,
-          Colors.teal.shade300,
-          Colors.grey.shade400,
+          for (final a in const [1.0, 0.8, 0.62, 0.46, 0.34, 0.24, 0.16])
+            primary.withValues(alpha: a),
         ];
         final sections = <PieChartSectionData>[];
         for (var i = 0; i < categoryEntries.length; i++) {
@@ -901,7 +896,9 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
               title: '${percentage.toStringAsFixed(0)}%',
               radius: 50,
               titleStyle: TextStyle(
-                color: i == 0 ? Colors.white : Colors.black,
+                color: i < 2
+                    ? Theme.of(context).colorScheme.onPrimary
+                    : Theme.of(context).colorScheme.onSurface,
                 fontSize: 12,
               ),
             ),
@@ -909,7 +906,8 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
         }
 
         final topValueProducts = [...products]
-          ..sort((a, b) => (b.price * b.stock).compareTo(a.price * a.stock));
+          ..sort((a, b) => (ReportMetrics.unitRetail(b) * b.stock)
+              .compareTo(ReportMetrics.unitRetail(a) * a.stock));
         final range = _getPeriodRange(_selectedPeriod);
         final allPeriodVariances = varianceMovementsAsync.maybeWhen(
           data: (movements) => movements.where((movement) {
@@ -957,7 +955,7 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
                       ? 'Missing cost: ${_formatCount(missingCostUnits)} units'
                       : '',
                   subtitleColor:
-                      missingCostUnits > 0 ? Colors.orange[700] : null,
+                      missingCostUnits > 0 ? context.appExtras.warning : null,
                 ),
               ]),
               const SizedBox(height: 12),
@@ -966,7 +964,7 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
                   'Variances',
                   _formatCount(varianceStats.totalLogs),
                   _periodLabel(_selectedPeriod),
-                  subtitleColor: Colors.grey[600],
+                  subtitleColor: context.appExtras.muted,
                 ),
                 _SummaryData(
                   'Variance Net',
@@ -974,13 +972,13 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
                   'In: +${_formatCount(varianceStats.unitsAdded)} | Out: -${_formatCount(varianceStats.unitsRemoved)}',
                   subtitleColor: varianceStats.netUnits < 0
                       ? Colors.red[700]
-                      : Colors.grey[600],
+                      : context.appExtras.muted,
                 ),
                 _SummaryData(
                   'Variance Cost',
                   _formatCurrency(varianceStats.costImpact),
                   'Retail: ${_formatCurrency(varianceStats.retailImpact)}',
-                  subtitleColor: Colors.grey[600],
+                  subtitleColor: context.appExtras.muted,
                 ),
               ]),
               const SizedBox(height: 32),
@@ -1088,6 +1086,8 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
     final salesAsync = ref.watch(salesProvider);
 
     return salesAsync.when(
+      skipLoadingOnReload: true,
+      skipLoadingOnRefresh: true,
       data: (allSales) {
         final range = _getPeriodRange(_selectedPeriod);
         _maybeLoadCloudHistory(range, allSales);
@@ -1174,90 +1174,6 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
       },
       loading: () => const Center(child: CircularProgressIndicator()),
       error: (err, stack) => Center(child: Text('Error: $err')),
-    );
-  }
-
-  Widget _buildSyncTab() {
-    return AnimatedBuilder(
-      animation: _lanSyncService,
-      builder: (context, _) {
-        final extras = context.appExtras;
-        final allActions = _lanSyncService.actions.reversed.toList();
-        final filteredActions = _filterSyncActions(allActions);
-
-        return SingleChildScrollView(
-          padding: const EdgeInsets.all(16),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                'Sync Actions',
-                style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                'Shared LAN activity. Use the filter strip to narrow by device or period.',
-                style: TextStyle(color: Colors.grey[600], fontSize: 12),
-              ),
-              const SizedBox(height: 10),
-              Text(
-                '${filteredActions.length} action(s)',
-                style: TextStyle(
-                  color: Colors.grey[700],
-                  fontSize: 12,
-                ),
-              ),
-              const SizedBox(height: 10),
-              if (filteredActions.isEmpty)
-                Container(
-                  width: double.infinity,
-                  padding: const EdgeInsets.all(AppTokens.space2),
-                  decoration: BoxDecoration(
-                    color: extras.panel,
-                    borderRadius: BorderRadius.circular(AppTokens.radiusM),
-                    border:
-                        Border.all(color: extras.border, width: AppTokens.border),
-                  ),
-                  child: Text(
-                    'No sync actions match the selected filters.',
-                    style: TextStyle(color: Colors.grey[600]),
-                  ),
-                )
-              else
-                ...filteredActions.take(200).map(
-                      (action) => Container(
-                        margin: const EdgeInsets.only(bottom: 10),
-                        padding: const EdgeInsets.all(AppTokens.space2),
-                        decoration: BoxDecoration(
-                          color: extras.panel,
-                          borderRadius: BorderRadius.circular(AppTokens.radiusM),
-                          border: Border.all(
-                              color: extras.border, width: AppTokens.border),
-                        ),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              action.message,
-                              style:
-                                  const TextStyle(fontWeight: FontWeight.w500),
-                            ),
-                            const SizedBox(height: 4),
-                            Text(
-                              '${action.deviceName} | ${_formatSyncActionTimestamp(action.timestamp)}',
-                              style: TextStyle(
-                                color: Colors.grey[600],
-                                fontSize: 12,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-            ],
-          ),
-        );
-      },
     );
   }
 
@@ -1452,6 +1368,16 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
     return false;
   }
 
+  /// With a category chip on, only that category's lines count toward
+  /// units, net sales, cost and top products.
+  bool Function(SaleItem)? _categoryItemFilter(List<Product> products) {
+    final category = _salesCategoryFilter;
+    if (category == null) return null;
+    final byId = {for (final p in products) p.id: p};
+    return (item) =>
+        (byId[item.productId]?.category ?? 'Uncategorized') == category;
+  }
+
   List<Sale> _filterSalesByQueryAndChips(
       List<Sale> sales, List<Product> products) {
     final productById = {for (final p in products) p.id: p};
@@ -1542,19 +1468,6 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
     }).toList();
   }
 
-  List<LanSyncAction> _filterSyncActions(List<LanSyncAction> actions) {
-    return actions.where((action) {
-      if (_selectedSyncDeviceFilter != _allDevicesFilter &&
-          action.deviceId != _selectedSyncDeviceFilter) {
-        return false;
-      }
-      if (!_matchesSyncTimeRange(action.timestamp, _selectedSyncTimeRange)) {
-        return false;
-      }
-      return _matchesQuery([action.message, action.deviceName]);
-    }).toList();
-  }
-
   bool get _hasActiveSalesFilter =>
       _salesPaymentFilter != null || _salesCategoryFilter != null;
 
@@ -1563,10 +1476,6 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
       _invStockState != _StockState.all ||
       _invVarianceReasonFilter != null;
 
-  bool get _hasActiveSyncFilter =>
-      _selectedSyncDeviceFilter != _allDevicesFilter ||
-      _selectedSyncTimeRange != SyncActionTimeRange.today;
-
   bool _hasActiveFilter(int tabIndex) {
     switch (tabIndex) {
       case _tabSales:
@@ -1574,8 +1483,6 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
         return _hasActiveSalesFilter;
       case _tabInventory:
         return _hasActiveInventoryFilter;
-      case _tabSync:
-        return _hasActiveSyncFilter;
       default:
         return false;
     }
@@ -1654,8 +1561,6 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
         return _buildInventoryFilterChips();
       case _tabStaff:
         return const <Widget>[];
-      case _tabSync:
-        return _buildSyncFilterChips();
       default:
         return const <Widget>[];
     }
@@ -1759,47 +1664,6 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
     return chips;
   }
 
-  List<Widget> _buildSyncFilterChips() {
-    final actions = _lanSyncService.actions.reversed.toList();
-    final deviceFilters = _buildSyncDeviceFilters(actions);
-    final selectedDeviceId = deviceFilters.any(
-      (filter) => filter.id == _selectedSyncDeviceFilter,
-    )
-        ? _selectedSyncDeviceFilter
-        : _allDevicesFilter;
-
-    final deviceOptions = deviceFilters
-        .where((f) => f.id != _allDevicesFilter)
-        .map((f) => f.id)
-        .toList();
-    final labels = {
-      for (final f in deviceFilters) f.id: f.label,
-    };
-
-    return [
-      _buildFilterMenuChip<String>(
-        label: 'Device',
-        value: selectedDeviceId == _allDevicesFilter ? null : selectedDeviceId,
-        options: deviceOptions,
-        displayLabel: (id) => labels[id] ?? id,
-        onSelected: (v) => setState(
-            () => _selectedSyncDeviceFilter = v ?? _allDevicesFilter),
-      ),
-      _buildFilterMenuChip<SyncActionTimeRange>(
-        label: 'Period',
-        value: _selectedSyncTimeRange == SyncActionTimeRange.today
-            ? null
-            : _selectedSyncTimeRange,
-        options: SyncActionTimeRange.values
-            .where((v) => v != SyncActionTimeRange.today)
-            .toList(),
-        displayLabel: _syncTimeRangeLabel,
-        onSelected: (v) => setState(() =>
-            _selectedSyncTimeRange = v ?? SyncActionTimeRange.today),
-      ),
-    ];
-  }
-
   Widget _buildFilterMenuChip<T>({
     required String label,
     required T? value,
@@ -1887,10 +1751,6 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
           _invStockState = _StockState.all;
           _invVarianceReasonFilter = null;
           break;
-        case _tabSync:
-          _selectedSyncDeviceFilter = _allDevicesFilter;
-          _selectedSyncTimeRange = SyncActionTimeRange.today;
-          break;
       }
     });
   }
@@ -1956,72 +1816,6 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
     }
   }
 
-  List<_SyncDeviceFilter> _buildSyncDeviceFilters(List<LanSyncAction> actions) {
-    final map = <String, String>{};
-    for (final action in actions) {
-      if (action.deviceId.trim().isEmpty) {
-        continue;
-      }
-      map[action.deviceId] = action.deviceName;
-    }
-
-    return [
-      const _SyncDeviceFilter(id: _allDevicesFilter, label: 'All devices'),
-      ...map.entries
-          .map(
-            (entry) => _SyncDeviceFilter(
-              id: entry.key,
-              label: entry.value,
-            ),
-          )
-          .toList()
-        ..sort((a, b) => a.label.compareTo(b.label)),
-    ];
-  }
-
-  bool _matchesSyncTimeRange(DateTime timestamp, SyncActionTimeRange range) {
-    if (range == SyncActionTimeRange.allTime) {
-      return true;
-    }
-    final now = DateTime.now();
-    switch (range) {
-      case SyncActionTimeRange.today:
-        return timestamp.year == now.year &&
-            timestamp.month == now.month &&
-            timestamp.day == now.day;
-      case SyncActionTimeRange.thisWeek:
-        final today = DateTime(now.year, now.month, now.day);
-        final weekStart = today.subtract(Duration(days: now.weekday - 1));
-        final weekEnd = weekStart.add(const Duration(days: 7));
-        return !timestamp.isBefore(weekStart) && timestamp.isBefore(weekEnd);
-      case SyncActionTimeRange.thisMonth:
-        return timestamp.year == now.year && timestamp.month == now.month;
-      case SyncActionTimeRange.thisYear:
-        return timestamp.year == now.year;
-      case SyncActionTimeRange.allTime:
-        return true;
-    }
-  }
-
-  String _syncTimeRangeLabel(SyncActionTimeRange range) {
-    switch (range) {
-      case SyncActionTimeRange.today:
-        return 'Today';
-      case SyncActionTimeRange.thisWeek:
-        return 'This week';
-      case SyncActionTimeRange.thisMonth:
-        return 'This month';
-      case SyncActionTimeRange.thisYear:
-        return 'This year';
-      case SyncActionTimeRange.allTime:
-        return 'All time';
-    }
-  }
-
-  String _formatSyncActionTimestamp(DateTime timestamp) {
-    return DateFormat('MMM d, yyyy h:mm a').format(timestamp);
-  }
-
   String _formatVarianceReason(String reason) {
     if (!InventoryMovement.isVarianceReason(reason)) {
       return reason;
@@ -2054,91 +1848,9 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
     }
   }
 
-  double _saleCalculatedTotal(Sale sale) {
-    return sale.items.fold<double>(0.0, (sum, item) => sum + item.subtotal);
-  }
-
-  _SalesMetrics _calculateSalesMetrics(
-      List<Sale> sales, List<Product> products) {
-    final productById = {for (final product in products) product.id: product};
-    double recordedSales = 0.0;
-    double discounts = 0.0;
-    double netSales = 0.0;
-    double cogs = 0.0;
-    int itemsSold = 0;
-    int missingCostItems = 0;
-    int costedItems = 0;
-    final paymentBreakdown = <String, _PaymentMetrics>{};
-
-    for (final sale in sales) {
-      recordedSales += sale.total;
-      final saleNet = _saleCalculatedTotal(sale);
-      netSales += saleNet;
-
-      final method =
-          sale.paymentMethod.isNotEmpty ? sale.paymentMethod : 'Unknown';
-      final existing = paymentBreakdown[method];
-      if (existing == null) {
-        paymentBreakdown[method] = _PaymentMetrics(total: sale.total, count: 1);
-      } else {
-        paymentBreakdown[method] = _PaymentMetrics(
-          total: existing.total + sale.total,
-          count: existing.count + 1,
-        );
-      }
-
-      for (final item in sale.items) {
-        final baseUnits = item.baseUnitsSold;
-        final itemDiscount = (item.discount ?? 0) * item.quantity;
-        discounts += itemDiscount;
-        itemsSold += baseUnits;
-
-        final product = productById[item.productId];
-        final costPrice = product?.costPrice;
-        if (costPrice != null) {
-          cogs += costPrice * baseUnits;
-          costedItems += baseUnits;
-        } else {
-          missingCostItems += baseUnits;
-        }
-      }
-    }
-
-    final orders = sales.length;
-    final avgOrder = orders > 0 ? netSales / orders : 0.0;
-    final adjustments = recordedSales - netSales;
-    final grossProfit = netSales - cogs;
-    final grossMargin = netSales > 0 ? grossProfit / netSales : 0.0;
-
-    return _SalesMetrics(
-      recordedSales: recordedSales,
-      discounts: discounts,
-      netSales: netSales,
-      adjustments: adjustments,
-      orders: orders,
-      itemsSold: itemsSold,
-      avgOrder: avgOrder,
-      cogs: cogs,
-      grossProfit: grossProfit,
-      grossMargin: grossMargin,
-      missingCostItems: missingCostItems,
-      costedItems: costedItems,
-      paymentBreakdown: paymentBreakdown,
-    );
-  }
-
-  Map<String, _ProductPerformance> _buildProductStats(List<Sale> sales) {
-    final stats = <String, _ProductPerformance>{};
-    for (final sale in sales) {
-      for (final item in sale.items) {
-        final entry =
-            stats.putIfAbsent(item.productName, () => _ProductPerformance());
-        entry.units += item.baseUnitsSold;
-        entry.revenue += item.subtotal;
-      }
-    }
-    return stats;
-  }
+  /// Σ line subtotals of a sale (net sales, before credit).
+  double _saleCalculatedTotal(Sale sale) =>
+      sale.items.fold<double>(0.0, (sum, item) => sum + item.subtotal);
 
   Future<void> _showAddExpenseDialog() async {
     final titleController = TextEditingController();
@@ -2329,7 +2041,7 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
                     padding: const EdgeInsets.only(top: 2),
                     child: Text(
                       expense.note!,
-                      style: TextStyle(color: Colors.grey[500], fontSize: 12),
+                      style: TextStyle(color: context.appExtras.muted, fontSize: 12),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                     ),
@@ -2337,7 +2049,7 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
                 const SizedBox(height: 2),
                 Text(
                   DateFormat('MMM d, y | h:mm a').format(expense.createdAt),
-                  style: TextStyle(color: Colors.grey[500], fontSize: 11),
+                  style: TextStyle(color: context.appExtras.muted, fontSize: 11),
                 ),
               ],
             ),
@@ -2440,9 +2152,7 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
     );
   }
 
-  String _formatCurrency(double value) {
-    return _currencyFormat.format(value);
-  }
+  String _formatCurrency(double value) => formatMoney(value, grouped: true);
 
   String _formatSignedCurrency(double value) {
     final sign = value >= 0 ? '+' : '-';
@@ -2467,65 +2177,11 @@ class _SummaryData {
   _SummaryData(this.title, this.value, this.subtitle, {this.subtitleColor});
 }
 
-class _SyncDeviceFilter {
-  final String id;
-  final String label;
-
-  const _SyncDeviceFilter({
-    required this.id,
-    required this.label,
-  });
-}
-
 class _MenuResult<T> {
   final T? value;
   const _MenuResult._(this.value);
   factory _MenuResult.value(T v) => _MenuResult<T>._(v);
   factory _MenuResult.clear() => _MenuResult<T>._(null);
-}
-
-class _SalesMetrics {
-  final double recordedSales;
-  final double discounts;
-  final double netSales;
-  final double adjustments;
-  final int orders;
-  final int itemsSold;
-  final double avgOrder;
-  final double cogs;
-  final double grossProfit;
-  final double grossMargin;
-  final int missingCostItems;
-  final int costedItems;
-  final Map<String, _PaymentMetrics> paymentBreakdown;
-
-  _SalesMetrics({
-    required this.recordedSales,
-    required this.discounts,
-    required this.netSales,
-    required this.adjustments,
-    required this.orders,
-    required this.itemsSold,
-    required this.avgOrder,
-    required this.cogs,
-    required this.grossProfit,
-    required this.grossMargin,
-    required this.missingCostItems,
-    required this.costedItems,
-    required this.paymentBreakdown,
-  });
-}
-
-class _PaymentMetrics {
-  final double total;
-  final int count;
-
-  _PaymentMetrics({required this.total, required this.count});
-}
-
-class _ProductPerformance {
-  int units = 0;
-  double revenue = 0.0;
 }
 
 class _EmployeePerformance {

@@ -23,7 +23,16 @@ import 'receipts_page.dart'; // For PrinterDialog
 class ReceiptPreviewPage extends ConsumerStatefulWidget {
   final Sale sale;
 
-  const ReceiptPreviewPage({super.key, required this.sale});
+  /// For sales loaded only from the cloud archive: view and reprint, but
+  /// no edit, delete or item changes (those would move stock for a sale
+  /// this device does not hold).
+  final bool readOnly;
+
+  const ReceiptPreviewPage({
+    super.key,
+    required this.sale,
+    this.readOnly = false,
+  });
 
   @override
   ConsumerState<ReceiptPreviewPage> createState() => _ReceiptPreviewPageState();
@@ -48,16 +57,18 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
         title: const Text('Receipt',
             style: TextStyle(fontWeight: FontWeight.w600)),
         actions: [
-          IconButton(
-            icon: const Icon(Icons.delete_outline, color: Colors.red),
-            tooltip: 'Delete Receipt',
-            onPressed: () => _deleteReceipt(context),
-          ),
-          IconButton(
-            icon: const Icon(Icons.edit),
-            tooltip: 'Edit Sale Details',
-            onPressed: () => _showEditSaleDialog(context),
-          ),
+          if (!widget.readOnly) ...[
+            IconButton(
+              icon: const Icon(Icons.delete_outline, color: Colors.red),
+              tooltip: 'Delete Receipt',
+              onPressed: () => _deleteReceipt(context),
+            ),
+            IconButton(
+              icon: const Icon(Icons.edit),
+              tooltip: 'Edit Sale Details',
+              onPressed: () => _showEditSaleDialog(context),
+            ),
+          ],
           IconButton(
             icon: const Icon(Icons.store),
             tooltip: 'Shop Settings',
@@ -167,6 +178,7 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
                           final item = entry.value;
                           return _buildItemRow(context, index, item);
                         }),
+                        if (!widget.readOnly)
                         Padding(
                           padding: const EdgeInsets.only(top: 6, bottom: 2),
                           child: OutlinedButton.icon(
@@ -434,7 +446,7 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
     final numberedName = '$lineNumber ${item.productName}';
 
     return InkWell(
-      onTap: () => _editItem(context, index, item),
+      onTap: widget.readOnly ? null : () => _editItem(context, index, item),
       child: Padding(
         padding: const EdgeInsets.symmetric(vertical: 3),
         child: Row(
@@ -518,6 +530,7 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
                 ],
               ),
             ),
+            if (!widget.readOnly)
             SizedBox(
               width: 24,
               child: IconButton(
