@@ -100,6 +100,30 @@ void main() {
     expect(labels(tester), ['Sales', 'Inventory', 'Reports']);
   });
 
+  testWidgets('drops the bar when only one tab is left', (tester) async {
+    // Inventory and More hidden by preferences, Reports off by policy:
+    // only Sales remains, and a one-item NavigationBar would assert.
+    await loadPin(hidden: {
+      'settings': true,
+      for (final key in [
+        'addProduct',
+        'editProduct',
+        'deleteProduct',
+        'viewProductDetails',
+        'scanBarcode',
+        'adjustStock',
+      ])
+        key: true,
+    });
+    const policy = LicensePolicy(shopFlags: {FeatureKey.reports: false});
+    for (final size in const [Size(390, 844), Size(1280, 900)]) {
+      await pump(tester, size: size, policy: policy);
+      expect(tester.takeException(), isNull);
+      expect(find.byType(NavigationBar), findsNothing);
+      expect(find.byType(NavigationRail), findsNothing);
+    }
+  });
+
   testWidgets('highlights the tab of the current route', (tester) async {
     await pump(tester, tab: ShellTab.inventory);
     final bar = tester.widget<NavigationBar>(find.byType(NavigationBar));

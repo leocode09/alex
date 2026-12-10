@@ -11,7 +11,7 @@ class AppTokens {
   static const Color paper = Color(0xFFFFFFFF);
   static const Color paperAlt = Color(0xFFF3F3F3);
   static const Color line = Color(0xFFD2D2D2);
-  static const Color lineStrong = Color(0xFF969696);
+  static const Color lineStrong = Color(0xFF8A8A8A);
   static const Color mutedText = Color(0xFF4F4F4F);
 
   /// Brand orange. Used as the primary colour in dark mode and for

@@ -70,7 +70,7 @@ void main() {
         // Input outlines need 3:1 against the field (WCAG 1.4.11).
         expect(
           _contrast(extras.borderStrong, extras.panel),
-          greaterThanOrEqualTo(2.9),
+          greaterThanOrEqualTo(3.0),
         );
         // Hairlines must differ from the surfaces they separate.
         expect(extras.border, isNot(extras.panel));

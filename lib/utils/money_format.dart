@@ -6,7 +6,8 @@ import 'package:flutter/foundation.dart';
 /// Stored with the receipt settings (the synced shop settings `receipt`
 /// map, keys [symbolKey] and [decimalsKey]) so every device of a shop
 /// shows the same currency. The default reproduces the app's historical
-/// output (`$12.50`), so nothing changes until the owner picks a currency.
+/// output (`$12.50`, `$-3.00`), so nothing changes until the owner picks
+/// a currency.
 ///
 /// Widgets read it through `moneyFormatProvider`; code without a
 /// `WidgetRef` (printing, exports) uses [MoneyFormat.current], which the
@@ -58,29 +59,41 @@ class MoneyFormat {
         decimalsKey: decimalDigits,
       };
 
-  /// `$12.50`, `-$3.00`, `RWF 1,500` (with [grouped]).
+  /// `$12.50`, `$-3.00`, `RWF 1,500` (with [grouped]).
   ///
   /// A one-character symbol is written against the number; a code such as
-  /// `RWF` gets a space. [grouped] adds thousands separators.
+  /// `RWF` gets a space. [grouped] adds thousands separators. The minus
+  /// sign follows the symbol, as the hardcoded `'\$${x.toStringAsFixed(2)}'`
+  /// this replaces always printed it; an amount that rounds to zero has no
+  /// sign (`$0.00`, not `$-0.00`).
   String format(num value, {bool grouped = false}) {
-    final negative = value < 0;
     final digits = _digits(value.abs(), grouped: grouped);
-    return '${negative ? '-' : ''}${_withSymbol(digits)}';
+    final negative = value < 0 && double.parse(digits.replaceAll(',', '')) != 0;
+    return _withSymbol('${negative ? '-' : ''}$digits');
   }
 
+  static const _units = [(1e3, 'K'), (1e6, 'M'), (1e9, 'B')];
+
   /// Short form for tight spaces: `$950.00`, `$12.5K`, `$3.2M`.
-  /// Values under a thousand use [format].
+  /// Values under a thousand use [format]. A value that rounds up to the
+  /// next unit moves to the next suffix (`$1M`, not `$1000K`).
   String compact(num value) {
     final magnitude = value.abs();
     if (magnitude < 1000) return format(value);
-    final (scaled, suffix) = magnitude >= 1e9
-        ? (magnitude / 1e9, 'B')
+    var unit = magnitude >= 1e9
+        ? 2
         : magnitude >= 1e6
-            ? (magnitude / 1e6, 'M')
-            : (magnitude / 1e3, 'K');
-    var text = scaled.toStringAsFixed(scaled >= 100 ? 0 : 1);
+            ? 1
+            : 0;
+    String text;
+    while (true) {
+      final scaled = magnitude / _units[unit].$1;
+      text = scaled.toStringAsFixed(scaled >= 100 ? 0 : 1);
+      if (double.parse(text) < 1000 || unit == _units.length - 1) break;
+      unit++;
+    }
     if (text.endsWith('.0')) text = text.substring(0, text.length - 2);
-    return '${value < 0 ? '-' : ''}${_withSymbol('$text$suffix')}';
+    return _withSymbol('${value < 0 ? '-' : ''}$text${_units[unit].$2}');
   }
 
   /// The same format with a symbol a thermal printer can print: ESC/POS

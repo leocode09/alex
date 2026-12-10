@@ -98,7 +98,8 @@ class MainScaffold extends ConsumerWidget {
                   cloudSyncEnabled: cloudSyncEnabled,
                 ))
             .toList(growable: false);
-        if (items.isEmpty) {
+        // NavigationBar and NavigationRail need at least two destinations.
+        if (items.length < 2) {
           return Scaffold(body: child);
         }
         // Null when the current page's tab is hidden (e.g. More is hidden
