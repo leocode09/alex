@@ -140,6 +140,24 @@ class PrinterService {
     }
   }
 
+  /// Name of the printer this device last used, or null.
+  Future<String?> lastPrinterName() async {
+    final prefs = await SharedPreferences.getInstance();
+    if ((prefs.getString(_kLastPrinterId) ?? '').isEmpty) return null;
+    final name = prefs.getString(_kLastPrinterName) ?? '';
+    return name.isEmpty ? 'Bluetooth printer' : name;
+  }
+
+  /// Disconnects and forgets the remembered printer (auto-print stops).
+  Future<void> forgetPrinter() async {
+    await _connectionSub?.cancel();
+    _connectionSub = null;
+    await disconnect();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_kLastPrinterId);
+    await prefs.remove(_kLastPrinterName);
+  }
+
   Future<void> _rememberDevice(BluetoothDevice device) async {
     try {
       final prefs = await SharedPreferences.getInstance();

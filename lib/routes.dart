@@ -71,7 +71,7 @@ import 'ui/pages/lan/lan_manager_page.dart';
 import 'ui/pages/cloud/cloud_sync_page.dart';
 
 // Hardware
-import 'ui/pages/hardware/hardware_setup_page.dart';
+import 'ui/pages/hardware/printer_page.dart';
 
 // Share App (download QR)
 import 'ui/pages/share/share_app_page.dart';
@@ -442,7 +442,7 @@ final routerProvider = Provider<GoRouter>((ref) {
           _animatedRoute(
             path: '/hardware',
             name: 'hardware',
-            builder: (context, state) => const HardwareSetupPage(),
+            builder: (context, state) => const PrinterPage(),
           ),
 
           // Share App (QR code to download on another device)

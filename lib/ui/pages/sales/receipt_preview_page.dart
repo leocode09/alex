@@ -13,7 +13,6 @@ import '../../../providers/printer_provider.dart';
 import '../../../providers/sale_provider.dart';
 import '../../../providers/inventory_movement_provider.dart';
 import '../../../providers/product_provider.dart';
-import '../../../providers/account_provider.dart';
 import '../../../helpers/license_gate.dart';
 import '../../../helpers/pin_protection.dart';
 import '../../../models/license_policy.dart';
@@ -23,7 +22,7 @@ import '../../../services/receipt_print_service.dart';
 import '../../../services/data_sync_triggers.dart';
 import '../../../utils/money_format.dart';
 import '../../../services/bonus_engine.dart';
-import 'receipts_page.dart'; // For PrinterDialog
+import '../../widgets/printer_picker_dialog.dart';
 import 'widgets/customer_picker_sheet.dart';
 
 class ReceiptPreviewPage extends ConsumerStatefulWidget {
@@ -75,11 +74,6 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
               onPressed: () => _showEditSaleDialog(context),
             ),
           ],
-          IconButton(
-            icon: const Icon(Icons.store),
-            tooltip: 'Shop Settings',
-            onPressed: () => _showSettingsDialog(context, settings),
-          ),
           IconButton(
             icon: const Icon(Icons.print),
             tooltip: 'Print',
@@ -397,11 +391,6 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
             child: Row(
               mainAxisAlignment: MainAxisAlignment.spaceEvenly,
               children: [
-                _buildActionButton(
-                  icon: Icons.settings,
-                  label: 'Settings',
-                  onTap: () => _showSettingsDialog(context, settings),
-                ),
                 _buildActionButton(
                   icon: Icons.print,
                   label: 'Print',
@@ -1252,114 +1241,6 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
             ),
           ],
         ),
-      ),
-    );
-  }
-
-  Future<void> _showSettingsDialog(
-      BuildContext context, ReceiptSettings currentSettings) async {
-    final account = ref.read(currentAccountStateProvider);
-    if (account.isStaff) {
-      if (!context.mounted) {
-        return;
-      }
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text(
-            'Receipt settings are managed by your shop owner and sync to all team devices.',
-          ),
-        ),
-      );
-      return;
-    }
-
-    final allowed = await PinProtection.requirePinIfNeeded(
-      context,
-      isRequired: () => PinService().isPinRequired(PinKeys.receiptSettings),
-      title: 'Receipt Settings',
-      subtitle: 'Enter PIN to update receipt settings',
-    );
-    if (!allowed) {
-      return;
-    }
-    if (!mounted) {
-      return;
-    }
-
-    final shopNameController =
-        TextEditingController(text: currentSettings.shopName);
-    final address1Controller =
-        TextEditingController(text: currentSettings.addressLine1);
-    final address2Controller =
-        TextEditingController(text: currentSettings.addressLine2);
-    final phoneController = TextEditingController(text: currentSettings.phone);
-    final footerController =
-        TextEditingController(text: currentSettings.footerMessage);
-
-    showDialog(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Receipt Settings'),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(
-                controller: shopNameController,
-                decoration: const InputDecoration(labelText: 'Shop Name'),
-              ),
-              TextField(
-                controller: address1Controller,
-                decoration: const InputDecoration(labelText: 'Address Line 1'),
-              ),
-              TextField(
-                controller: address2Controller,
-                decoration: const InputDecoration(labelText: 'Address Line 2'),
-              ),
-              TextField(
-                controller: phoneController,
-                decoration: const InputDecoration(labelText: 'Phone'),
-              ),
-              TextField(
-                controller: footerController,
-                decoration: const InputDecoration(labelText: 'Footer Message'),
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Cancel'),
-          ),
-          ElevatedButton(
-            onPressed: () async {
-              final navigator = Navigator.of(context);
-              final messenger = ScaffoldMessenger.of(context);
-              final saved = await ref
-                  .read(receiptSettingsProvider.notifier)
-                  .updateSettings(
-                    currentSettings.copyWith(
-                      shopName: shopNameController.text,
-                      addressLine1: address1Controller.text,
-                      addressLine2: address2Controller.text,
-                      phone: phoneController.text,
-                      footerMessage: footerController.text,
-                    ),
-                  );
-              navigator.pop();
-              if (!saved) {
-                messenger.showSnackBar(const SnackBar(
-                  content: Text(
-                    'Only the shop owner can change the receipt header. '
-                    "It syncs to this phone from the owner's.",
-                  ),
-                ));
-              }
-            },
-            child: const Text('Save'),
-          ),
-        ],
       ),
     );
   }

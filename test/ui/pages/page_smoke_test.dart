@@ -10,7 +10,7 @@ import 'package:alex/ui/pages/auth/pin_setup_page.dart';
 import 'package:alex/ui/pages/categories/category_management_page.dart';
 import 'package:alex/ui/pages/customers/customers_page.dart';
 import 'package:alex/ui/pages/customers/customer_profile_page.dart';
-import 'package:alex/ui/pages/hardware/hardware_setup_page.dart';
+import 'package:alex/ui/pages/hardware/printer_page.dart';
 import 'package:alex/ui/pages/inventory/inventory_page.dart';
 import 'package:alex/ui/pages/products/product_catalog_page.dart';
 import 'package:alex/ui/pages/reports/reports_page.dart';
@@ -38,7 +38,7 @@ void main() {
     'Reports': () => const ReportsPage(),
     'Bonus rule': () => const BonusRulePage(),
     'Help center': () => const HelpCenterPage(),
-    'Hardware setup': () => const HardwareSetupPage(),
+    'Printer and receipt': () => const PrinterPage(),
     'PIN entry': () => const PinEntryPage(),
     'PIN setup': () => const PinSetupPage(),
     'PIN preferences': () => const PinPreferencesPage(),

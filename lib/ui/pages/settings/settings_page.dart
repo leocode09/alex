@@ -53,16 +53,16 @@ class SettingsPage extends ConsumerWidget {
               if (available('/hardware'))
                 _buildSettingTile(
                   context,
-                  'Hardware Setup',
-                  'Printers, scanners, and terminals',
-                  Icons.devices_outlined,
+                  'Printer and receipt',
+                  'Receipt printer, receipt header and currency',
+                  Icons.print_outlined,
                   onTap: () async {
                     if (await PinProtection.requirePinIfNeeded(
                       context,
                       isRequired: () =>
                           PinService().isPinRequired(PinKeys.hardwareSetup),
-                      title: 'Hardware Setup',
-                      subtitle: 'Enter PIN to configure hardware',
+                      title: 'Printer and receipt',
+                      subtitle: 'Enter PIN to open printer settings',
                     )) {
                       if (!context.mounted) {
                         return;
