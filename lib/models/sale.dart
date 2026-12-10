@@ -55,6 +55,31 @@ class Sale {
 
   static const Object _keep = Object();
 
+  /// This sale with its lines replaced (a receipt edit), keeping the money
+  /// consistent: applied credit is capped at the new subtotal, the total
+  /// is subtotal minus credit, a sale that was paid in full stays paid in
+  /// full, and a partly paid sale keeps what was paid (capped at the new
+  /// total). Cash change follows the new total.
+  Sale withEditedItems(List<SaleItem> newItems) {
+    final subtotal =
+        newItems.fold<double>(0.0, (sum, item) => sum + item.subtotal);
+    final credit = creditApplied > subtotal ? subtotal : creditApplied;
+    final newTotal = subtotal - credit;
+    final wasPaidInFull = isPaidInFull && paymentMethod != 'Pay Later';
+    final paid = wasPaidInFull
+        ? newTotal
+        : (amountPaid < newTotal ? amountPaid : newTotal);
+    final cash = paymentMethod == 'Cash' ? cashReceived : null;
+    return copyWith(
+      items: newItems,
+      total: newTotal,
+      creditApplied: credit,
+      amountPaid: paid,
+      cashReceived: cash,
+      change: cash != null && cash >= newTotal ? cash - newTotal : null,
+    );
+  }
+
   Sale copyWith({
     String? id,
     List<SaleItem>? items,

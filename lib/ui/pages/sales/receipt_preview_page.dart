@@ -1,7 +1,10 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:intl/intl.dart';
+import 'package:share_plus/share_plus.dart';
 import '../../../models/sale.dart';
 import '../../../models/product.dart';
 import '../../../providers/customer_provider.dart';
@@ -18,7 +21,10 @@ import '../../../services/bonus_rule_service.dart';
 import '../../../services/pin_service.dart';
 import '../../../services/receipt_print_service.dart';
 import '../../../services/data_sync_triggers.dart';
+import '../../../utils/money_format.dart';
+import '../../../services/bonus_engine.dart';
 import 'receipts_page.dart'; // For PrinterDialog
+import 'widgets/customer_picker_sheet.dart';
 
 class ReceiptPreviewPage extends ConsumerStatefulWidget {
   final Sale sale;
@@ -402,15 +408,9 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
                   onTap: () => _printReceipt(settings),
                 ),
                 _buildActionButton(
-                  icon: Icons.chat, // WhatsApp icon placeholder
-                  label: 'WhatsApp',
-                  onTap: () {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(
-                          content:
-                              Text('WhatsApp sharing not implemented yet')),
-                    );
-                  },
+                  icon: Icons.share_outlined,
+                  label: 'Share',
+                  onTap: () => _shareReceipt(settings),
                 ),
               ],
             ),
@@ -846,22 +846,8 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
   }
 
   Future<void> _updateSaleItems(List<SaleItem> updatedItems) async {
-    final newTotal = updatedItems.fold<double>(
-      0.0,
-      (sum, item) => sum + item.subtotal,
-    );
-    final cashReceived =
-        _sale.paymentMethod == 'Cash' ? _sale.cashReceived : null;
-    final change = cashReceived != null && cashReceived >= newTotal
-        ? cashReceived - newTotal
-        : null;
-
-    final updatedSale = _sale.copyWith(
-      items: updatedItems,
-      total: newTotal,
-      cashReceived: cashReceived,
-      change: change,
-    );
+    final updatedSale = _sale.withEditedItems(updatedItems);
+    final creditReturned = _sale.creditApplied - updatedSale.creditApplied;
 
     final productRepo = ref.read(productRepositoryProvider);
     final saleRepo = ref.read(saleRepositoryProvider);
@@ -894,6 +880,17 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
       final updated = await saleRepo.updateSale(updatedSale);
       if (!updated) {
         throw Exception('Failed to update receipt.');
+      }
+
+      // Credit the smaller receipt no longer uses goes back to the
+      // customer's balance.
+      final customerId = _sale.customerId;
+      if (creditReturned > 0.000001 && customerId != null) {
+        await BonusEngine().recordManualAdjustment(
+          customerId: customerId,
+          amount: creditReturned,
+          reason: 'Credit returned: receipt edited',
+        );
       }
 
       DataSyncTriggers.trigger(reason: 'receipt_items_updated');
@@ -941,6 +938,23 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
         const SnackBar(content: Text('Items updated successfully')),
       );
     }
+  }
+
+  /// Shares the receipt as plain text (WhatsApp, SMS, email…). Never
+  /// includes cost or profit.
+  Future<void> _shareReceipt(ReceiptSettings settings) async {
+    final text = receiptShareText(_sale, settings);
+    if (kIsWeb ||
+        defaultTargetPlatform == TargetPlatform.windows ||
+        defaultTargetPlatform == TargetPlatform.linux) {
+      await Clipboard.setData(ClipboardData(text: text));
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Receipt copied')),
+      );
+      return;
+    }
+    await Share.share(text, subject: 'Receipt from ${settings.shopName}');
   }
 
   Future<void> _deleteReceipt(BuildContext context) async {
@@ -1084,9 +1098,20 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
       return;
     }
 
-    final customerController =
-        TextEditingController(text: _sale.customerId ?? '');
+    // Moving a receipt that used credit or still has money due to another
+    // customer would leave their balances wrong, so it stays put.
+    final customerLocked =
+        _sale.creditApplied > 0 || _sale.amountDue > 0.000001;
+    String? customerId = _sale.customerId;
+    String? customerName = _sale.customerNameSnapshot;
     String paymentMethod = _sale.paymentMethod;
+    final methods = <String>{
+      'Cash',
+      'Card',
+      'Mobile Money',
+      'Other',
+      paymentMethod,
+    }.toList();
     DateTime selectedDate = _sale.createdAt;
     TimeOfDay selectedTime = TimeOfDay.fromDateTime(_sale.createdAt);
 
@@ -1099,16 +1124,48 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                TextField(
-                  controller: customerController,
-                  decoration: const InputDecoration(labelText: 'Customer Name'),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Customer'),
+                  subtitle: Text(customerLocked
+                      ? '${customerName ?? 'None'} (has credit or amount due)'
+                      : (customerName ?? 'None')),
+                  trailing: customerLocked
+                      ? null
+                      : Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (customerId != null)
+                              IconButton(
+                                tooltip: 'Clear customer',
+                                icon: const Icon(Icons.clear),
+                                onPressed: () => setState(() {
+                                  customerId = null;
+                                  customerName = null;
+                                }),
+                              ),
+                            const Icon(Icons.chevron_right),
+                          ],
+                        ),
+                  onTap: customerLocked
+                      ? null
+                      : () async {
+                          final picked =
+                              await showCustomerPickerSheet(context);
+                          if (picked != null) {
+                            setState(() {
+                              customerId = picked.id;
+                              customerName = picked.name;
+                            });
+                          }
+                        },
                 ),
                 const SizedBox(height: 16),
                 DropdownButtonFormField<String>(
                   value: paymentMethod,
                   decoration:
                       const InputDecoration(labelText: 'Payment Method'),
-                  items: ['Cash', 'Card', 'Mobile Money', 'Other']
+                  items: methods
                       .map((m) => DropdownMenuItem(value: m, child: Text(m)))
                       .toList(),
                   onChanged: (val) => setState(() => paymentMethod = val!),
@@ -1167,9 +1224,8 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
 
                 final updatedSale = _sale.copyWith(
                   paymentMethod: paymentMethod,
-                  customerId: customerController.text.isEmpty
-                      ? null
-                      : customerController.text,
+                  customerId: customerId,
+                  customerNameSnapshot: customerName,
                   cashReceived:
                       paymentMethod == 'Cash' ? _sale.cashReceived : null,
                   change: paymentMethod == 'Cash' ? _sale.change : null,
@@ -1762,4 +1818,46 @@ class _DashedDivider extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Plain-text receipt for sharing: header, numbered lines, totals and
+/// what is still due. No cost or profit.
+@visibleForTesting
+String receiptShareText(Sale sale, ReceiptSettings settings) {
+  final d = sale.createdAt.toLocal();
+  String two(int n) => n.toString().padLeft(2, '0');
+  final lines = <String>[
+    settings.shopName,
+    if (settings.addressLine1.isNotEmpty) settings.addressLine1,
+    if (settings.addressLine2.isNotEmpty) settings.addressLine2,
+    if (settings.phone.isNotEmpty) 'Tel: ${settings.phone}',
+    '',
+    'Receipt #${sale.id.length > 8 ? sale.id.substring(0, 8).toUpperCase() : sale.id.toUpperCase()}',
+    '${d.year}-${two(d.month)}-${two(d.day)} ${two(d.hour)}:${two(d.minute)}',
+    if ((sale.customerNameSnapshot ?? '').isNotEmpty)
+      'Customer: ${sale.customerNameSnapshot}',
+    '',
+  ];
+  for (var i = 0; i < sale.items.length; i++) {
+    final item = sale.items[i];
+    lines.add('${i + 1}. ${item.productName}  '
+        '${item.quantity} x ${formatMoney(item.price)} = '
+        '${formatMoney(item.subtotal)}');
+  }
+  lines.add('');
+  if (sale.creditApplied > 0) {
+    lines.add('Credit applied: -${formatMoney(sale.creditApplied)}');
+  }
+  lines.add('TOTAL: ${formatMoney(sale.total)}');
+  lines.add('Payment: ${sale.paymentMethod}');
+  if (sale.amountDue > 0.000001) {
+    lines.add('Paid: ${formatMoney(sale.amountPaid)}');
+    lines.add('Amount due: ${formatMoney(sale.amountDue)}');
+  }
+  if (settings.footerMessage.isNotEmpty) {
+    lines
+      ..add('')
+      ..add(settings.footerMessage);
+  }
+  return lines.join('\n');
 }

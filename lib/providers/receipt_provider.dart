@@ -20,9 +20,9 @@ class ReceiptSettings {
 
   ReceiptSettings({
     this.shopName = 'Alex Shop',
-    this.addressLine1 = 'Mbare musika',
-    this.addressLine2 = 'Harare',
-    this.phone = '0784712870',
+    this.addressLine1 = '',
+    this.addressLine2 = '',
+    this.phone = '',
     this.footerMessage = 'Thank You',
     this.money = MoneyFormat.defaults,
   });
@@ -59,9 +59,9 @@ class ReceiptSettings {
   factory ReceiptSettings.fromMap(Map<String, dynamic> map) {
     return ReceiptSettings(
       shopName: map['shopName'] ?? 'Alex Shop',
-      addressLine1: map['addressLine1'] ?? 'Mbare musika',
-      addressLine2: map['addressLine2'] ?? 'Harare',
-      phone: map['phone'] ?? '0784712870',
+      addressLine1: map['addressLine1'] ?? '',
+      addressLine2: map['addressLine2'] ?? '',
+      phone: map['phone'] ?? '',
       footerMessage: map['footerMessage'] ?? 'Thank You',
       money: MoneyFormat.fromMap(map),
     );

@@ -91,7 +91,7 @@ class BonusEngine {
         rule.bonusAmount > 0 &&
         rule.windowDays > 0) {
       final windowStart = now.subtract(Duration(days: rule.windowDays));
-      final allSales = await _saleRepo.getAllSales();
+      final allSales = await _saleRepo.getSalesByCustomer(customer.id);
       double spendInWindow = 0.0;
       for (final s in allSales) {
         if (s.customerId != customer.id) continue;

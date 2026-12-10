@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
+import '../../../providers/category_provider.dart';
 import '../../../providers/product_provider.dart';
 import '../../../providers/sale_provider.dart';
 import '../../../providers/inventory_movement_provider.dart';
@@ -115,9 +116,9 @@ class _SalesPageState extends ConsumerState<SalesPage>
         }
         _paymentMethod = editingReceipt.paymentMethod;
         _creditApplied = editingReceipt.creditApplied;
-        if (_creditApplied > 0) {
+        if (_effectiveCredit > 0) {
           _creditAppliedController.text =
-              _creditApplied.toStringAsFixed(2);
+              _effectiveCredit.toStringAsFixed(2);
         }
       });
       _saveCart();
@@ -180,7 +181,7 @@ class _SalesPageState extends ConsumerState<SalesPage>
   }
 
   double get _total {
-    final t = _subtotal - _creditApplied;
+    final t = _subtotal - _effectiveCredit;
     return t < 0 ? 0 : t;
   }
 
@@ -202,6 +203,31 @@ class _SalesPageState extends ConsumerState<SalesPage>
     if (_selectedCustomer == null) return 0.0;
     final bal = _selectedCustomer!.creditBalance;
     return bal < _subtotal ? bal : _subtotal;
+  }
+
+  /// Credit actually applied: what was asked for, capped by the
+  /// customer's balance and the current subtotal (the cart may have
+  /// shrunk since the amount was typed).
+  double get _effectiveCredit {
+    final max = _maxApplicableCredit;
+    if (_creditApplied <= 0) return 0.0;
+    return _creditApplied > max ? max : _creditApplied;
+  }
+
+  /// 'All' plus the shop's categories (from the Categories page and from
+  /// products). Falls back to 'All' when the selected one disappears.
+  List<String> _catalogCategories() {
+    final names = <String>{
+      ...?ref.watch(categoryNamesProvider).asData?.value,
+      ...?ref.watch(categoriesProvider).asData?.value,
+    }.toList()
+      ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+    if (_selectedCategory != 'All' && !names.contains(_selectedCategory)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) setState(() => _selectedCategory = 'All');
+      });
+    }
+    return ['All', ...names];
   }
 
   void _clampCreditApplied() {
@@ -590,8 +616,10 @@ class _SalesPageState extends ConsumerState<SalesPage>
     Sale sale,
     ScaffoldMessengerState scaffoldMessenger,
   ) async {
+    final printerService = ref.read(printerServiceProvider);
+    // No printer ever paired: nothing to print, and no error to show.
+    if (!await printerService.hasKnownPrinter()) return;
     try {
-      final printerService = ref.read(printerServiceProvider);
       final receiptSettings = ref.read(receiptSettingsProvider);
       final receiptPrintService = ReceiptPrintService();
       final nextPrintNumber =
@@ -620,7 +648,21 @@ class _SalesPageState extends ConsumerState<SalesPage>
     }
   }
 
-  void _processPayment(String method) async {
+  /// True while a checkout runs: a second tap on Pay must not book the
+  /// sale (and deduct stock) twice.
+  bool _checkoutInFlight = false;
+
+  Future<void> _processPayment(String method) async {
+    if (_checkoutInFlight || _cart.isEmpty) return;
+    _checkoutInFlight = true;
+    try {
+      await _runCheckout(method);
+    } finally {
+      _checkoutInFlight = false;
+    }
+  }
+
+  Future<void> _runCheckout(String method) async {
     if (_cart.isEmpty) return;
 
     final totalAmount = _total;
@@ -631,7 +673,7 @@ class _SalesPageState extends ConsumerState<SalesPage>
       return;
     }
 
-    if (_creditApplied > 0) {
+    if (_effectiveCredit > 0) {
       final allowed = await PinProtection.requirePinIfNeeded(
         context,
         isRequired: () => PinService().isPinRequired(PinKeys.applyDiscount),
@@ -786,7 +828,7 @@ class _SalesPageState extends ConsumerState<SalesPage>
                 _selectedCustomer?.name ?? editingReceipt.customerNameSnapshot,
             cashReceived: cashReceived,
             change: change,
-            creditApplied: _creditApplied,
+            creditApplied: _effectiveCredit,
             bonusEarned: editingReceipt.bonusEarned,
             customerTotalSpentAfter: editingReceipt.customerTotalSpentAfter,
             customerCreditBalanceAfter:
@@ -824,7 +866,7 @@ class _SalesPageState extends ConsumerState<SalesPage>
             customerNameSnapshot: _selectedCustomer?.name,
             cashReceived: cashReceived,
             change: change,
-            creditApplied: _creditApplied,
+            creditApplied: _effectiveCredit,
             amountPaid: paidNow,
             createdAt: DateTime.now(),
           );
@@ -838,12 +880,17 @@ class _SalesPageState extends ConsumerState<SalesPage>
           // selected customer, then stamp snapshots back on the sale row.
           if (_selectedCustomer != null) {
             try {
-              var customer = _selectedCustomer!;
-              if (_creditApplied > 0) {
+              // Re-read: the picked copy may be stale (a repayment or a
+              // synced change since it was chosen).
+              var customer = await ref
+                      .read(customerRepositoryProvider)
+                      .getCustomerById(_selectedCustomer!.id) ??
+                  _selectedCustomer!;
+              if (_effectiveCredit > 0) {
                 customer = customer.copyWith(
-                  creditBalance: customer.creditBalance - _creditApplied,
+                  creditBalance: customer.creditBalance - _effectiveCredit,
                   totalCreditRedeemed:
-                      customer.totalCreditRedeemed + _creditApplied,
+                      customer.totalCreditRedeemed + _effectiveCredit,
                   updatedAt: DateTime.now(),
                 );
                 await ref
@@ -1023,9 +1070,9 @@ class _SalesPageState extends ConsumerState<SalesPage>
                 child: Column(
                   children: [
                     _buildSummaryRow('Subtotal', _subtotal),
-                    if (_creditApplied > 0) ...[
+                    if (_effectiveCredit > 0) ...[
                       const SizedBox(height: 4),
-                      _buildSummaryRow('Credit applied', -_creditApplied),
+                      _buildSummaryRow('Credit applied', -_effectiveCredit),
                     ],
                     const Divider(height: 16),
                     Row(
@@ -1078,7 +1125,7 @@ class _SalesPageState extends ConsumerState<SalesPage>
                               setModalState(() {
                                 _creditApplied = _maxApplicableCredit;
                                 _creditAppliedController.text =
-                                    _creditApplied.toStringAsFixed(2);
+                                    _effectiveCredit.toStringAsFixed(2);
                               });
                             },
                             child: const Text('Max'),
@@ -1507,8 +1554,7 @@ class _SalesPageState extends ConsumerState<SalesPage>
                 child: ListView(
                   scrollDirection: Axis.horizontal,
                   padding: const EdgeInsets.symmetric(horizontal: 12),
-                  children: ['All', 'Beverages', 'Food', 'Snacks', 'Household']
-                      .map((category) {
+                  children: _catalogCategories().map((category) {
                     final isSelected = _selectedCategory == category;
                     return Padding(
                       padding: const EdgeInsets.only(right: 8),
@@ -1957,10 +2003,10 @@ class _SalesPageState extends ConsumerState<SalesPage>
                         child: Column(
                           children: [
                             _buildCartSummaryRow('Subtotal', _subtotal, false),
-                            if (_creditApplied > 0) ...[
+                            if (_effectiveCredit > 0) ...[
                               const SizedBox(height: 4),
                               _buildCartSummaryRow(
-                                  'Credit applied', -_creditApplied, false),
+                                  'Credit applied', -_effectiveCredit, false),
                             ],
                             const Divider(height: 12),
                             _buildCartSummaryRow('Total', _total, true),

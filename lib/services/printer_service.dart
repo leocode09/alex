@@ -22,6 +22,29 @@ class PrinterService {
   BluetoothCharacteristic? _writeCharacteristic;
   bool _useWriteWithoutResponse = false;
 
+  StreamSubscription<BluetoothConnectionState>? _connectionSub;
+
+  /// Print jobs run one at a time: back-to-back auto-prints, or an
+  /// auto-print plus a manual reprint, must not interleave BLE writes.
+  Future<void> _jobTail = Future<void>.value();
+
+  /// One shared reconnect for concurrent callers.
+  Future<void>? _readying;
+
+  Future<T> _enqueue<T>(Future<T> Function() job) {
+    final result = _jobTail.then((_) => job());
+    _jobTail = result.then<void>((_) {}, onError: (_) {});
+    return result;
+  }
+
+  /// Whether a printer was ever paired on this device (auto-print stays
+  /// silent in shops without one).
+  Future<bool> hasKnownPrinter() async {
+    if (_connectedDevice != null) return true;
+    final prefs = await SharedPreferences.getInstance();
+    return (prefs.getString(_kLastPrinterId) ?? '').isNotEmpty;
+  }
+
   BluetoothDevice? get connectedDevice => _connectedDevice;
   bool get isConnected =>
       _connectedDevice != null && _connectedDevice!.isConnected;
@@ -94,7 +117,8 @@ class PrinterService {
       await _rememberDevice(device);
 
       // Listen for disconnection
-      device.connectionState.listen((state) {
+      await _connectionSub?.cancel();
+      _connectionSub = device.connectionState.listen((state) {
         if (state == BluetoothConnectionState.disconnected) {
           _connectedDevice = null;
           _writeCharacteristic = null;
@@ -160,7 +184,10 @@ class PrinterService {
   /// before printing. Transparently reconnects to the current or last-used
   /// printer when the link has dropped — the common cause of "it stopped
   /// printing". Throws only when no printer has ever been connected.
-  Future<void> _ensureReady() async {
+  Future<void> _ensureReady() =>
+      _readying ??= _ensureReadyNow().whenComplete(() => _readying = null);
+
+  Future<void> _ensureReadyNow() async {
     final current = _connectedDevice;
     if (current != null &&
         current.isConnected &&
@@ -272,7 +299,14 @@ class PrinterService {
     Sale sale,
     ReceiptSettings settings, {
     int printNumber = 1,
-  }) async {
+  }) =>
+      _enqueue(() => _printReceiptNow(sale, settings, printNumber));
+
+  Future<void> _printReceiptNow(
+    Sale sale,
+    ReceiptSettings settings,
+    int printNumber,
+  ) async {
     await _ensureReady();
 
     final profile = await CapabilityProfile.load();
@@ -602,7 +636,9 @@ class PrinterService {
   }
 
   /// Test print function to verify printer connectivity
-  Future<void> testPrint() async {
+  Future<void> testPrint() => _enqueue(_testPrintNow);
+
+  Future<void> _testPrintNow() async {
     await _ensureReady();
 
     final profile = await CapabilityProfile.load();
