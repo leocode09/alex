@@ -182,4 +182,57 @@ class BonusEngine {
     await _customerRepo.updateCustomer(updated);
     return updated;
   }
+
+  /// Undoes a deleted sale's effect on its customer: the store credit it
+  /// used goes back, a bonus it granted is taken back (never below a zero
+  /// balance), and the purchase count and lifetime spend drop. One
+  /// ledger line (`reversal-<saleId>`, so a repeat is a no-op) records the
+  /// net credit change. Returns the updated customer, or null when the
+  /// sale had no customer on file.
+  Future<Customer?> reverseForSale(Sale sale) async {
+    final customerId = sale.customerId;
+    if (customerId == null) return null;
+    final customer = await _customerRepo.getCustomerById(customerId);
+    if (customer == null) return null;
+    final entries = await _creditRepo.entriesForCustomer(customerId);
+    final reversalId = 'reversal-${sale.id}';
+    if (entries.any((e) => e.id == reversalId)) return customer;
+
+    double bonus = 0.0;
+    for (final e in entries) {
+      if (e.id == 'bonus-${sale.id}') bonus += e.amount;
+    }
+    final credit = sale.creditApplied;
+    var balance = customer.creditBalance + credit;
+    final bonusTaken = bonus > balance ? balance : bonus;
+    balance -= bonusTaken;
+    final net = credit - bonusTaken;
+    final now = DateTime.now();
+
+    if (net.abs() > 0.000001) {
+      await _creditRepo.insertEntry(
+        CustomerCreditEntry(
+          id: reversalId,
+          customerId: customerId,
+          type: CustomerCreditEntryType.manualAdjustment,
+          amount: net,
+          saleId: sale.id,
+          reason: 'Receipt deleted',
+          createdAt: now,
+        ),
+      );
+    }
+    double atLeastZero(double v) => v < 0 ? 0 : v;
+    final updated = customer.copyWith(
+      creditBalance: balance,
+      totalCreditRedeemed: atLeastZero(customer.totalCreditRedeemed - credit),
+      totalBonusEarned: atLeastZero(customer.totalBonusEarned - bonusTaken),
+      totalPurchases:
+          customer.totalPurchases > 0 ? customer.totalPurchases - 1 : 0,
+      totalSpent: atLeastZero(customer.totalSpent - (sale.total + credit)),
+      updatedAt: now,
+    );
+    await _customerRepo.updateCustomer(updated);
+    return updated;
+  }
 }

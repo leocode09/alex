@@ -965,7 +965,9 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
       builder: (dialogContext) => AlertDialog(
         title: const Text('Delete Receipt'),
         content: const Text(
-          'Delete this receipt permanently? This action cannot be undone.',
+          'Delete this receipt? Its items go back into stock and any '
+          'store credit it used goes back to the customer. This cannot be '
+          'undone.',
         ),
         actions: [
           TextButton(
@@ -1024,6 +1026,13 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
       final deleted = await saleRepo.deleteSale(_sale.id);
       if (!deleted) {
         throw Exception('Failed to delete receipt.');
+      }
+      // Give back the credit it used, take back its bonus, and lower the
+      // customer's totals.
+      try {
+        await BonusEngine().reverseForSale(_sale);
+      } catch (e) {
+        debugPrint('Customer reversal after receipt delete failed: $e');
       }
 
       DataSyncTriggers.trigger(reason: 'receipt_deleted');
