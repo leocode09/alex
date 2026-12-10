@@ -43,13 +43,13 @@ class ProductDetailsPage extends ConsumerWidget {
               if (requirePin) {
                 final verified = await PinProtection.requirePin(context);
                 if (verified && context.mounted) {
-                  context.push('/product/edit/$productId');
+                  context.push('/products/edit/$productId');
                 }
               } else {
                 if (!context.mounted) {
                   return;
                 }
-                context.push('/product/edit/$productId');
+                context.push('/products/edit/$productId');
               }
             },
           ),

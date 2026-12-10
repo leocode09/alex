@@ -89,7 +89,7 @@ class _ProductCatalogPageState extends ConsumerState<ProductCatalogPage> {
           ),
           IconButton(
             icon: const Icon(Icons.add_box_outlined),
-            tooltip: 'Restock Inventory',
+            tooltip: 'Restock & Variance',
             onPressed: () async {
               final allowed = await PinProtection.requirePinIfNeeded(
                 context,

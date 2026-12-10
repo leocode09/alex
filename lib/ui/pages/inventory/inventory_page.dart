@@ -40,17 +40,12 @@ class InventoryPage extends ConsumerWidget {
     );
 
     return Scaffold(
+      // Not "Inventory": that is the catalog tab this page is opened from
+      // (which also carries the Daily Stock Sheet shortcut).
       appBar: AppBar(
-        title: const Text('Inventory',
+        title: const Text('Restock & Variance',
             style: TextStyle(fontWeight: FontWeight.w600)),
         centerTitle: false,
-        actions: [
-          IconButton(
-            tooltip: 'Daily Stock Sheet',
-            icon: const Icon(Icons.table_chart_outlined),
-            onPressed: () => context.push('/inventory/stock-sheet'),
-          ),
-        ],
       ),
       body: productsAsync.when(
         data: (products) => _buildContent(

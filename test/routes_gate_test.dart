@@ -71,6 +71,13 @@ const _allProducts = [
   'adjustStock',
 ];
 
+const _allReports = [
+  'reports',
+  'viewFinancialReports',
+  'viewInventoryReports',
+  'exportReports',
+];
+
 const _noPin = PinState(loaded: true);
 final _ownPin = PinState(loaded: true, isPinSet: true, preferences: _prefs());
 final _ownPinNoLogin = PinState(
@@ -171,7 +178,7 @@ void main() {
     _Case('blocked stays', _s(_owner, _ownPin, blocked: true),
         '/license-locked', null),
     _Case('unblocked leaves license-locked',
-        _s(_owner, _ownPin, unlocked: true), '/license-locked', '/sales'),
+        _s(_owner, _ownPin, unlocked: true), '/license-locked', '/'),
 
     // --- Boot / splash (B2) -------------------------------------------------
     _Case(
@@ -190,13 +197,15 @@ void main() {
         _s(_owner, _ownPin, unlocked: true),
         '/splash?from=%2Fproducts',
         '/products'),
-    _Case('splash without target continues to welcome',
-        _s(_owner, _ownPin, unlocked: true), '/splash', '/'),
+    _Case('splash without target continues to the landing page',
+        _s(_owner, _ownPin, unlocked: true), '/splash', '/sales'),
+    _Case('splash without target asks for the PIN when locked',
+        _s(_owner, _ownPin), '/splash', '/pin-entry'),
     _Case(
         'splash ignores external targets',
         _s(_owner, _ownPin, unlocked: true),
         '/splash?from=%2F%2Fevil.com',
-        '/'),
+        '/sales'),
     _Case('splash -> login when signed out', _s(_signedOut, _noPin), '/splash',
         '/account-login'),
 
@@ -222,17 +231,17 @@ void main() {
     _Case('business pending stays', _s(_businessPending, _noPin),
         '/pending-approval', null),
     _Case('approved not stranded on login', _s(_owner, _ownPin),
-        '/account-login', '/sales'),
+        '/account-login', '/pin-entry'),
     _Case('approved not stranded on onboarding', _s(_owner, _ownPin),
-        '/onboarding/join-business', '/sales'),
-    _Case('approved not stranded on pending', _s(_owner, _ownPin),
-        '/pending-approval', '/sales'),
+        '/onboarding/join-business', '/pin-entry'),
+    _Case('approved not stranded on pending',
+        _s(_owner, _ownPin, unlocked: true), '/pending-approval', '/sales'),
     _Case('staff pending may view their pending request',
         _s(_staffPending, _noPin), '/pending-approval', null),
-    _Case('staff pending not stranded on onboarding',
-        _s(_staffPending, _noPin), '/onboarding', '/sales'),
+    _Case('staff pending not stranded on onboarding', _s(_staffPending, _noPin),
+        '/onboarding', '/sales'),
     _Case('firebase down not stranded on onboarding',
-        _s(_firebaseDown, _ownPin), '/onboarding', '/sales'),
+        _s(_firebaseDown, _ownPin), '/onboarding', '/pin-entry'),
 
     // --- Shop PIN -----------------------------------------------------------
     _Case('approved staff without PIN waits', _s(_staff, _noPin), '/sales',
@@ -244,7 +253,13 @@ void main() {
     _Case('approved staff stays on waiting', _s(_staff, _noPin),
         '/shop-pin-waiting', null),
     _Case('approved staff with shop PIN leaves waiting', _s(_staff, _shopPin),
-        '/shop-pin-waiting', '/'),
+        '/shop-pin-waiting', '/pin-entry'),
+    _Case(
+        'approved member without a role waits for the shop PIN',
+        _s(const AccountState(stage: AccountStage.approved, shopId: _shop),
+            _noPin),
+        '/',
+        '/shop-pin-waiting'),
     _Case('legacy imported PIN (no shop id) counts', _s(_staff, _legacyShopPin),
         '/', '/pin-entry'),
     _Case('staff waiting beats onboarding pages', _s(_staff, _noPin),
@@ -260,7 +275,7 @@ void main() {
     _Case('owner setup beats time lock', _s(_owner, _noPin, tampered: true),
         '/sales', '/pin-setup'),
     _Case('staff pending never waits for shop PIN', _s(_staffPending, _noPin),
-        '/shop-pin-waiting', '/'),
+        '/shop-pin-waiting', '/sales'),
 
     // --- PIN management rights ----------------------------------------------
     _Case('staff never creates a PIN', _s(_staff, _shopPin, unlocked: true),
@@ -270,7 +285,7 @@ void main() {
     _Case('staff never sees PIN preferences',
         _s(_staff, _shopPin, unlocked: true), '/pin-preferences', '/sales'),
     _Case('pending staff without PIN cannot create one',
-        _s(_staffPending, _noPin), '/pin-setup', '/'),
+        _s(_staffPending, _noPin), '/pin-setup', '/sales'),
     _Case('owner may change PIN', _s(_owner, _ownPin, unlocked: true),
         '/pin-setup?mode=change', null),
     _Case('owner may edit preferences', _s(_owner, _ownPin, unlocked: true),
@@ -295,12 +310,26 @@ void main() {
     // --- No PIN flows -------------------------------------------------------
     _Case('pending staff without PIN uses the POS', _s(_staffPending, _noPin),
         '/sales', null),
-    _Case('pending staff without PIN may see welcome',
-        _s(_staffPending, _noPin), '/', null),
+    _Case('root lands pending staff without PIN on the POS',
+        _s(_staffPending, _noPin), '/', '/sales'),
     _Case('pending staff without PIN: no PIN entry', _s(_staffPending, _noPin),
-        '/pin-entry', '/'),
-    _Case('local-only without PIN -> welcome first', _s(_firebaseDown, _noPin),
-        '/sales', '/'),
+        '/pin-entry', '/sales'),
+    _Case('local-only without PIN sets one up first', _s(_firebaseDown, _noPin),
+        '/sales', '/pin-setup'),
+    _Case('root sends local-only without PIN to setup',
+        _s(_firebaseDown, _noPin), '/', '/pin-setup'),
+    _Case(
+        'local-only staff without PIN (cannot get one) uses the POS',
+        _s(
+            const AccountState(
+              stage: AccountStage.approved,
+              firebaseUnavailable: true,
+              role: AccountRole.staff,
+              shopId: _shop,
+            ),
+            _noPin),
+        '/',
+        '/sales'),
     _Case('local-only without PIN may set up', _s(_firebaseDown, _noPin),
         '/pin-setup', null),
     _Case('pending staff with old local PIN must enter it',
@@ -313,13 +342,15 @@ void main() {
     _Case('PIN entry stays', _s(_owner, _ownPin), '/pin-entry', null),
     _Case('staff with shop PIN -> entry', _s(_staff, _shopPin), '/sales',
         '/pin-entry'),
-    _Case('PIN not required: welcome allowed', _s(_owner, _ownPinNoLogin), '/',
-        null),
+    _Case('PIN not required: root lands on the first page',
+        _s(_owner, _ownPinNoLogin), '/', '/sales'),
     _Case('PIN not required: app allowed', _s(_owner, _ownPinNoLogin),
         '/products', null),
+    _Case('PIN not required: nothing to enter', _s(_owner, _ownPinNoLogin),
+        '/pin-entry', '/sales'),
     _Case('PIN exists: first-run setup is over', _s(_owner, _ownPinNoLogin),
-        '/pin-setup', '/'),
-    _Case('unlocked leaves welcome', _s(_owner, _ownPin, unlocked: true), '/',
+        '/pin-setup', '/sales'),
+    _Case('unlocked leaves the root', _s(_owner, _ownPin, unlocked: true), '/',
         '/sales'),
     _Case('unlocked leaves PIN entry', _s(_owner, _ownPin, unlocked: true),
         '/pin-entry', '/sales'),
@@ -406,6 +437,46 @@ void main() {
             reports: false),
         '/',
         '/settings'),
+    _Case(
+        'hidden main tabs land on customers',
+        _s(
+            _owner,
+            PinState(
+              loaded: true,
+              isPinSet: true,
+              preferences: _prefs(hidden: {
+                for (final k in [
+                  ..._allSales,
+                  ..._allProducts,
+                  ..._allReports,
+                  'settings',
+                ])
+                  k: true,
+              }),
+            ),
+            unlocked: true),
+        '/',
+        '/customers'),
+    _Case(
+        'customer profile follows customer visibility',
+        _s(
+            _owner,
+            PinState(
+              loaded: true,
+              isPinSet: true,
+              preferences: _prefs(hidden: {
+                for (final k in [
+                  'viewCustomers',
+                  'addCustomer',
+                  'editCustomer',
+                  'deleteCustomer',
+                ])
+                  k: true,
+              }),
+            ),
+            unlocked: true),
+        '/customers/c1',
+        '/sales'),
     _Case('team page allowed', _s(_owner, _ownPin, unlocked: true), '/team',
         null),
     _Case('product deep link allowed', _s(_staff, _shopPin, unlocked: true),
@@ -438,14 +509,6 @@ void main() {
         'viewInventoryReports',
         'exportReports',
         'settings',
-        'viewStores',
-        'addStore',
-        'editStore',
-        'deleteStore',
-        'viewEmployees',
-        'addEmployee',
-        'editEmployee',
-        'deleteEmployee',
         'viewCustomers',
         'addCustomer',
         'editCustomer',
@@ -454,10 +517,7 @@ void main() {
         'addCategory',
         'editCategory',
         'deleteCategory',
-        'hardwareSetup',
         'dataSync',
-        'managePromotions',
-        'viewNotifications',
       ])
         k: true,
     };
@@ -493,7 +553,9 @@ void main() {
     // Owner's first launch after approval.
     expect(_settle(_s(_owner, _noPin), '/pending-approval'), '/pin-setup');
     // Local-only install, first launch.
-    expect(_settle(_s(_firebaseDown, _noPin), '/sales'), '/');
+    expect(_settle(_s(_firebaseDown, _noPin), '/sales'), '/pin-setup');
+    // Cold start without a login PIN goes straight to the app.
+    expect(_settle(_s(_owner, _ownPinNoLogin), '/'), '/sales');
     // License unblocked while on the lock page, PIN required.
     expect(_settle(_s(_owner, _ownPin), '/license-locked'), '/pin-entry');
   });
@@ -558,6 +620,9 @@ void main() {
       '/shop-pin-waiting',
       '/sales',
       '/products/p1',
+      '/inventory/stock-sheet',
+      '/categories',
+      '/customers/c1',
       '/reports',
       '/settings',
       '/lan',
@@ -581,6 +646,7 @@ void main() {
                   reports: !policyOff,
                   cloudSync: !policyOff,
                 );
+                expect(landingFor(s), isNot('/'), reason: '$s');
                 for (final location in locations) {
                   _settle(s, location);
                   checked++;
@@ -592,5 +658,66 @@ void main() {
       }
     }
     expect(checked, greaterThan(100000));
+  });
+
+  group('shell tab for each route', () {
+    const table = <String, ShellTab>{
+      '/sales': ShellTab.sales,
+      '/products': ShellTab.inventory,
+      '/products/add': ShellTab.inventory,
+      '/products/p1': ShellTab.inventory,
+      '/products/edit/p1': ShellTab.inventory,
+      '/categories': ShellTab.inventory,
+      '/inventory': ShellTab.inventory,
+      '/inventory/stock-sheet': ShellTab.inventory,
+      '/reports': ShellTab.reports,
+      '/settings': ShellTab.more,
+      '/settings/bonus-rule': ShellTab.more,
+      '/team': ShellTab.more,
+      '/lan': ShellTab.more,
+      '/cloud-sync': ShellTab.more,
+      '/customers': ShellTab.more,
+      '/customers/manage': ShellTab.more,
+      '/customers/c1': ShellTab.more,
+      '/hardware': ShellTab.more,
+      '/share-app': ShellTab.more,
+      '/help': ShellTab.more,
+      '/about': ShellTab.more,
+    };
+    for (final entry in table.entries) {
+      test(entry.key, () => expect(shellTabFor(entry.key), entry.value));
+    }
+    test('prefixes match whole segments only', () {
+      expect(shellTabFor('/salesman'), ShellTab.more);
+      expect(shellTabFor('/inventory-old'), ShellTab.more);
+    });
+  });
+
+  group('isRouteAvailable', () {
+    test('every tab is available by default', () {
+      for (final tab in ShellTab.values) {
+        expect(isRouteAvailable(tab.route, _noPin), isTrue, reason: tab.name);
+      }
+    });
+    test('policy disables reports and cloud sync', () {
+      expect(
+          isRouteAvailable('/reports', _noPin, reportsEnabled: false), isFalse);
+      expect(isRouteAvailable('/cloud-sync', _noPin, cloudSyncEnabled: false),
+          isFalse);
+      expect(isRouteAvailable('/sales', _noPin, reportsEnabled: false), isTrue);
+    });
+    test('preferences hide a tab only when all its features are hidden', () {
+      final someSales = PinState(
+        loaded: true,
+        preferences: _prefs(hidden: {'createSale': true}),
+      );
+      expect(isRouteAvailable('/sales', someSales), isTrue);
+      final noSales = PinState(
+        loaded: true,
+        preferences: _prefs(hidden: {for (final k in _allSales) k: true}),
+      );
+      expect(isRouteAvailable('/sales', noSales), isFalse);
+      expect(isRouteAvailable('/sales/anything', noSales), isFalse);
+    });
   });
 }

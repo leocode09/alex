@@ -40,27 +40,6 @@ class SettingsPage extends ConsumerWidget {
             padding: const EdgeInsets.all(16),
             children: [
               _buildSectionHeader(context, 'General'),
-              if (isVisible('viewStores'))
-                _buildSettingTile(
-                  context,
-                  'Store Profile',
-                  'Manage store details and branding',
-                  Icons.store_outlined,
-                  onTap: () async {
-                    if (await PinProtection.requirePinIfNeeded(
-                      context,
-                      isRequired: () =>
-                          PinService().isPinRequiredForViewStores(),
-                      title: 'Stores Access',
-                      subtitle: 'Enter PIN to view stores',
-                    )) {
-                      if (!context.mounted) {
-                        return;
-                      }
-                      context.push('/stores');
-                    }
-                  },
-                ),
               if (isVisible('hardwareSetup'))
                 _buildSettingTile(
                   context,
@@ -119,27 +98,6 @@ class SettingsPage extends ConsumerWidget {
                         return;
                       }
                       context.push('/cloud-sync');
-                    }
-                  },
-                ),
-              if (isVisible('managePromotions'))
-                _buildSettingTile(
-                  context,
-                  'Promotions',
-                  'Discounts and loyalty programs',
-                  Icons.local_offer_outlined,
-                  onTap: () async {
-                    if (await PinProtection.requirePinIfNeeded(
-                      context,
-                      isRequired: () =>
-                          PinService().isPinRequiredForManagePromotions(),
-                      title: 'Promotions',
-                      subtitle: 'Enter PIN to manage promotions',
-                    )) {
-                      if (!context.mounted) {
-                        return;
-                      }
-                      context.push('/promotions');
                     }
                   },
                 ),
@@ -231,27 +189,6 @@ class SettingsPage extends ConsumerWidget {
                     ? _PendingStaffBadge(shopId: account.shopId!)
                     : null,
               ),
-              if (isVisible('viewEmployees'))
-                _buildSettingTile(
-                  context,
-                  'Employees',
-                  'Manage staff and permissions',
-                  Icons.people_outline,
-                  onTap: () async {
-                    if (await PinProtection.requirePinIfNeeded(
-                      context,
-                      isRequired: () =>
-                          PinService().isPinRequiredForViewEmployees(),
-                      title: 'Employees',
-                      subtitle: 'Enter PIN to view employees',
-                    )) {
-                      if (!context.mounted) {
-                        return;
-                      }
-                      context.push('/employees');
-                    }
-                  },
-                ),
               if (account.isStaff ||
                   isVisible('settings') ||
                   isVisible('changePin'))
@@ -283,27 +220,6 @@ class SettingsPage extends ConsumerWidget {
                 Icons.brightness_6_outlined,
                 onTap: () => _showThemeOptions(context, ref, themeMode),
               ),
-              if (isVisible('viewNotifications'))
-                _buildSettingTile(
-                  context,
-                  'Notifications',
-                  'Manage alerts and sounds',
-                  Icons.notifications_outlined,
-                  onTap: () async {
-                    if (await PinProtection.requirePinIfNeeded(
-                      context,
-                      isRequired: () =>
-                          PinService().isPinRequiredForViewNotifications(),
-                      title: 'Notifications',
-                      subtitle: 'Enter PIN to view notifications',
-                    )) {
-                      if (!context.mounted) {
-                        return;
-                      }
-                      context.push('/notifications');
-                    }
-                  },
-                ),
               const SizedBox(height: 24),
               _buildSectionHeader(context, 'Support'),
               _buildSettingTile(

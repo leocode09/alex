@@ -12,7 +12,6 @@ import 'ui/widgets/main_scaffold.dart';
 
 // Auth
 import 'ui/pages/auth/clock_check_page.dart';
-import 'ui/pages/auth/login_page.dart';
 import 'ui/pages/auth/pin_setup_page.dart';
 import 'ui/pages/auth/pin_entry_page.dart';
 import 'ui/pages/auth/pin_preferences_page.dart';
@@ -66,14 +65,6 @@ import 'ui/pages/customers/customer_profile_page.dart';
 // Reports
 import 'ui/pages/reports/reports_page.dart';
 
-// Employees
-import 'ui/pages/employees/employee_list_page.dart';
-import 'ui/pages/employees/employee_profile_page.dart';
-
-// Stores
-import 'ui/pages/stores/stores_page.dart';
-import 'ui/pages/stores/store_details_page.dart';
-
 // Settings
 import 'ui/pages/settings/settings_page.dart';
 import 'ui/pages/settings/help_center_page.dart';
@@ -84,12 +75,6 @@ import 'ui/pages/cloud/cloud_sync_page.dart';
 
 // Hardware
 import 'ui/pages/hardware/hardware_setup_page.dart';
-
-// Promotions
-import 'ui/pages/promotions/promotions_page.dart';
-
-// Notifications
-import 'ui/pages/notifications/notifications_page.dart';
 
 // Share App (download QR)
 import 'ui/pages/share/share_app_page.dart';
@@ -117,34 +102,6 @@ GoRoute _animatedRoute({
               child: builder(context, state),
             ),
   );
-}
-
-// Helper to get current index based on location
-int _getCurrentIndex(String location) {
-  if (location.startsWith('/sales')) return 0;
-  if (location.startsWith('/products') || location.startsWith('/product')) {
-    return 1;
-  }
-  if (location.startsWith('/reports')) return 2;
-  if (location.startsWith('/settings') ||
-      location.startsWith('/lan') ||
-      location.startsWith('/cloud-sync') ||
-      location.startsWith('/inventory') ||
-      location.startsWith('/customers') ||
-      location.startsWith('/customer') ||
-      location.startsWith('/employees') ||
-      location.startsWith('/employee') ||
-      location.startsWith('/stores') ||
-      location.startsWith('/store') ||
-      location.startsWith('/hardware') ||
-      location.startsWith('/promotions') ||
-      location.startsWith('/notifications') ||
-      location.startsWith('/share-app') ||
-      location.startsWith('/help') ||
-      location.startsWith('/about')) {
-    return 3;
-  }
-  return 0;
 }
 
 /// The app router. Built once: every gate input is read synchronously at
@@ -282,16 +239,6 @@ final routerProvider = Provider<GoRouter>((ref) {
 
       // Admin shell (Shops + Devices tabs) + detail pages.
       _animatedRoute(
-        path: '/admin',
-        name: 'admin',
-        redirect: (context, state) => '/admin/shops',
-      ),
-      // Legacy dashboard link.
-      _animatedRoute(
-        path: '/admin/dashboard',
-        redirect: (context, state) => '/admin/shops',
-      ),
-      _animatedRoute(
         path: '/admin/shops',
         name: 'admin-shops',
         builder: (context, state) => AdminShellPage(
@@ -358,17 +305,19 @@ final routerProvider = Provider<GoRouter>((ref) {
           onSuccess: () async {
             ref.read(pinUnlockedProvider.notifier).state = true;
             if (context.mounted) {
-              context.go('/sales');
+              // The gate resolves the root to the first visible page.
+              context.go(GatePaths.root);
             }
           },
         ),
       ),
 
-      // Auth (no bottom bar)
+      // The root has no page: the gate always redirects it to the
+      // user's landing screen (see landingFor). This route only keeps the
+      // location matchable.
       _animatedRoute(
-        path: '/',
-        name: 'login',
-        builder: (context, state) => const LoginPage(),
+        path: GatePaths.root,
+        redirect: (context, state) => GatePaths.sales,
       ),
 
       // Main app with persistent bottom navigation
@@ -376,21 +325,11 @@ final routerProvider = Provider<GoRouter>((ref) {
         navigatorKey: _shellNavigatorKey,
         builder: (context, state, child) {
           return MainScaffold(
-            currentIndex: _getCurrentIndex(state.uri.path),
+            currentTab: shellTabFor(state.uri.path),
             child: child,
           );
         },
         routes: [
-          // Legacy Money / Dashboard routes → Sales
-          _animatedRoute(
-            path: '/money',
-            redirect: (context, state) => '/sales',
-          ),
-          _animatedRoute(
-            path: '/dashboard',
-            redirect: (context, state) => '/sales',
-          ),
-
           // Sales
           _animatedRoute(
             path: '/sales',
@@ -429,33 +368,6 @@ final routerProvider = Provider<GoRouter>((ref) {
                 },
               ),
             ],
-          ),
-
-          // Product routes (singular for compatibility)
-          // Note: Literal paths must come before parameterized paths
-          _animatedRoute(
-            path: '/product/add',
-            name: 'add-product-alt',
-            builder: (context, state) {
-              final initialName = state.uri.queryParameters['name'];
-              return AddEditProductPage(initialName: initialName);
-            },
-          ),
-          _animatedRoute(
-            path: '/product/edit/:id',
-            name: 'edit-product-alt',
-            builder: (context, state) {
-              final id = state.pathParameters['id']!;
-              return AddEditProductPage(productId: id);
-            },
-          ),
-          _animatedRoute(
-            path: '/product/:id',
-            name: 'product-details-alt',
-            builder: (context, state) {
-              final id = state.pathParameters['id']!;
-              return ProductDetailsPage(productId: id);
-            },
           ),
 
           // Reports
@@ -541,84 +453,11 @@ final routerProvider = Provider<GoRouter>((ref) {
               ),
             ],
           ),
-          _animatedRoute(
-            path: '/customer/:id',
-            name: 'customer-profile-alt',
-            builder: (context, state) {
-              final id = state.pathParameters['id']!;
-              return CustomerProfilePage(customerId: id);
-            },
-          ),
-
-          // Employees
-          _animatedRoute(
-            path: '/employees',
-            name: 'employees',
-            builder: (context, state) => const EmployeeListPage(),
-            routes: [
-              _animatedRoute(
-                path: ':id',
-                name: 'employee-profile',
-                builder: (context, state) {
-                  final id = state.pathParameters['id']!;
-                  return EmployeeProfilePage(employeeId: id);
-                },
-              ),
-            ],
-          ),
-          _animatedRoute(
-            path: '/employee/:id',
-            name: 'employee-profile-alt',
-            builder: (context, state) {
-              final id = state.pathParameters['id']!;
-              return EmployeeProfilePage(employeeId: id);
-            },
-          ),
-
-          // Stores
-          _animatedRoute(
-            path: '/stores',
-            name: 'stores',
-            builder: (context, state) => const StoresPage(),
-            routes: [
-              _animatedRoute(
-                path: ':id',
-                name: 'store-details',
-                builder: (context, state) {
-                  final id = state.pathParameters['id']!;
-                  return StoreDetailsPage(storeId: id);
-                },
-              ),
-            ],
-          ),
-          _animatedRoute(
-            path: '/store/:id',
-            name: 'store-details-alt',
-            builder: (context, state) {
-              final id = state.pathParameters['id']!;
-              return StoreDetailsPage(storeId: id);
-            },
-          ),
-
           // Hardware
           _animatedRoute(
             path: '/hardware',
             name: 'hardware',
             builder: (context, state) => const HardwareSetupPage(),
-          ),
-
-          // Promotions
-          _animatedRoute(
-            path: '/promotions',
-            name: 'promotions',
-            builder: (context, state) => const PromotionsPage(),
-          ),
-
-          // Notifications
-          _animatedRoute(
-            path: '/notifications',
-            name: 'notifications',
-            builder: (context, state) => const NotificationsPage(),
           ),
 
           // Share App (QR code to download on another device)

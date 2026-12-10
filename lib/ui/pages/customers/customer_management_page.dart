@@ -284,7 +284,7 @@ class _CustomerManagementPageState
       subtitle: 'Enter PIN to view customer details',
     );
     if (!allowed || !context.mounted) return;
-    context.push('/customer/${customer.id}');
+    context.push('/customers/${customer.id}');
   }
 
   Future<void> _showRepaymentDialog(
