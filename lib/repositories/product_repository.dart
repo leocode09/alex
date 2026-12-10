@@ -203,8 +203,12 @@ class ProductRepository {
     return success ? 1 : 0;
   }));
 
-  // Update product
-  Future<int> updateProduct(Product product) => _orZero(() => _locked(() async {
+  /// Saves an edited product. With [keepStock] the stock is the one
+  /// stored now (read inside the lock), not the form's possibly stale
+  /// copy, and no stock movement is logged. Package buckets are always
+  /// refitted so `looseStock + Σ packages = stock` holds.
+  Future<int> updateProduct(Product product, {bool keepStock = false}) =>
+      _orZero(() => _locked(() async {
     if (product.stock < 0) {
       return 0;
     }
@@ -216,7 +220,10 @@ class ProductRepository {
 
     final previous = products[index];
     final now = DateTime.now();
-    final updatedProduct = product.copyWith(updatedAt: now);
+    final updatedProduct = withStock(
+      product.copyWith(updatedAt: now),
+      keepStock ? previous.stock : product.stock,
+    );
 
     products[index] = updatedProduct;
     final success = await _saveProducts(products);
@@ -277,13 +284,14 @@ class ProductRepository {
     return removed;
   });
 
-  // Update stock
+  /// Sets the stock to [newStock]. The current stock is read inside the
+  /// write lock, so the logged change is anchored at the real value.
   Future<int> updateStock(
     String id,
     int newStock, {
     String reason = 'stock_set',
     String? note,
-  }) async {
+  }) => _locked(() async {
     if (newStock < 0) {
       return 0;
     }
@@ -309,7 +317,7 @@ class ProductRepository {
       debugPrint('Error updating stock for $id: $e');
       return 0;
     }
-  }
+  });
 
   // Apply multiple stock changes in one validated write.
   // Positive value increases stock, negative value decreases stock.
@@ -358,23 +366,11 @@ class ProductRepository {
         );
       }
 
-      var newLoose = existing.looseStock;
-      if (absorbInventoryDrift) {
-        if (existing.packages.isEmpty) {
-          newLoose = newStock;
-        } else {
-          final sumBefore =
-              existing.looseStock + baseUnitsInPackages(existing.packages);
-          final drift = newStock - sumBefore;
-          newLoose = (existing.looseStock + drift).clamp(0, 1 << 30);
-        }
-      }
-
-      updatedProducts[productId] = existing.copyWith(
-        stock: newStock,
-        looseStock: newLoose,
-        updatedAt: now,
-      );
+      // Refit the buckets: a decrease takes loose units first, then
+      // opens the smallest packages; an increase lands in loose units.
+      updatedProducts[productId] = absorbInventoryDrift
+          ? withStock(existing.copyWith(updatedAt: now), newStock)
+          : existing.copyWith(stock: newStock, updatedAt: now);
 
       if (recordMovement) {
         movements.add(
@@ -412,13 +408,15 @@ class ProductRepository {
     }
   });
 
+  /// Records a physical count. The expected stock is read inside the
+  /// write lock, so the variance is anchored at the real value.
   Future<void> recordProductVariance(
     String productId, {
     required int countedStock,
     String reasonCode = 'count',
     String? referenceId,
     String? note,
-  }) async {
+  }) => _locked(() async {
     if (countedStock < 0) {
       throw const StockOperationException('Counted stock cannot be negative.');
     }
@@ -470,7 +468,7 @@ class ProductRepository {
       note: varianceNote,
       recordMovement: true,
     );
-  }
+  });
 
   String _normalizeVarianceReason(String reasonCode) {
     var normalized = reasonCode.trim().toLowerCase();
@@ -558,15 +556,15 @@ class ProductRepository {
         remove(item);
       }
 
-      loose = loose.clamp(0, 1 << 30);
-      final sumBuckets = loose + baseUnitsInPackages(pkgs);
-      final drift = p.stock - sumBuckets;
-      loose = (loose + drift).clamp(0, 1 << 30);
-
-      byId[productId] = p.copyWith(
-        looseStock: loose,
-        packages: pkgs,
-        updatedAt: now,
+      // Singles sold beyond the loose units open packages (smallest
+      // first); the buckets always add up to the stock.
+      byId[productId] = withStock(
+        p.copyWith(
+          looseStock: loose < 0 ? 0 : loose,
+          packages: pkgs,
+          updatedAt: now,
+        ),
+        p.stock,
       );
       changed = true;
     }
@@ -582,6 +580,25 @@ class ProductRepository {
         'Failed to save package bucket reconciliation.',
       );
     }
+  });
+
+  /// Moves every product in category [from] to [to] (a category rename).
+  /// Returns how many products changed.
+  Future<int> renameCategory(String from, String to) => _locked(() async {
+    if (from == to) return 0;
+    final products = await getAllProducts();
+    final now = DateTime.now();
+    var changed = 0;
+    for (var i = 0; i < products.length; i++) {
+      if (products[i].category == from) {
+        products[i] = products[i].copyWith(category: to, updatedAt: now);
+        changed++;
+      }
+    }
+    if (changed > 0 && !await _saveProducts(products)) {
+      throw const StockOperationException('Failed to rename the category.');
+    }
+    return changed;
   });
 
   // Check if barcode exists (for validation)
