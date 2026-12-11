@@ -56,9 +56,8 @@ void main() {
         ),
       ),
     );
-    await tester.pump();
-    // The Sales tab overflows at this width (known, unrelated to invoices).
-    tester.takeException();
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
 
     await tester.tap(find.text('Invoices'));
     await tester.pumpAndSettle();

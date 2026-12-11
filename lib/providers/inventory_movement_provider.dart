@@ -1,7 +1,9 @@
+import 'package:flutter/material.dart' show DateTimeRange;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../models/inventory_movement.dart';
 import '../repositories/inventory_movement_repository.dart';
 import '../models/sync_data.dart';
+import '../services/report_query.dart';
 import 'sync_events_provider.dart';
 
 final inventoryMovementRepositoryProvider =
@@ -35,10 +37,25 @@ final _allVariancesProvider =
   return movements.where((m) => m.isVariance).toList();
 });
 
+/// The newest 200 variances, for recent-activity widgets. Reports use
+/// [inventoryVariancesInRangeProvider], which has no limit.
 final inventoryVariancesProvider =
     FutureProvider<List<InventoryMovement>>((ref) async {
   final variances = await ref.watch(_allVariancesProvider.future);
   return _take(variances, 200);
+});
+
+/// Every variance inside a half-open period (no count limit), flagged as
+/// truncated when the capped movement log no longer reaches the start of
+/// the period.
+final inventoryVariancesInRangeProvider = FutureProvider.autoDispose
+    .family<VariancesInRange, DateTimeRange>((ref, range) async {
+  final log = await ref.watch(inventoryMovementsProvider.future);
+  return VariancesInRange.from(
+    log,
+    range,
+    cap: InventoryMovementRepository.maxEntries,
+  );
 });
 
 final productInventoryVariancesProvider =
