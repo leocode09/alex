@@ -473,8 +473,10 @@ class SettingsPage extends ConsumerWidget {
     ).then((verified) async {
       if (!verified || !context.mounted) return;
       // Captured from the page: the dialogs below have their own contexts,
-      // which are gone by the time the wipe finishes.
-      final navigator = Navigator.of(context);
+      // which are gone by the time the wipe finishes. Dialogs live on the
+      // root navigator; Settings sits inside the shell navigator, so popping
+      // that one would remove the page and leave the spinner up.
+      final navigator = Navigator.of(context, rootNavigator: true);
       final messenger = ScaffoldMessenger.of(context);
       final router = GoRouter.of(context);
       final extras = context.appExtras;
@@ -482,7 +484,7 @@ class SettingsPage extends ConsumerWidget {
       // Upload what is pending first, so the dialog can say exactly what
       // would be lost.
       showDialog<void>(
-        context: context,
+        context: navigator.context,
         barrierDismissible: false,
         builder: (_) => const _BusyDialog(message: 'Checking the backup…'),
       );
