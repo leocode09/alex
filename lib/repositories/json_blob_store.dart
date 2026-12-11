@@ -20,6 +20,24 @@ class BlobReadException implements Exception {
   String toString() => 'Could not read stored "$key": $cause';
 }
 
+/// Thrown by a sync import whose merged records are in memory (every read
+/// already sees them) but could not be saved. [appliedIds] are the ids the
+/// import inserted or replaced: the caller still runs its follow-up steps
+/// for them (stock reconcile, baselines, payment repair), because a
+/// re-delivery merges against the in-memory list and reports nothing new.
+/// The import still fails, so sync cursors do not advance, and the store
+/// retries the save at its next write (a re-delivery that changes nothing
+/// retries it too, and fails again while storage refuses it).
+class SyncSaveException implements Exception {
+  const SyncSaveException(this.key, this.appliedIds);
+
+  final String key;
+  final List<String> appliedIds;
+
+  @override
+  String toString() => 'Could not save synced "$key"';
+}
+
 /// Runs a repository write, turning a read failure (stored list unreadable)
 /// into `false` so callers report the failure instead of saving over data.
 Future<bool> guardBlobWrite(
@@ -54,7 +72,8 @@ int compareNames(String a, String b) {
 ///    latest cache snapshot, so disk can never end up older than memory
 ///    because two encodes finished out of order. A failed persist keeps the
 ///    cache (newer writes are not dropped) and is retried by the next write.
-///  - Large lists are encoded/decoded off the UI isolate (`encodeJson` /
+///  - Large lists are encoded/decoded off the UI isolate
+///    (`encodeJsonList`, which also runs the per-item encode there, and
 ///    `decodeJson`).
 ///  - A malformed record is skipped instead of failing the whole read; an
 ///    unreadable root throws [BlobReadException] and leaves the stored data
@@ -143,7 +162,9 @@ class JsonBlobStore<T> {
 
   /// Atomically applies [change] to a copy of the items. When it returns
   /// true the copy (re-sorted) becomes the new contents and is persisted.
-  /// Resolves to false only when the persist failed; throws
+  /// Resolves to false only when the persist failed (also when [change]
+  /// changes nothing but an earlier save is still unsaved and fails again,
+  /// so a caller never takes unsaved data for saved); throws
   /// [BlobReadException] (without writing anything) when the current
   /// contents cannot be read.
   Future<bool> mutate(bool Function(List<T> items) change) async {
@@ -152,7 +173,7 @@ class JsonBlobStore<T> {
     }
     // Copied after the await: another mutation may have run meanwhile.
     final working = List<T>.of(_cache!);
-    if (!change(working)) return true;
+    if (!change(working)) return persistPending();
     _setCache(working);
     return _persist();
   }
@@ -182,6 +203,11 @@ class JsonBlobStore<T> {
     _persistTail = next;
     return next;
   }
+
+  /// Saves the contents again when an earlier save failed (or is still
+  /// queued). Resolves to whether the current contents are on disk.
+  Future<bool> persistPending() =>
+      _dirty ? _persist() : Future<bool>.value(true);
 
   /// Completes once every persist queued so far has finished.
   Future<void> flush() => _persistTail;
@@ -326,9 +352,7 @@ class JsonBlobStore<T> {
       if (snapshot == null) return true; // Cleared meanwhile.
       _dirty = false;
       try {
-        final encoded = await encodeJson(
-          [for (final item in snapshot) _encode(item)],
-        );
+        final encoded = await encodeJsonList(snapshot, _encode);
         if (await _storage.saveData(key, encoded)) return true;
         _log('persist was refused');
       } catch (e) {
@@ -494,8 +518,9 @@ class BlobCollection<T> {
 
   /// Sync import: upserts [incoming] by id (newest [versionOf] wins, append-
   /// only ledgers never replace), never resurrecting tombstoned ids. Atomic
-  /// against local edits. Returns the ids inserted or replaced; throws when
-  /// the merged list could not be saved, so callers keep their cursor.
+  /// against local edits. Returns the ids inserted or replaced; throws
+  /// [SyncSaveException] (carrying those ids) when the merged list could not
+  /// be saved, so callers keep their cursor.
   Future<List<String>> upsertFromSync(List<T> incoming) async {
     if (incoming.isEmpty) return const <String>[];
     final dead = (await tombstones.readAll()).toSet();
@@ -516,9 +541,7 @@ class BlobCollection<T> {
       applied = outcome.applied.map(idOf).toList();
       return true;
     });
-    if (!saved) {
-      throw StateError('Failed to save synced records in ${store.key}.');
-    }
+    if (!saved) throw SyncSaveException(store.key, applied);
     return applied;
   }
 

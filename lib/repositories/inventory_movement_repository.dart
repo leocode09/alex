@@ -10,10 +10,18 @@ import 'json_blob_store.dart';
 /// entries), and older ones only while the log holds fewer than
 /// [minEntries]. [maxEntries] is a hard ceiling that bounds the blob.
 ///
-/// The log is one JSON blob rewritten on every sale, so [maxEntries] is kept
-/// close to the old 2000-entry size (about 1.3 MB at ~330 bytes a movement):
-/// the 30-day sheet stays complete for shops up to ~130 movements a day,
-/// and busier shops fall back to [historyStart] marking older days unknown.
+/// The log is one JSON blob rewritten on every sale. [maxEntries] (4000) is
+/// twice the old 2000-entry cap: about 1.37 MB at ~340 bytes a movement,
+/// against about 0.7 MB before. It is kept that high so the 35-day stock
+/// sheet stays complete for shops up to ~115 movements a day (busier shops
+/// fall back to [historyStart] marking older days unknown); a shop below
+/// ~57 a day never grows past [minEntries]. The per-sale cost stays off the
+/// UI isolate: the store hands the movement objects to a background isolate
+/// that runs `toMap` and the JSON encode (`encodeJsonList`), so the UI
+/// isolate pays only the object copy (measured: ~0.7 ms for 4000 movements
+/// on a desktop, against ~5 ms when the maps were built here) and the
+/// SharedPreferences write. Moving the log to SQLite, like the sales
+/// ledger, would make a sale append rows instead.
 ///
 /// Pruning always drops the oldest entries, so the kept log is the newest
 /// part of the history: anything older than the oldest kept movement may be
@@ -100,7 +108,8 @@ class InventoryMovementRepository {
   }
 
   /// Sync import: inserts unknown movements (the log is append-only).
-  /// Returns the applied ids; throws when the log could not be saved.
+  /// Returns the applied ids; throws [SyncSaveException] (carrying them)
+  /// when the log could not be saved.
   Future<List<String>> upsertFromSync(List<InventoryMovement> incoming) async {
     if (incoming.isEmpty) return const <String>[];
     var applied = const <String>[];
@@ -121,9 +130,7 @@ class InventoryMovementRepository {
       applied = [for (final m in outcome.applied) m.id];
       return true;
     });
-    if (!saved) {
-      throw StateError('Failed to save synced inventory movements.');
-    }
+    if (!saved) throw SyncSaveException('inventory_movements', applied);
     return applied;
   }
 

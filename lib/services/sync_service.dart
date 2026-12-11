@@ -14,6 +14,7 @@ import '../repositories/customer_repository.dart';
 import '../repositories/employee_repository.dart';
 import '../repositories/expense_repository.dart';
 import '../repositories/inventory_movement_repository.dart';
+import '../repositories/json_blob_store.dart';
 import '../repositories/product_repository.dart';
 import '../repositories/sale_repository.dart';
 import '../repositories/store_repository.dart';
@@ -394,6 +395,19 @@ class SyncService {
       final relayKeys = <String>[];
       // Collections whose local data changed, so the UI reloads only those.
       final changedCollections = <String>{};
+      // A collection merged in memory but not saved: its follow-up steps
+      // still run for the ids it applied (a re-delivery would report none),
+      // and the import then fails so the cursor does not advance.
+      SyncSaveException? saveFailure;
+      Future<List<String>> merge(Future<List<String>> Function() upsert) async {
+        try {
+          return await upsert();
+        } on SyncSaveException catch (e) {
+          saveFailure ??= e;
+          return e.appliedIds;
+        }
+      }
+
       void track(String collection, List<String> ids) {
         if (ids.isNotEmpty) changedCollections.add(collection);
         for (final id in ids) {
@@ -412,7 +426,8 @@ class SyncService {
       final productIdsBefore = {
         for (final p in await _productRepo.getAllProducts()) p.id,
       };
-      final products = await _productRepo.upsertFromSync(data.products);
+      final products =
+          await merge(() => _productRepo.upsertFromSync(data.products));
       result.productsImported = products.length;
       if (products.isNotEmpty) {
         // Products new to this phone arrive with stock that already includes
@@ -426,19 +441,23 @@ class SyncService {
       }
       track(SyncCollections.products, products);
 
-      final categories = await _categoryRepo.upsertFromSync(data.categories);
+      final categories =
+          await merge(() => _categoryRepo.upsertFromSync(data.categories));
       result.categoriesImported = categories.length;
       track(SyncCollections.categories, categories);
 
-      final customers = await _customerRepo.upsertFromSync(data.customers);
+      final customers =
+          await merge(() => _customerRepo.upsertFromSync(data.customers));
       result.customersImported = customers.length;
       track(SyncCollections.customers, customers);
 
-      final employees = await _employeeRepo.upsertFromSync(data.employees);
+      final employees =
+          await merge(() => _employeeRepo.upsertFromSync(data.employees));
       result.employeesImported = employees.length;
       track(SyncCollections.employees, employees);
 
-      final expenses = await _expenseRepo.upsertFromSync(data.expenses);
+      final expenses =
+          await merge(() => _expenseRepo.upsertFromSync(data.expenses));
       result.expensesImported = expenses.length;
       track(SyncCollections.expenses, expenses);
 
@@ -449,7 +468,8 @@ class SyncService {
       result.salesImported = sales.length;
       track(SyncCollections.sales, sales);
 
-      final stores = await _storeRepo.upsertFromSync(data.stores);
+      final stores =
+          await merge(() => _storeRepo.upsertFromSync(data.stores));
       result.storesImported = stores.length;
       track(SyncCollections.stores, stores);
 
@@ -459,8 +479,8 @@ class SyncService {
       // re-apply those.
       final pruneHorizon =
           InventoryMovementRepository.historyStart(movementsBefore);
-      final movements =
-          await _movementRepo.upsertFromSync(data.inventoryMovements);
+      final movements = await merge(
+          () => _movementRepo.upsertFromSync(data.inventoryMovements));
       result.inventoryMovementsImported = movements.length;
       track(SyncCollections.inventoryMovements, movements);
       if (movements.isNotEmpty) {
@@ -468,24 +488,24 @@ class SyncService {
         changedCollections.add(SyncCollections.products);
         final newIds = movements.toSet();
         final baselines = await StockBaselineStore.instance.load();
-        await _productRepo.reconcileStock(
-          (current) async => StockReconciler.reconcile(
-            currentStock: current,
-            allMovements: await _movementRepo.getAllMovements(),
-            newMovementIds: newIds,
-            baselines: baselines,
-            pruneHorizon: pruneHorizon,
-          ),
-        );
+        await merge(() => _productRepo.reconcileStock(
+              (current) async => StockReconciler.reconcile(
+                currentStock: current,
+                allMovements: await _movementRepo.getAllMovements(),
+                newMovementIds: newIds,
+                baselines: baselines,
+                pruneHorizon: pruneHorizon,
+              ),
+            ));
       }
 
-      final creditEntries =
-          await _creditRepo.upsertFromSync(data.customerCreditEntries);
+      final creditEntries = await merge(
+          () => _creditRepo.upsertFromSync(data.customerCreditEntries));
       result.customerCreditEntriesImported = creditEntries.length;
       track(SyncCollections.customerCreditEntries, creditEntries);
 
-      final payments =
-          await _paymentRepo.upsertFromSync(data.customerPayments);
+      final payments = await merge(
+          () => _paymentRepo.upsertFromSync(data.customerPayments));
       result.customerPaymentsImported = payments.length;
       track(SyncCollections.customerPayments, payments);
       if (payments.isNotEmpty || sales.isNotEmpty) {
@@ -524,8 +544,11 @@ class SyncService {
         if (relayKeys.isNotEmpty) await _addPendingCloudRelay(relayKeys);
       }
 
-      result.success = true;
-      result.message = 'Sync completed successfully';
+      final failure = saveFailure;
+      result.success = failure == null;
+      result.message = failure == null
+          ? 'Sync completed successfully'
+          : 'Sync failed: $failure';
       result.changed = result.totalImported > 0 ||
           tombstonesRemoved ||
           freshTombstones.isNotEmpty ||

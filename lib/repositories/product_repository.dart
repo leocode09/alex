@@ -72,7 +72,8 @@ class ProductRepository {
   /// Sync import: upsert [incoming] products by id, newest `updatedAt`
   /// wins, tombstoned ids are never resurrected. Runs under the catalog
   /// write lock, so concurrent local edits are neither lost nor clobber the
-  /// import. Returns the ids that were inserted or replaced.
+  /// import. Returns the ids that were inserted or replaced; throws
+  /// [SyncSaveException] (carrying them) when the catalog could not be saved.
   Future<List<String>> upsertFromSync(List<Product> incoming) =>
       _locked(() async {
         if (incoming.isEmpty) return const <String>[];
@@ -86,7 +87,13 @@ class ProductRepository {
           versionOf: (p) => p.updatedAt,
           deletedIds: deleted,
         );
-        if (!outcome.changed) return const <String>[];
+        if (!outcome.changed) {
+          // Nothing new, but an earlier import may still be unsaved.
+          if (!await _store.persistPending()) {
+            throw const SyncSaveException('products', <String>[]);
+          }
+          return const <String>[];
+        }
         // Stock converges through inventory movements (StockReconciler), not
         // through product records: a product this phone already has keeps its
         // own stock, with the winner's package buckets refitted to it.
@@ -96,10 +103,11 @@ class ProductRepository {
                 ? withStock(p, localStock[p.id]!)
                 : p,
         ];
+        final applied = outcome.applied.map((p) => p.id).toList();
         if (!await _saveProducts(merged)) {
-          throw const StockOperationException('Failed to save synced products.');
+          throw SyncSaveException('products', applied);
         }
-        return outcome.applied.map((p) => p.id).toList();
+        return applied;
       });
 
   /// Applies reconciled stock after a sync import (see StockReconciler).
@@ -107,7 +115,9 @@ class ProductRepository {
   /// values; it runs inside the stock lock so a checkout can't slip in
   /// between reading and writing. No movement is recorded (the movements
   /// are the source) and `updatedAt` is kept, so this is not echoed back to
-  /// peers as a product edit. Returns the ids whose stock changed.
+  /// peers as a product edit. Returns the ids whose stock changed; throws
+  /// [SyncSaveException] (carrying them) when the catalog could not be
+  /// saved (the new stock is already what every read sees).
   Future<List<String>> reconcileStock(
     Future<Map<String, int>> Function(Map<String, int> currentStock) compute,
   ) =>
@@ -127,7 +137,7 @@ class ProductRepository {
           }
         }
         if (changed.isNotEmpty && !await _saveProducts(updated)) {
-          throw const StockOperationException('Failed to save synced stock.');
+          throw SyncSaveException('products', changed);
         }
         return changed;
       });

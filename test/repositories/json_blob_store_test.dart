@@ -143,6 +143,39 @@ void main() {
       expect(kept.last.readAsStringSync(), contains('junk-4'));
     });
 
+    test('a write that changes nothing retries an unsaved one', () async {
+      final storage = _FakeStorage();
+      final store = _store(storage);
+      storage.failWrites = true;
+      expect(await store.mutate(_add(const _Rec('a', 1))), isFalse);
+      // The record is in memory; a no-op write still reports it unsaved.
+      expect((await store.readAll()).map((r) => r.id), ['a']);
+      expect(await store.mutate((_) => false), isFalse);
+      expect(await store.persistPending(), isFalse);
+
+      storage.failWrites = false;
+      expect(await store.mutate((_) => false), isTrue);
+      expect(_stored(storage).map((m) => m['id']), ['a']);
+      // Nothing left to save: no further write.
+      final writes = storage.writes.length;
+      expect(await store.persistPending(), isTrue);
+      expect(storage.writes.length, writes);
+    });
+
+    test('a large list is encoded in the background and reads back',
+        () async {
+      final storage = _FakeStorage();
+      final store = _store(storage);
+      final many = [
+        for (var i = 0; i < 1000; i++) _Rec('r${i.toString().padLeft(4, '0')}', i),
+      ];
+      expect(await store.replaceAll(many), isTrue);
+      expect(_stored(storage), hasLength(1000));
+      store.resetCache();
+      final read = await store.readAll();
+      expect(read.map((r) => r.v), [for (var i = 0; i < 1000; i++) i]);
+    });
+
     test('a read right after clear never brings back the cleared data',
         () async {
       final storage = _FakeStorage()
