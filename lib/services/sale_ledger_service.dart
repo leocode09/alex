@@ -253,9 +253,15 @@ class SaleLedgerService {
     final allocations = await _allocationsFor(sale.id);
     final updated =
         sale.withEditedItems(newItems, repaid: allocations.isNotEmpty);
-    final freed = sale.customerId == null
+    final customerId = sale.customerId;
+    final freed = customerId == null
         ? 0.0
-        : PaymentLedger.repaidFreedByEdit(sale, updated, allocations);
+        : await _repaidStillToKeep(
+            customerId,
+            sale.id,
+            PaymentLedger.repaidFreedByEdit(sale, updated, allocations),
+            allocations,
+          );
     await _writeWithStock(
       saleId: sale.id,
       oldItems: sale.items,
@@ -269,7 +275,6 @@ class SaleLedgerService {
     var saved = updated;
     String? warning;
     var kept = 0.0;
-    final customerId = sale.customerId;
     if (customerId != null) {
       try {
         final bonusDelta = await _bonus.adjustForEditedSale(sale, updated);
@@ -287,7 +292,11 @@ class SaleLedgerService {
         try {
           await _withRetry(() => _bonus.keepAsCredit(
                 entryId: CreditEntryIds.repaidKeptOnEdit(
-                    sale.id, sale.amountPaid, updated.total),
+                  sale.id,
+                  repaidTotal: PaymentLedger.repaidTotal(allocations),
+                  paidBefore: sale.amountPaid,
+                  newTotal: updated.total,
+                ),
                 customerId: customerId,
                 amount: freed,
                 saleId: sale.id,
@@ -315,11 +324,17 @@ class SaleLedgerService {
   /// customer), so the edit confirmation can say so.
   Future<double> repaidCreditForEdit(Sale page, List<SaleItem> newItems) async {
     final sale = await _sales.getSaleById(page.id);
-    if (sale == null || sale.customerId == null) return 0;
+    final customerId = sale?.customerId;
+    if (sale == null || customerId == null) return 0;
     final allocations = await _allocationsFor(sale.id);
     final updated =
         sale.withEditedItems(newItems, repaid: allocations.isNotEmpty);
-    return PaymentLedger.repaidFreedByEdit(sale, updated, allocations);
+    return _repaidStillToKeep(
+      customerId,
+      sale.id,
+      PaymentLedger.repaidFreedByEdit(sale, updated, allocations),
+      allocations,
+    );
   }
 
   // ======================= DELETE =======================
@@ -335,9 +350,7 @@ class SaleLedgerService {
 
   Future<SaleDeleteResult> _deleteSale(Sale page) async {
     final sale = await _requireLocal(page);
-    final repaid = sale.customerId == null
-        ? 0.0
-        : PaymentLedger.repaidPart(sale, await _allocationsFor(sale.id));
+    final repaid = await _repaidKeptOnDelete(sale);
     final existing = {for (final p in await _products.getAllProducts()) p.id};
     final missing = baseUnitsByProduct(sale.items)
         .keys
@@ -404,8 +417,8 @@ class SaleLedgerService {
   /// (zero when the receipt is not on this phone or has no customer).
   Future<double> repaidCreditForDelete(Sale page) async {
     final sale = await _sales.getSaleById(page.id);
-    if (sale == null || sale.customerId == null) return 0;
-    return PaymentLedger.repaidPart(sale, await _allocationsFor(sale.id));
+    if (sale == null) return 0;
+    return _repaidKeptOnDelete(sale);
   }
 
   // ======================= DETAILS =======================
@@ -550,6 +563,40 @@ class SaleLedgerService {
   }
 
   // ======================= INTERNALS =======================
+
+  /// Repaid money deleting [sale] keeps as store credit: what was repaid on
+  /// it ([PaymentLedger.repaidPart]), less what edits already kept.
+  Future<double> _repaidKeptOnDelete(Sale sale) async {
+    final customerId = sale.customerId;
+    if (customerId == null) return 0;
+    final allocations = await _allocationsFor(sale.id);
+    return _repaidStillToKeep(
+      customerId,
+      sale.id,
+      PaymentLedger.repaidPart(sale, allocations),
+      allocations,
+    );
+  }
+
+  /// [amount] of sale [saleId]'s repaid money to keep as store credit,
+  /// capped at what its [allocations] repaid minus what earlier edits or a
+  /// delete (on any phone, as synced here) already kept, so the customer
+  /// never gets back more than they repaid. Not capped when no repayment
+  /// of the sale is known (an older version may have raised the paid
+  /// amount without a log entry).
+  Future<double> _repaidStillToKeep(
+    String customerId,
+    String saleId,
+    double amount,
+    List<PaymentAllocation> allocations,
+  ) async {
+    if (amount <= _epsilon) return 0;
+    if (allocations.isEmpty) return amount;
+    final room = PaymentLedger.repaidTotal(allocations) -
+        await _bonus.repaidKeptForSale(customerId, saleId);
+    final capped = amount < room ? amount : room;
+    return capped > _epsilon ? capped : 0;
+  }
 
   /// Repayment allocations recorded against sale [saleId].
   Future<List<PaymentAllocation>> _allocationsFor(String saleId) async =>

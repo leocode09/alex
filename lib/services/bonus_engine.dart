@@ -5,6 +5,7 @@ import '../models/customer_credit_entry.dart';
 import '../models/customer_payment_entry.dart';
 import '../models/sale.dart';
 import '../repositories/customer_credit_repository.dart';
+import '../repositories/customer_payment_repository.dart';
 import '../repositories/customer_repository.dart';
 import '../repositories/sale_repository.dart';
 import '../utils/money_format.dart';
@@ -49,17 +50,20 @@ class BonusEngine {
   BonusEngine({
     CustomerRepository? customerRepository,
     CustomerCreditRepository? creditRepository,
+    CustomerPaymentRepository? paymentRepository,
     SaleRepository? saleRepository,
     BonusRuleService? ruleService,
     DateTime Function()? clock,
   })  : _customerRepo = customerRepository ?? CustomerRepository(),
         _creditRepo = creditRepository ?? CustomerCreditRepository(),
+        _paymentRepo = paymentRepository ?? CustomerPaymentRepository(),
         _saleRepo = saleRepository ?? SaleRepository(),
         _ruleService = ruleService ?? BonusRuleService(),
         _clock = clock ?? DateTime.now;
 
   final CustomerRepository _customerRepo;
   final CustomerCreditRepository _creditRepo;
+  final CustomerPaymentRepository _paymentRepo;
   final SaleRepository _saleRepo;
   final BonusRuleService _ruleService;
   final DateTime Function() _clock;
@@ -81,9 +85,20 @@ class BonusEngine {
     );
   }
 
-  /// Credit figures of [customerId] from the ledger.
+  /// Credit figures of [customerId] from the ledger (repaid money kept as
+  /// credit capped at what was repaid, see [CustomerLedger.statsOf]).
   Future<CustomerLedgerStats> ledgerStats(String customerId) async =>
-      CustomerLedger.statsOf(await _creditRepo.entriesForCustomer(customerId));
+      CustomerLedger.statsOf(
+        await _creditRepo.entriesForCustomer(customerId),
+        repaidBySale: await _repaidBySale(),
+      );
+
+  /// Repaid money of sale [saleId] that receipt edits or a delete already
+  /// kept as [customerId]'s store credit (by any phone, as synced here).
+  Future<double> repaidKeptForSale(String customerId, String saleId) async =>
+      CustomerLedger.repaidKeptBySale(
+          await _creditRepo.entriesForCustomer(customerId))[saleId] ??
+      0;
 
   /// Store credit [customerId] can spend right now.
   Future<double> availableCredit(String customerId) async {
@@ -236,7 +251,8 @@ class BonusEngine {
   ///   `windowDays` before it up to it), once with the old figures and once
   ///   with the new. A crossed threshold grants a bonus, a lost one takes
   ///   back (never more than this sale earned, never below a zero
-  ///   balance), as `edit-bonus-<saleId>-<ms>`. Today's window plays no
+  ///   balance), as [CreditEntryIds.editBonus] (two phones making the same
+  ///   edit write one line). Today's window plays no
   ///   part, so fixing a typo weeks later never touches a fairly earned
   ///   bonus;
   /// * lifetime spend follows the new total.
@@ -246,7 +262,6 @@ class BonusEngine {
     final customerId = newSale.customerId ?? oldSale.customerId;
     if (customerId == null) return null;
     final now = _clock();
-    final ms = now.millisecondsSinceEpoch;
     final entries = await _creditRepo.entriesForCustomer(customerId);
 
     final returned = _creditStillToReturn(
@@ -295,8 +310,9 @@ class BonusEngine {
             saleBonus += e.amount;
           }
         }
-        final balance =
-            CustomerLedger.statsOf(entries).creditBalance + returned;
+        final stats = CustomerLedger.statsOf(entries,
+            repaidBySale: await _repaidBySale());
+        final balance = stats.creditBalance + returned;
         var take = -delta * rule.bonusAmount;
         if (take > saleBonus) take = saleBonus;
         if (take > balance) take = balance;
@@ -304,7 +320,12 @@ class BonusEngine {
       }
       if (bonusDelta.abs() > _epsilon) {
         await _insert(CustomerCreditEntry(
-          id: CreditEntryIds.editBonus(newSale.id, ms),
+          id: CreditEntryIds.editBonus(
+            newSale.id,
+            baseUpdatedAt: oldSale.updatedAt,
+            oldSpend: oldSpend,
+            newSpend: newSpend,
+          ),
           customerId: customerId,
           type: CustomerCreditEntryType.bonus,
           amount: bonusDelta,
@@ -364,7 +385,9 @@ class BonusEngine {
       heldBefore: sale.creditApplied,
       keep: 0,
     );
-    final balance = CustomerLedger.statsOf(kept).creditBalance + credit;
+    final stats =
+        CustomerLedger.statsOf(kept, repaidBySale: await _repaidBySale());
+    final balance = stats.creditBalance + credit;
     var bonusTaken = bonus < balance ? bonus : balance;
     if (bonusTaken < 0) bonusTaken = 0;
 
@@ -498,6 +521,10 @@ class BonusEngine {
     final back = held - keep;
     return back > _epsilon ? back : 0;
   }
+
+  Future<Map<String, double>> _repaidBySale() async =>
+      PaymentLedger.repaidBySale(
+          PaymentLedger.allocationsBySale(await _paymentRepo.getAll()));
 
   Future<void> _insert(CustomerCreditEntry entry) async {
     if (!await _creditRepo.insertEntry(entry)) {

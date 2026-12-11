@@ -34,11 +34,18 @@ final creditEntriesProvider =
 });
 
 /// Credit balance, bonus earned and credit redeemed per customer id,
-/// derived from the ledger once per ledger change (never per build).
+/// derived from the ledger once per ledger or payment change (never per
+/// build). The payments cap repaid money kept as credit at what was repaid
+/// ([CustomerLedger.statsOf]).
 final customerLedgerStatsProvider =
     FutureProvider<Map<String, CustomerLedgerStats>>((ref) async {
   final entries = await ref.watch(creditEntriesProvider.future);
-  return CustomerLedger.statsByCustomer(entries);
+  final payments = await ref.watch(customerPaymentsProvider.future);
+  return CustomerLedger.statsByCustomer(
+    entries,
+    repaidBySale:
+        PaymentLedger.repaidBySale(PaymentLedger.allocationsBySale(payments)),
+  );
 });
 
 /// Purchase count and spend per customer over the locally kept sales.

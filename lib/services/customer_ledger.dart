@@ -33,17 +33,58 @@ class CreditEntryIds {
   static String edit(String saleId, double creditKept) =>
       'edit-$saleId-c${cents(creditKept)}';
 
-  static String editBonus(String saleId, int ms) => 'edit-bonus-$saleId-$ms';
+  /// Bonus a receipt edit granted or took back (bonus line). Keyed by the
+  /// version of the receipt that was edited ([baseUpdatedAt], the stored
+  /// row's `updatedAt`) and the spend change: two phones making the same
+  /// edit to the same synced receipt write the same line (also when one of
+  /// them already received the other's line but not its row yet), while
+  /// moving the spend back and forth edits a new version each time and
+  /// gets a new line. (Older builds of this version keyed it by time,
+  /// `edit-bonus-<saleId>-<ms>`; those lines still count.)
+  static String editBonus(
+    String saleId, {
+    required DateTime baseUpdatedAt,
+    required double oldSpend,
+    required double newSpend,
+  }) =>
+      '$_editBonusPrefix$saleId-v${baseUpdatedAt.millisecondsSinceEpoch}-'
+      '${cents(oldSpend)}-${cents(newSpend)}';
+
+  static const String _editBonusPrefix = 'edit-bonus-';
+
+  /// Whether [e] is a receipt edit's bonus line for sale [saleId] (either
+  /// id format).
+  static bool isEditBonus(CustomerCreditEntry e, String saleId) =>
+      e.type == CustomerCreditEntryType.bonus &&
+      e.saleId == saleId &&
+      e.id.startsWith('$_editBonusPrefix$saleId-');
 
   /// Repaid money a receipt edit no longer needs, kept as store credit
-  /// (manual adjustment, positive): keyed by the paid amount before and the
-  /// new total, so repeating the same edit never credits twice.
+  /// (manual adjustment, positive): keyed by the total repaid on the sale
+  /// so far, the paid amount before and the new total, so repeating the
+  /// same edit (or two phones making it) never credits twice, while a
+  /// later repayment followed by the same shrink gets its own line.
   static String repaidKeptOnEdit(
-          String saleId, double paidBefore, double newTotal) =>
-      'refund-$saleId-${cents(paidBefore)}-${cents(newTotal)}';
+    String saleId, {
+    required double repaidTotal,
+    required double paidBefore,
+    required double newTotal,
+  }) =>
+      '$_repaidKeptPrefix$saleId-r${cents(repaidTotal)}-'
+      '${cents(paidBefore)}-${cents(newTotal)}';
 
   /// Repaid money of a deleted receipt, kept as store credit.
-  static String repaidKeptOnDelete(String saleId) => 'refund-$saleId';
+  static String repaidKeptOnDelete(String saleId) =>
+      '$_repaidKeptPrefix$saleId';
+
+  static const String _repaidKeptPrefix = 'refund-';
+
+  /// Whether [e] keeps repaid money of a receipt (edit or delete) as store
+  /// credit; its sale is [CustomerCreditEntry.saleId].
+  static bool isRepaidKept(CustomerCreditEntry e) =>
+      e.type == CustomerCreditEntryType.manualAdjustment &&
+      e.saleId != null &&
+      e.id.startsWith(_repaidKeptPrefix);
 
   /// Money paid beyond what was due, kept as store credit.
   static String overpayment(String paymentId) => 'adj-overpay-$paymentId';
@@ -91,17 +132,35 @@ class CustomerLedger {
 
   static const double _epsilon = 0.000001;
 
-  /// Ledger figures per customer id, in one pass.
+  /// Ledger figures per customer id, in one pass ([repaidBySale]: see
+  /// [statsOf]).
   static Map<String, CustomerLedgerStats> statsByCustomer(
-    Iterable<CustomerCreditEntry> entries,
-  ) {
+    Iterable<CustomerCreditEntry> entries, {
+    Map<String, double>? repaidBySale,
+  }) {
     final byCustomer = <String, List<CustomerCreditEntry>>{};
     for (final e in entries) {
       (byCustomer[e.customerId] ??= <CustomerCreditEntry>[]).add(e);
     }
     return {
-      for (final entry in byCustomer.entries) entry.key: statsOf(entry.value),
+      for (final entry in byCustomer.entries)
+        entry.key: statsOf(entry.value, repaidBySale: repaidBySale),
     };
+  }
+
+  /// Repaid money kept as store credit per sale id ([CreditEntryIds
+  /// .isRepaidKept] lines, each id counted once), before any cap.
+  static Map<String, double> repaidKeptBySale(
+    Iterable<CustomerCreditEntry> entries,
+  ) {
+    final seen = <String>{};
+    final out = <String, double>{};
+    for (final e in entries) {
+      if (!CreditEntryIds.isRepaidKept(e) || !seen.add(e.id)) continue;
+      final saleId = e.saleId!;
+      out[saleId] = (out[saleId] ?? 0) + e.amount;
+    }
+    return out;
   }
 
   /// Ledger figures of one customer's entries:
@@ -112,7 +171,17 @@ class CustomerLedger {
   /// Older versions record a deleted receipt as one net `manualAdjustment`
   /// (`reversal-<saleId>` = credit returned - bonus taken); its split is
   /// rebuilt from that sale's own redeem and bonus lines.
-  static CustomerLedgerStats statsOf(Iterable<CustomerCreditEntry> entries) {
+  ///
+  /// [repaidBySale] (sale id -> money repaid on it, from
+  /// [PaymentLedger.repaidBySale]) caps the repaid money a sale keeps as
+  /// store credit ([CreditEntryIds.isRepaidKept] lines) at what was repaid
+  /// on it: two phones that each shrank or deleted the same repaid receipt
+  /// before syncing both wrote a line. A sale without known repayments is
+  /// not capped (its payment entries may not have arrived yet).
+  static CustomerLedgerStats statsOf(
+    Iterable<CustomerCreditEntry> entries, {
+    Map<String, double>? repaidBySale,
+  }) {
     final unique = <String, CustomerCreditEntry>{};
     for (final e in entries) {
       unique.putIfAbsent(e.id, () => e);
@@ -160,6 +229,14 @@ class CustomerLedger {
       balance -= excess;
       redeemed += excess;
       redeemBySale[entry.key] = (redeemBySale[entry.key] ?? 0) - excess;
+    }
+    if (repaidBySale != null) {
+      for (final entry in repaidKeptBySale(unique.values).entries) {
+        final repaid = repaidBySale[entry.key];
+        if (repaid == null) continue;
+        final excess = entry.value - (repaid > 0 ? repaid : 0);
+        if (excess > _epsilon) balance -= excess;
+      }
     }
     for (final r in legacyReversals) {
       final saleId = r.saleId ?? r.id.substring('reversal-'.length);
@@ -265,6 +342,24 @@ class PaymentLedger {
     return out;
   }
 
+  /// Money repaid per sale id: the sum of its allocations.
+  static Map<String, double> repaidBySale(
+    Map<String, List<PaymentAllocation>> allocationsBySale,
+  ) =>
+      {
+        for (final entry in allocationsBySale.entries)
+          entry.key: repaidTotal(entry.value),
+      };
+
+  /// Money repaid through [allocations].
+  static double repaidTotal(Iterable<PaymentAllocation> allocations) {
+    var sum = 0.0;
+    for (final a in allocations) {
+      sum += a.amount;
+    }
+    return sum;
+  }
+
   /// The paid amount [sale] should show given its known payment
   /// [allocations]: the up-front part plus every repayment, never less than
   /// the stored row (an older phone may have recorded a payment without an
@@ -274,10 +369,16 @@ class PaymentLedger {
   /// a payment recorded after seeing another one has a larger `paidBefore`
   /// than that one, so the smallest never already includes a payment that
   /// is summed here, and two concurrent payments both count.
+  ///
+  /// [keptAsCredit] is the repaid money of this sale already kept as store
+  /// credit by receipt edits ([CustomerLedger.repaidKeptBySale]): the
+  /// receipt no longer holds it, so it is not counted again (capped at what
+  /// the allocations repaid).
   static double effectiveAmountPaid(
     Sale sale,
-    Iterable<PaymentAllocation> allocations,
-  ) {
+    Iterable<PaymentAllocation> allocations, {
+    double keptAsCredit = 0,
+  }) {
     final list = allocations.toList();
     if (list.isEmpty) return sale.amountPaid;
     var base = double.infinity;
@@ -287,7 +388,9 @@ class PaymentLedger {
       sum += a.amount;
     }
     if (base < 0) base = 0;
-    var effective = base + sum;
+    var kept = keptAsCredit < 0 ? 0.0 : keptAsCredit;
+    if (kept > sum) kept = sum;
+    var effective = base + sum - kept;
     if (effective > sale.total) effective = sale.total;
     return effective > sale.amountPaid + _epsilon ? effective : sale.amountPaid;
   }

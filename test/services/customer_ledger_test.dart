@@ -200,6 +200,20 @@ void main() {
       final sale = _sale('s', total: 1000, paid: 900);
       expect(PaymentLedger.effectiveAmountPaid(sale, [a(200, 0)]), 900);
     });
+
+    test('repaid money already kept as credit is not counted again', () {
+      // Pay Later 100, repaid 60, shrunk to 50 (10 kept), grown to 100.
+      final sale = _sale('s', total: 100, paid: 50);
+      expect(
+        PaymentLedger.effectiveAmountPaid(sale, [a(60, 0)], keptAsCredit: 10),
+        50,
+      );
+      // Kept money beyond what was repaid never lowers the base.
+      expect(
+        PaymentLedger.effectiveAmountPaid(sale, [a(60, 0)], keptAsCredit: 90),
+        50,
+      );
+    });
   });
 
   test('payment entries round-trip and ride in the sync envelope', () {

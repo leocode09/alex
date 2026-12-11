@@ -326,6 +326,179 @@ void main() {
     });
   });
 
+  group('review: repaid money is never paid out twice', () {
+    Future<Sale> payLater(double total) async {
+      final sale = testSale('s1',
+          total: total,
+          paid: 0,
+          method: kPaymentPayLater,
+          items: [_line('p1', (total / 10).round(), 10)]);
+      await service.commitSale(sale);
+      return (await sales.getSaleById('s1'))!;
+    }
+
+    Future<Sale> stored() async => (await sales.getSaleById('s1'))!;
+
+    test(
+        'shrink then grow: no reconcile, import or start-up repair counts '
+        'the money kept as credit again', () async {
+      await payLater(100);
+      await service.recordRepayment(customerId: 'c1', amount: 60);
+      final shrunk =
+          await service.updateSaleItems(await stored(), [_line('p1', 5, 10)]);
+      expect(shrunk.repaidKeptAsCredit, 10);
+      final grown =
+          await service.updateSaleItems(await stored(), [_line('p1', 10, 10)]);
+      expect(grown.sale.amountPaid, 50);
+
+      await sales.reconcilePayments();
+      final device =
+          (await CustomerPaymentRepository().getAll()).single.deviceId;
+      await sales.repairPaymentRows(deviceId: device);
+      // A peer pushes the grown row back (imported rows reconcile with a
+      // new timestamp).
+      final peerRow = (await stored())
+          .copyWith(updatedAt: DateTime.now().add(const Duration(minutes: 1)));
+      await SyncService().importData(_payload(sales: [peerRow]));
+
+      final row = await stored();
+      expect(row.amountPaid, 50);
+      expect(row.amountDue, 50);
+      expect(await balance(), 10);
+    });
+
+    test(
+        'part cash: shrink, grow, reconcile and delete give back only what '
+        'was repaid', () async {
+      final sale = Sale(
+        id: 's1',
+        items: [_line('p1', 10, 10)],
+        total: 100,
+        paymentMethod: kPaymentCash,
+        employeeId: 'till',
+        customerId: 'c1',
+        cashReceived: 40,
+        amountPaid: 40,
+      );
+      await service.commitSale(sale);
+      await service.recordRepayment(customerId: 'c1', amount: 60);
+      final shrunk =
+          await service.updateSaleItems(await stored(), [_line('p1', 7, 10)]);
+      expect(shrunk.repaidKeptAsCredit, 30);
+      await service.updateSaleItems(await stored(), [_line('p1', 10, 10)]);
+      await sales.reconcilePayments();
+      expect((await stored()).amountPaid, 70);
+
+      expect(await service.repaidCreditForDelete(await stored()), 30);
+      final deleted = await service.deleteSale(await stored());
+      expect(deleted.repaidKeptAsCredit, 30);
+      expect(await balance(), 60);
+    });
+
+    test('a repayment after a grow lets the same shrink keep credit again',
+        () async {
+      await payLater(100);
+      await service.recordRepayment(customerId: 'c1', amount: 60);
+      await service.updateSaleItems(await stored(), [_line('p1', 5, 10)]);
+      await service.updateSaleItems(await stored(), [_line('p1', 10, 10)]);
+      await service.recordRepayment(customerId: 'c1', amount: 10);
+      expect((await stored()).amountPaid, 60);
+      // Same paid amount before and same new total as the first shrink.
+      final again =
+          await service.updateSaleItems(await stored(), [_line('p1', 5, 10)]);
+      expect(again.repaidKeptAsCredit, 10);
+      expect(await balance(), 20);
+      expect((await stored()).amountPaid, 50);
+    });
+
+    test('an edit on phone A and a delete on phone B credit only the repaid',
+        () async {
+      await payLater(100);
+      await service.recordRepayment(customerId: 'c1', amount: 60);
+      // Phone A shrinks it to 40 (keeps 20).
+      final edited =
+          await service.updateSaleItems(await stored(), [_line('p1', 4, 10)]);
+      expect(edited.repaidKeptAsCredit, 20);
+      // Phone B, offline with the copy from before the edit, deleted it and
+      // kept its whole repaid part; its line arrives by sync.
+      await credit.insertEntry(CustomerCreditEntry(
+        id: CreditEntryIds.repaidKeptOnDelete('s1'),
+        customerId: 'c1',
+        type: CustomerCreditEntryType.manualAdjustment,
+        amount: 60,
+        saleId: 's1',
+      ));
+      expect(await balance(), 60);
+      expect(await bonus.availableCredit('c1'), 60);
+    });
+
+    test('a delete after an edit on the same phone keeps only the rest',
+        () async {
+      await payLater(100);
+      await service.recordRepayment(customerId: 'c1', amount: 60);
+      await service.updateSaleItems(await stored(), [_line('p1', 4, 10)]);
+      final deleted = await service.deleteSale(await stored());
+      expect(deleted.repaidKeptAsCredit, 40);
+      expect(await balance(), 60);
+    });
+
+    test('the ledger caps a sale\'s kept repaid money at what was repaid', () {
+      CustomerCreditEntry kept(String id, double amount) => CustomerCreditEntry(
+            id: id,
+            customerId: 'c1',
+            type: CustomerCreditEntryType.manualAdjustment,
+            amount: amount,
+            saleId: 's1',
+          );
+      final entries = [
+        kept('refund-s1-r6000-6000-4000', 20),
+        kept('refund-s1', 60),
+      ];
+      expect(
+        CustomerLedger.statsOf(entries, repaidBySale: {'s1': 60}).creditBalance,
+        60,
+      );
+      // Payments not synced yet: not capped (they converge later).
+      expect(
+          CustomerLedger.statsOf(entries, repaidBySale: const {}).creditBalance,
+          80);
+    });
+
+    test('two phones making the same spend-changing edit grant one bonus',
+        () async {
+      final sale = testSale('s1', total: 900, items: [_line('p1', 9, 100)]);
+      await service.commitSale(sale);
+      final base = (await stored());
+      final edited = base.withEditedItems([_line('p1', 11, 100)]);
+      // Phone A and phone B both edit the same synced copy offline.
+      expect(await bonus.adjustForEditedSale(base, edited), 50);
+      expect(await bonus.adjustForEditedSale(base, edited), 50);
+      expect(await balance(), 50);
+      expect(
+        (await credit.entriesForCustomer('c1'))
+            .where((e) => CreditEntryIds.isEditBonus(e, 's1')),
+        hasLength(1),
+      );
+    });
+
+    test('moving the spend back and forth writes a line per edit', () async {
+      final sale = testSale('s1', total: 900, items: [_line('p1', 9, 100)]);
+      await service.commitSale(sale);
+      for (final qty in [11, 9, 11]) {
+        // Each edit saves a new version of the receipt.
+        await Future<void>.delayed(const Duration(milliseconds: 3));
+        await service.updateSaleItems(await stored(), [_line('p1', qty, 100)]);
+      }
+      expect(
+        (await credit.entriesForCustomer('c1'))
+            .where((e) => CreditEntryIds.isEditBonus(e, 's1')),
+        hasLength(3),
+      );
+      expect(await balance(), 50);
+      expect((await stored()).bonusEarned, 50);
+    });
+  });
+
   group('sales-3: repaid receipts book added items as due', () {
     test('a part-paid card sale repaid in full', () async {
       final sale = Sale(

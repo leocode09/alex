@@ -14,6 +14,7 @@ import '../services/admin/install_id_service.dart';
 import '../services/admin/usage_recorder.dart';
 import '../services/customer_ledger.dart';
 import '../services/db/app_database.dart';
+import 'customer_credit_repository.dart';
 import 'customer_payment_repository.dart';
 import 'json_blob_store.dart';
 
@@ -579,6 +580,9 @@ class SaleRepository {
   /// Raises each local sale's `amountPaid` to what its payment entries
   /// show ([PaymentLedger.effectiveAmountPaid]), so concurrent repayments
   /// from several phones all count. Only [saleIds] are checked when given.
+  /// Repaid money that receipt edits already kept as store credit
+  /// (`refund-<saleId>…` lines) is not counted again: the smaller receipt
+  /// gave it back, so growing the receipt later books the new items as due.
   ///
   /// Every raise re-reads the row inside its write, so a newer version
   /// stored meanwhile (an import, a receipt edit) is never overwritten: the
@@ -603,14 +607,20 @@ class SaleRepository {
       await CustomerPaymentRepository().getAll(),
     );
     if (allocations.isEmpty) return const <Sale>[];
+    final keptBySale = CustomerLedger.repaidKeptBySale(
+      await CustomerCreditRepository().getAll(),
+    );
     final raised = <Sale>[];
     for (final sale in List<Sale>.of(await _ledger())) {
       if (saleIds != null && !saleIds.contains(sale.id)) continue;
       final mine = allocations[sale.id];
       if (mine == null) continue;
-      final effective = PaymentLedger.effectiveAmountPaid(sale, mine);
+      final kept = keptBySale[sale.id] ?? 0;
+      final effective =
+          PaymentLedger.effectiveAmountPaid(sale, mine, keptAsCredit: kept);
       if (effective <= sale.amountPaid + _epsilon) continue;
-      final updated = await _raisePaid(sale.id, mine, bump: bump);
+      final updated =
+          await _raisePaid(sale.id, mine, keptAsCredit: kept, bump: bump);
       if (updated != null) raised.add(updated);
     }
     return raised;
@@ -638,7 +648,8 @@ class SaleRepository {
     ];
   }
 
-  /// Raises sale [id]'s paid amount to what [allocations] show, on the row
+  /// Raises sale [id]'s paid amount to what [allocations] show (less
+  /// [keptAsCredit], see [reconcilePayments]), on the row
   /// as stored right now (read inside the write). With [bump] the row is
   /// stamped and marked for upload like [updateSale]; otherwise its
   /// `updatedAt` and backed-up flag are kept. Null when the row is gone,
@@ -646,10 +657,12 @@ class SaleRepository {
   Future<Sale?> _raisePaid(
     String id,
     List<PaymentAllocation> allocations, {
+    required double keptAsCredit,
     required bool bump,
   }) async {
     Sale? raise(Sale current) {
-      final effective = PaymentLedger.effectiveAmountPaid(current, allocations);
+      final effective = PaymentLedger.effectiveAmountPaid(current, allocations,
+          keptAsCredit: keptAsCredit);
       if (effective <= current.amountPaid + _epsilon) return null;
       return current.copyWith(
         amountPaid: effective,
