@@ -2,10 +2,8 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:go_router/go_router.dart';
 
 import '../../../providers/account_provider.dart';
-import '../../../services/pin_service.dart';
 import '../../design_system/app_theme_extensions.dart';
 import '../../design_system/app_tokens.dart';
 import '../../design_system/widgets/app_page_scaffold.dart';
@@ -44,18 +42,15 @@ class _SplashPageState extends ConsumerState<SplashPage> {
 
   Future<void> _logOut() async {
     setState(() => _loggingOut = true);
-    PinService().clearSessionVerified();
-    try {
-      await ref
-          .read(accountServiceProvider)
-          .logoutAccount()
-          .timeout(const Duration(seconds: 10));
-    } catch (_) {
-      // Navigation below still lets the user sign in again.
-    }
+    // The one shared log-out; the router clears the PIN session and opens
+    // the login page once the account is signed out.
+    final messenger = ScaffoldMessenger.of(context);
+    final result = await ref.read(accountServiceProvider).logoutAccount();
     if (!mounted) return;
     setState(() => _loggingOut = false);
-    context.go('/account-login');
+    if (!result.success) {
+      messenger.showSnackBar(SnackBar(content: Text(result.message)));
+    }
   }
 
   @override
@@ -87,7 +82,7 @@ class _SplashPageState extends ConsumerState<SplashPage> {
             Text(
               'ALEX',
               style: textTheme.titleLarge?.copyWith(
-                fontWeight: FontWeight.w800,
+                fontWeight: FontWeight.w700,
                 letterSpacing: 1.2,
               ),
             ),
