@@ -1,3 +1,20 @@
+/// The payment methods checkout offers, in display order. Receipts keep
+/// whatever string they were saved with (older phones wrote others, such
+/// as 'Other'), so never assume a sale's method is in this list.
+const List<String> kPaymentMethods = [
+  kPaymentCash,
+  kPaymentCard,
+  kPaymentMobileMoney,
+  kPaymentPayLater,
+];
+
+const String kPaymentCash = 'Cash';
+const String kPaymentCard = 'Card';
+const String kPaymentMobileMoney = 'Mobile Money';
+
+/// Nothing paid at checkout: the whole total is due from the customer.
+const String kPaymentPayLater = 'Pay Later';
+
 class Sale {
   final String id;
   final List<SaleItem> items;
@@ -65,11 +82,11 @@ class Sale {
         newItems.fold<double>(0.0, (sum, item) => sum + item.subtotal);
     final credit = creditApplied > subtotal ? subtotal : creditApplied;
     final newTotal = subtotal - credit;
-    final wasPaidInFull = isPaidInFull && paymentMethod != 'Pay Later';
+    final wasPaidInFull = isPaidInFull && paymentMethod != kPaymentPayLater;
     final paid = wasPaidInFull
         ? newTotal
         : (amountPaid < newTotal ? amountPaid : newTotal);
-    final cash = paymentMethod == 'Cash' ? cashReceived : null;
+    final cash = paymentMethod == kPaymentCash ? cashReceived : null;
     return copyWith(
       items: newItems,
       total: newTotal,
@@ -77,6 +94,50 @@ class Sale {
       amountPaid: paid,
       cashReceived: cash,
       change: cash != null && cash >= newTotal ? cash - newTotal : null,
+    );
+  }
+
+  /// Methods this receipt may be switched to in the details editor.
+  ///
+  /// * While money is still due the method is locked: a payment has to be
+  ///   recorded first (the amount due belongs to the payment log, and
+  ///   relabelling it as Card or Cash would hide it).
+  /// * A sale paid in full may move between the paid methods, and to Pay
+  ///   Later only when a customer is linked and no repayment was ever
+  ///   recorded for it ([hasRepayments]: the payment log would raise the
+  ///   paid amount straight back).
+  ///
+  /// The current method is always included, so a legacy value ('Other')
+  /// still shows.
+  List<String> switchablePaymentMethods({
+    required bool hasRepayments,
+    String? customerId,
+  }) {
+    if (!isPaidInFull) return [paymentMethod];
+    final linked = (customerId ?? this.customerId) != null;
+    return <String>{
+      for (final m in kPaymentMethods)
+        if (m != kPaymentPayLater ||
+            paymentMethod == kPaymentPayLater ||
+            (linked && !hasRepayments))
+          m,
+      paymentMethod,
+    }.toList();
+  }
+
+  /// This sale relabelled as paid by [method] (see
+  /// [switchablePaymentMethods]). Moving a paid sale to Pay Later books
+  /// the whole total as due; leaving Cash drops the cash and change
+  /// figures. What was paid is otherwise kept.
+  Sale withPaymentMethod(String method) {
+    if (method == paymentMethod) return this;
+    final toPayLater = method == kPaymentPayLater;
+    final keepCash = method == kPaymentCash && paymentMethod == kPaymentCash;
+    return copyWith(
+      paymentMethod: method,
+      amountPaid: toPayLater ? 0.0 : amountPaid,
+      cashReceived: keepCash ? cashReceived : null,
+      change: keepCash ? change : null,
     );
   }
 

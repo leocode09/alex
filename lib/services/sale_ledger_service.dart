@@ -5,8 +5,10 @@ import '../models/sync_data.dart';
 import '../repositories/product_repository.dart';
 import '../repositories/sale_repository.dart';
 import '../utils/money_format.dart';
+import '../repositories/customer_payment_repository.dart';
 import 'bonus_engine.dart';
 import 'data_sync_triggers.dart';
+import 'receipt_print_service.dart';
 import 'sync_event_bus.dart';
 
 /// A sale write that could not be completed. Stock was rolled back (unless
@@ -66,15 +68,18 @@ class SaleLedgerService {
     ProductRepository? productRepository,
     SaleRepository? saleRepository,
     BonusEngine? bonusEngine,
+    CustomerPaymentRepository? paymentRepository,
     void Function(String reason)? syncTrigger,
   })  : _products = productRepository ?? ProductRepository(),
         _sales = saleRepository ?? SaleRepository(),
+        _payments = paymentRepository ?? CustomerPaymentRepository(),
         _bonusOverride = bonusEngine,
         _syncTrigger = syncTrigger ??
             ((reason) => DataSyncTriggers.trigger(reason: reason));
 
   final ProductRepository _products;
   final SaleRepository _sales;
+  final CustomerPaymentRepository _payments;
   final BonusEngine? _bonusOverride;
   final void Function(String reason) _syncTrigger;
 
@@ -178,6 +183,7 @@ class SaleLedgerService {
     Sale sale,
     List<SaleItem> newItems,
   ) async {
+    await _requireLocal(sale);
     final updated = sale.withEditedItems(newItems);
     await _writeWithStock(
       saleId: sale.id,
@@ -220,6 +226,7 @@ class SaleLedgerService {
   /// and the customer's credit, bonus and totals are reversed. Throws
   /// [SaleLedgerException] when nothing was deleted.
   Future<SaleDeleteResult> deleteSale(Sale sale) async {
+    await _requireLocal(sale);
     final existing = {for (final p in await _products.getAllProducts()) p.id};
     final missing = baseUnitsByProduct(sale.items)
         .keys
@@ -251,8 +258,69 @@ class SaleLedgerService {
       }
       _customerChanged('customer_updated');
     }
+    try {
+      await ReceiptPrintService().remove([sale.id]);
+    } catch (e) {
+      debugPrint('SaleLedgerService: print count cleanup failed: $e');
+    }
     _syncTrigger('receipt_deleted');
     return SaleDeleteResult(missingProducts: missing, customerWarning: warning);
+  }
+
+  // ======================= DETAILS =======================
+
+  /// Whether a repayment was ever recorded against [saleId] (the payment
+  /// log would raise its paid amount back after a switch to Pay Later).
+  Future<bool> hasRepayments(String saleId) async {
+    for (final entry in await _payments.getAll()) {
+      if (entry.saleIds.contains(saleId)) return true;
+    }
+    return false;
+  }
+
+  /// Saves receipt details edited without touching its lines (customer,
+  /// payment method, date). When what was paid changed (a paid sale moved
+  /// to Pay Later) the customer's bonus is re-checked, as for an edit.
+  /// Throws [SaleLedgerException] when the receipt is not on this phone
+  /// or could not be saved.
+  Future<SaleWriteResult> updateSaleDetails(Sale sale, Sale updated) async {
+    await _requireLocal(sale);
+    if (updated.paymentMethod == kPaymentPayLater &&
+        sale.paymentMethod != kPaymentPayLater &&
+        updated.customerId == null) {
+      throw const SaleLedgerException(
+          'Pay Later needs a customer on the receipt.');
+    }
+    if (!await _sales.updateSale(updated)) {
+      throw const SaleLedgerException('Failed to update receipt.');
+    }
+
+    var saved = updated;
+    String? warning;
+    final paidChanged =
+        (updated.amountPaid - sale.amountPaid).abs() > _epsilon;
+    if (paidChanged && updated.customerId != null) {
+      try {
+        final bonusDelta = await _bonus.adjustForEditedSale(sale, updated);
+        if (bonusDelta != null && bonusDelta.abs() > _epsilon) {
+          final earned = sale.bonusEarned + bonusDelta;
+          saved = updated.copyWith(bonusEarned: earned > 0 ? earned : 0);
+          await _sales.updateSale(saved);
+        }
+      } catch (e) {
+        debugPrint('SaleLedgerService: customer details adjust failed: $e');
+        warning = 'Receipt updated, but the customer\'s rewards could not '
+            'be updated.';
+      }
+    }
+    if (sale.customerId != null || updated.customerId != null) {
+      _customerChanged('customer_updated', sales: paidChanged);
+    }
+    _syncTrigger('receipt_details_updated');
+    return SaleWriteResult(
+      sale: (await _sales.getSaleById(sale.id)) ?? saved,
+      customerWarning: warning,
+    );
   }
 
   // ======================= REPAYMENT =======================
@@ -302,6 +370,16 @@ class SaleLedgerService {
   }
 
   // ======================= INTERNALS =======================
+
+  /// Refuses receipts this phone does not hold (cloud-only history):
+  /// moving stock for them would corrupt the counts.
+  Future<void> _requireLocal(Sale sale) async {
+    if (await _sales.getSaleById(sale.id) == null) {
+      throw const SaleLedgerException(
+          'This receipt is not stored on this phone, so it cannot be '
+          'changed here.');
+    }
+  }
 
   /// Applies the stock change of [oldItems] -> [newItems],
   /// refits the package buckets, then runs [write]. When [write] fails

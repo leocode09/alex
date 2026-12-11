@@ -197,4 +197,63 @@ void main() {
       expect(await sales.getSaleById('s1'), isNotNull);
     });
   });
+
+  group('cloud-only receipts', () {
+    test('edits and deletes of a receipt not on this phone change nothing',
+        () async {
+      final sale = testSale('cloud', total: 200, items: [_line('p1', 2, 100)]);
+      await expectLater(
+        service.updateSaleItems(sale, [_line('p1', 1, 100)]),
+        throwsA(isA<SaleLedgerException>()),
+      );
+      await expectLater(
+        service.deleteSale(sale),
+        throwsA(isA<SaleLedgerException>()),
+      );
+      await expectLater(
+        service.updateSaleDetails(sale, sale.withPaymentMethod('Card')),
+        throwsA(isA<SaleLedgerException>()),
+      );
+      expect(await stockOf('p1'), 10);
+      expect(await sales.getSaleById('cloud'), isNull);
+    });
+  });
+
+  group('updateSaleDetails', () {
+    test('a paid sale moved to Pay Later becomes fully due', () async {
+      final sale = testSale('s1', total: 100, items: [_line('p1', 1, 100)]);
+      await service.commitSale(sale);
+      expect(await service.hasRepayments('s1'), isFalse);
+
+      final result = await service.updateSaleDetails(
+          sale, sale.withPaymentMethod(kPaymentPayLater));
+      expect(result.sale.paymentMethod, kPaymentPayLater);
+      expect(result.sale.amountDue, 100);
+      expect(await sales.getCustomerAmountDue('c1'), 100);
+      expect(syncReasons.last, 'receipt_details_updated');
+    });
+
+    test('Pay Later without a customer is refused', () async {
+      final sale = testSale('s1',
+          total: 100, customerId: null, items: [_line('p1', 1, 100)]);
+      await service.commitSale(sale);
+      await expectLater(
+        service.updateSaleDetails(
+            sale, sale.withPaymentMethod(kPaymentPayLater)),
+        throwsA(isA<SaleLedgerException>()),
+      );
+      expect((await sales.getSaleById('s1'))!.paymentMethod, 'Cash');
+    });
+
+    test('a repaid sale reports its repayments', () async {
+      final sale = testSale('s1',
+          total: 100,
+          paid: 0,
+          method: kPaymentPayLater,
+          items: [_line('p1', 1, 100)]);
+      await service.commitSale(sale);
+      await service.recordRepayment(customerId: 'c1', amount: 100);
+      expect(await service.hasRepayments('s1'), isTrue);
+    });
+  });
 }

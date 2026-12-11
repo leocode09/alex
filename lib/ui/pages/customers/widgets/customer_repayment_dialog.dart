@@ -31,13 +31,8 @@ Future<void> reprintRepaidReceipts(
   final receiptPrintService = ReceiptPrintService();
   for (final sale in updatedSales) {
     try {
-      final next = await receiptPrintService.getNextPrintNumber(sale.id);
-      await printerService.printReceipt(
-        sale,
-        receiptSettings,
-        printNumber: next,
-      );
-      await receiptPrintService.markPrinted(sale.id, printNumber: next);
+      await receiptPrintService.printSale(
+          printerService, sale, receiptSettings);
     } catch (_) {
       // One failed printout must not block the rest of the batch.
     }

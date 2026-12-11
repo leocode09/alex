@@ -1,4 +1,5 @@
 import 'package:alex/models/account_state.dart';
+import 'package:alex/models/sale.dart';
 import 'package:alex/providers/account_provider.dart';
 import 'package:alex/providers/expense_provider.dart';
 import 'package:alex/providers/product_provider.dart';
@@ -14,6 +15,8 @@ import 'package:alex/ui/pages/hardware/printer_page.dart';
 import 'package:alex/ui/pages/inventory/inventory_page.dart';
 import 'package:alex/ui/pages/products/product_catalog_page.dart';
 import 'package:alex/ui/pages/reports/reports_page.dart';
+import 'package:alex/ui/pages/sales/receipt_preview_page.dart';
+import 'package:alex/ui/pages/sales/sales_page.dart';
 import 'package:alex/ui/pages/security/time_lock_page.dart';
 import 'package:alex/ui/pages/settings/bonus_rule_page.dart';
 import 'package:alex/ui/pages/settings/help_center_page.dart';
@@ -43,6 +46,29 @@ void main() {
     'PIN setup': () => const PinSetupPage(),
     'PIN preferences': () => const PinPreferencesPage(),
     'Time tamper': () => const TimeLockPage(hasPin: true),
+    'Sales': () => const SalesPage(),
+    'Receipt (cloud archive)': () => ReceiptPreviewPage(
+          readOnly: true,
+          sale: Sale(
+            id: 'sale-0001',
+            items: [
+              SaleItem(
+                productId: 'p1',
+                productName: 'Rice',
+                quantity: 2,
+                price: 3,
+                costPrice: 2,
+              ),
+            ],
+            total: 6,
+            paymentMethod: kPaymentPayLater,
+            amountPaid: 0,
+            customerId: 'c1',
+            customerNameSnapshot: 'Aline',
+            employeeId: 'till',
+            createdAt: DateTime(2026, 12, 1),
+          ),
+        ),
   };
 
   const owner = AccountState(

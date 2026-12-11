@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import '../services/cloud/account_service.dart';
+import '../services/cloud/shop_service.dart';
 import '../services/data_sync_triggers.dart';
 import '../services/shop_app_settings_service.dart';
 import '../services/sync_event_bus.dart';
@@ -8,6 +10,8 @@ import '../utils/money_format.dart';
 import 'sync_events_provider.dart';
 
 class ReceiptSettings {
+  /// Receipt header name. Blank (the default) prints the business name
+  /// from the account instead: see [headerName].
   final String shopName;
   final String addressLine1;
   final String addressLine2;
@@ -19,7 +23,7 @@ class ReceiptSettings {
   final MoneyFormat money;
 
   ReceiptSettings({
-    this.shopName = 'Alex Shop',
+    this.shopName = '',
     this.addressLine1 = '',
     this.addressLine2 = '',
     this.phone = '',
@@ -45,6 +49,14 @@ class ReceiptSettings {
     );
   }
 
+  /// The name printed at the top of the receipt: the saved header, or
+  /// [fallback] (the business name on the account) when it was left blank.
+  String headerName([String? fallback]) {
+    final own = shopName.trim();
+    if (own.isNotEmpty) return own;
+    return (fallback ?? '').trim();
+  }
+
   Map<String, dynamic> toMap() {
     return {
       'shopName': shopName,
@@ -58,7 +70,7 @@ class ReceiptSettings {
 
   factory ReceiptSettings.fromMap(Map<String, dynamic> map) {
     return ReceiptSettings(
-      shopName: map['shopName'] ?? 'Alex Shop',
+      shopName: (map['shopName'] as String?) ?? '',
       addressLine1: map['addressLine1'] ?? '',
       addressLine2: map['addressLine2'] ?? '',
       phone: map['phone'] ?? '',
@@ -128,6 +140,14 @@ class ReceiptSettingsNotifier extends StateNotifier<ReceiptSettings> {
     DataSyncTriggers.trigger(reason: 'receipt_settings_updated');
     return true;
   }
+}
+
+/// The business name on this device's account (live, else the cached
+/// copy from the last sign-in), for receipts whose header name is blank.
+String? accountShopName() {
+  final live = AccountService().current.shopName;
+  if ((live ?? '').trim().isNotEmpty) return live;
+  return ShopService().cachedShopName;
 }
 
 final receiptSettingsProvider =

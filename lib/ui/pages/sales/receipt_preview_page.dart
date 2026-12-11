@@ -5,28 +5,37 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:intl/intl.dart';
 import 'package:share_plus/share_plus.dart';
-import '../../../models/sale.dart';
-import '../../../models/product.dart';
-import '../../../providers/customer_provider.dart';
-import '../../../providers/receipt_provider.dart';
-import '../../../providers/printer_provider.dart';
-import '../../../providers/sale_provider.dart';
-import '../../../providers/inventory_movement_provider.dart';
-import '../../../providers/product_provider.dart';
+
 import '../../../helpers/license_gate.dart';
 import '../../../helpers/pin_protection.dart';
+import '../../../models/customer.dart';
 import '../../../models/license_policy.dart';
+import '../../../models/product.dart';
+import '../../../models/sale.dart';
+import '../../../providers/customer_provider.dart';
+import '../../../providers/inventory_movement_provider.dart';
+import '../../../providers/printer_provider.dart';
+import '../../../providers/product_provider.dart';
+import '../../../providers/receipt_provider.dart';
+import '../../../providers/sale_provider.dart';
 import '../../../services/bonus_rule_service.dart';
 import '../../../services/pin_service.dart';
+import '../../../services/receipt_document.dart';
 import '../../../services/receipt_print_service.dart';
-import '../../../services/data_sync_triggers.dart';
-import '../../../utils/money_format.dart';
 import '../../../services/sale_ledger_service.dart';
+import '../../../utils/money_format.dart';
 import '../../design_system/app_theme_extensions.dart';
 import '../../design_system/app_tokens.dart';
+import '../../design_system/widgets/app_panel.dart';
+import '../../design_system/widgets/app_search_field.dart';
 import '../../widgets/printer_picker_dialog.dart';
+import 'catalog_entry.dart';
 import 'widgets/customer_picker_sheet.dart';
 
+/// One receipt: a 320 px thermal-paper preview built from the same
+/// [ReceiptDocument] the printer and the shared text use, with the profit
+/// in a staff-only panel below the paper. Lines can be edited, added and
+/// removed, and the receipt deleted, unless [readOnly].
 class ReceiptPreviewPage extends ConsumerStatefulWidget {
   final Sale sale;
 
@@ -48,26 +57,50 @@ class ReceiptPreviewPage extends ConsumerStatefulWidget {
 class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
   late Sale _sale;
 
+  static const TextStyle _mono = TextStyle(
+    fontFamily: AppTokens.fontMono,
+    fontSize: 12,
+    height: 1.35,
+    color: AppTokens.ink,
+  );
+
   @override
   void initState() {
     super.initState();
     _sale = widget.sale;
   }
 
+  Customer? _customer() {
+    final id = _sale.customerId;
+    if (id == null) return null;
+    return ref.watch(customerByIdProvider(id)).asData?.value;
+  }
+
+  ReceiptDocument _document(ReceiptSettings settings, {Customer? customer}) {
+    return ReceiptDocument.build(
+      _sale,
+      settings,
+      customer: customer,
+      bonusRuleEnabled: ref.read(bonusRuleProvider).enabled,
+      fallbackShopName: accountShopName(),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final settings = ref.watch(receiptSettingsProvider);
-    final bonusRuleEnabled = ref.watch(bonusRuleProvider).enabled;
+    ref.watch(bonusRuleProvider);
+    ref.watch(moneyFormatProvider);
+    final colors = Theme.of(context).colorScheme;
+    final document = _document(settings, customer: _customer());
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Receipt',
-            style: TextStyle(fontWeight: FontWeight.w600)),
+        title: const Text('Receipt'),
         actions: [
           if (!widget.readOnly) ...[
             IconButton(
-              icon: Icon(Icons.delete_outline,
-                  color: Theme.of(context).colorScheme.error),
+              icon: Icon(Icons.delete_outline, color: colors.error),
               tooltip: 'Delete Receipt',
               onPressed: () => _deleteReceipt(context),
             ),
@@ -84,327 +117,57 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
           ),
         ],
       ),
-      backgroundColor: Theme.of(context).colorScheme.surfaceContainerLow,
+      backgroundColor: colors.surfaceContainerLow,
       body: Column(
         children: [
           Expanded(
             child: SingleChildScrollView(
-              padding: const EdgeInsets.symmetric(vertical: 24, horizontal: 16),
+              padding: const EdgeInsets.symmetric(
+                  vertical: AppTokens.space4, horizontal: AppTokens.space3),
               child: Center(
-                child: Container(
-                  width: 320,
-                  padding: const EdgeInsets.fromLTRB(20, 22, 20, 22),
-                  decoration: BoxDecoration(
-                    // Paper on purpose: it previews thermal paper.
-                    color: AppTokens.paper,
-                    border: Border.all(
-                      color: Theme.of(context).colorScheme.outlineVariant,
-                    ),
-                  ),
-                  child: DefaultTextStyle(
-                    style: const TextStyle(
-                      fontFamily: 'IBMPlexMono',
-                      fontSize: 12,
-                      height: 1.35,
-                      color: AppTokens.ink,
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        // ===== HEADER =====
-                        Text(
-                          settings.shopName.toUpperCase(),
-                          style: const TextStyle(
-                            fontFamily: 'IBMPlexMono',
-                            fontSize: 16,
-                            fontWeight: FontWeight.w700,
-                            letterSpacing: 1.2,
-                            color: AppTokens.ink,
-                          ),
-                          textAlign: TextAlign.center,
-                        ),
-                        if (settings.addressLine1.isNotEmpty ||
-                            settings.addressLine2.isNotEmpty)
-                          Padding(
-                            padding: const EdgeInsets.only(top: 2),
-                            child: Text(
-                              [
-                                if (settings.addressLine1.isNotEmpty)
-                                  settings.addressLine1,
-                                if (settings.addressLine2.isNotEmpty)
-                                  settings.addressLine2,
-                              ].join(' · '),
-                              textAlign: TextAlign.center,
-                            ),
-                          ),
-                        if (settings.phone.isNotEmpty)
-                          Text(
-                            settings.phone,
+                child: Column(
+                  children: [
+                    if (widget.readOnly)
+                      SizedBox(
+                        width: 320,
+                        child: Padding(
+                          padding:
+                              const EdgeInsets.only(bottom: AppTokens.space2),
+                          child: Text(
+                            'From the cloud archive: view and reprint only.',
                             textAlign: TextAlign.center,
-                          ),
-
-                        // ===== META =====
-                        const _DashedDivider(),
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            Text(
-                              DateFormat('d MMM y HH:mm')
-                                  .format(_sale.createdAt),
-                            ),
-                            Text(
-                              '#${_sale.id.substring(0, 6)}',
-                              style: const TextStyle(
-                                fontFamily: 'IBMPlexMono',
-                                fontWeight: FontWeight.w600,
-                                color: AppTokens.ink,
-                              ),
-                            ),
-                          ],
-                        ),
-
-                        // ===== PARTIES =====
-                        if ((_sale.employeeId.trim().isNotEmpty &&
-                                _sale.employeeId != 'default-employee') ||
-                            _sale.customerId != null) ...[
-                          const _DashedDivider(),
-                          if (_sale.employeeId.trim().isNotEmpty &&
-                              _sale.employeeId != 'default-employee')
-                            Text('Seller: ${_sale.employeeId}'),
-                          if (_sale.customerId != null) _buildCustomerBlock(),
-                        ],
-
-                        // ===== ITEMS =====
-                        const _DashedDivider(),
-                        ..._sale.items.asMap().entries.map((entry) {
-                          final index = entry.key;
-                          final item = entry.value;
-                          return _buildItemRow(context, index, item);
-                        }),
-                        if (!widget.readOnly)
-                        Padding(
-                          padding: const EdgeInsets.only(top: 6, bottom: 2),
-                          child: OutlinedButton.icon(
-                            onPressed: () => _showAddItemDialog(context),
-                            icon: const Icon(Icons.add, size: 16),
-                            label: const Text('Add Item'),
-                            style: OutlinedButton.styleFrom(
-                              foregroundColor: AppTokens.ink,
-                              side: const BorderSide(
-                                color: AppTokens.line,
-                              ),
-                              padding: const EdgeInsets.symmetric(vertical: 4),
-                              minimumSize: const Size(double.infinity, 32),
-                              textStyle: const TextStyle(
-                                fontFamily: 'IBMPlexMono',
-                                fontSize: 12,
-                                fontWeight: FontWeight.w600,
-                              ),
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(AppTokens.radiusS),
-                              ),
-                            ),
+                            style: TextStyle(color: context.appExtras.muted),
                           ),
                         ),
-
-                        // ===== TOTALS =====
-                        const _DashedDivider(),
-                        if (_sale.creditApplied > 0) ...[
-                          _buildLineRow(
-                            'Subtotal',
-                            formatMoney(_sale.total + _sale.creditApplied),
-                          ),
-                          _buildLineRow(
-                            'Credit applied',
-                            '-${formatMoney(_sale.creditApplied)}',
-                          ),
-                          const SizedBox(height: 2),
-                        ],
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            const Text(
-                              'TOTAL',
-                              style: TextStyle(
-                                fontFamily: 'IBMPlexMono',
-                                fontSize: 18,
-                                fontWeight: FontWeight.w700,
-                                letterSpacing: 0.8,
-                                color: AppTokens.ink,
-                              ),
-                            ),
-                            Text(
-                              formatMoney(_sale.total),
-                              style: const TextStyle(
-                                fontFamily: 'IBMPlexMono',
-                                fontSize: 18,
-                                fontWeight: FontWeight.w700,
-                                color: AppTokens.ink,
-                              ),
-                            ),
-                          ],
-                        ),
-                        Builder(builder: (_) {
-                          final profit = _computeSaleProfit(_sale);
-                          if (profit == null) return const SizedBox.shrink();
-                          return Padding(
-                            padding: const EdgeInsets.only(top: 2),
-                            child: Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                const Text(
-                                  'Profit',
-                                  style: TextStyle(
-                                    fontFamily: 'IBMPlexMono',
-                                    fontSize: 11,
-                                    color: AppTokens.mutedText,
-                                  ),
-                                ),
-                                Text(
-                                  formatMoney(profit),
-                                  style: TextStyle(
-                                    fontFamily: 'IBMPlexMono',
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w600,
-                                    color: profit >= 0
-                                        ? AppTokens.success
-                                        : AppTokens.danger,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          );
-                        }),
-                        const SizedBox(height: 4),
-
-                        // Payment block: Cash + Change for cash, otherwise method + amount
-                        if (_sale.paymentMethod == 'Cash' &&
-                            _sale.cashReceived != null) ...[
-                          _buildLineRow(
-                            'Cash Received',
-                            formatMoney(_sale.cashReceived!),
-                          ),
-                          if (_sale.change != null && _sale.change! > 0)
-                            _buildLineRow(
-                              'Change Due',
-                              formatMoney(_sale.change!),
-                              bold: true,
-                            ),
-                        ] else
-                          _buildLineRow(
-                            _sale.paymentMethod,
-                            formatMoney(_sale.amountPaid),
-                          ),
-
-                        // Pay-later / partial: only show Paid + Amount Due
-                        // when not already covered by the cash branch above.
-                        if (!_sale.isPaidInFull) ...[
-                          if (!(_sale.paymentMethod == 'Cash' &&
-                              _sale.cashReceived != null))
-                            _buildLineRow(
-                              'Paid',
-                              formatMoney(_sale.amountPaid),
-                            ),
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                            children: [
-                              const Text(
-                                'Amount Due',
-                                style: TextStyle(
-                                  fontFamily: 'IBMPlexMono',
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w700,
-                                  color: Color(0xFFC62828),
-                                ),
-                              ),
-                              Text(
-                                formatMoney(_sale.amountDue),
-                                style: const TextStyle(
-                                  fontFamily: 'IBMPlexMono',
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w700,
-                                  color: Color(0xFFC62828),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ],
-
-                        // ===== REWARDS =====
-                        if (bonusRuleEnabled &&
-                            _sale.customerId != null &&
-                            (_sale.bonusEarned > 0 ||
-                                _sale.customerCreditBalanceAfter > 0 ||
-                                _sale.customerTotalSpentAfter > 0)) ...[
-                          const _DashedDivider(),
-                          const Text(
-                            'REWARDS',
-                            textAlign: TextAlign.center,
-                            style: TextStyle(
-                              fontFamily: 'IBMPlexMono',
-                              fontWeight: FontWeight.w700,
-                              letterSpacing: 1,
-                              color: AppTokens.ink,
-                            ),
-                          ),
-                          const SizedBox(height: 2),
-                          if (_sale.bonusEarned > 0)
-                            _buildLineRow(
-                              'Bonus earned',
-                              '+${formatMoney(_sale.bonusEarned)}',
-                              bold: true,
-                            ),
-                          if (_sale.customerCreditBalanceAfter > 0 ||
-                              _sale.bonusEarned > 0 ||
-                              _sale.creditApplied > 0)
-                            _buildLineRow(
-                              'Credit balance',
-                              formatMoney(_sale.customerCreditBalanceAfter),
-                            ),
-                          if (_sale.customerTotalSpentAfter > 0)
-                            _buildLineRow(
-                              'Lifetime spent',
-                              formatMoney(_sale.customerTotalSpentAfter),
-                            ),
-                        ],
-
-                        // ===== FOOTER =====
-                        const _DashedDivider(),
-                        Text(
-                          settings.footerMessage,
-                          textAlign: TextAlign.center,
-                          style: const TextStyle(
-                            fontFamily: 'IBMPlexMono',
-                            fontSize: 13,
-                            fontWeight: FontWeight.w700,
-                            letterSpacing: 0.6,
-                            color: AppTokens.ink,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
+                      ),
+                    _paper(context, document),
+                    _ProfitPanel(sale: _sale),
+                  ],
                 ),
               ),
             ),
           ),
           Container(
-            color: Theme.of(context).colorScheme.surface,
-            padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 16),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-              children: [
-                _buildActionButton(
-                  icon: Icons.print,
-                  label: 'Print',
-                  onTap: () => _printReceipt(settings),
-                ),
-                _buildActionButton(
-                  icon: Icons.share_outlined,
-                  label: 'Share',
-                  onTap: () => _shareReceipt(settings),
-                ),
-              ],
+            color: colors.surface,
+            padding: const EdgeInsets.symmetric(
+                vertical: AppTokens.space2, horizontal: AppTokens.space3),
+            child: SafeArea(
+              top: false,
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                children: [
+                  TextButton.icon(
+                    onPressed: () => _printReceipt(settings),
+                    icon: const Icon(Icons.print),
+                    label: const Text('Print'),
+                  ),
+                  TextButton.icon(
+                    onPressed: () => _shareReceipt(document, settings),
+                    icon: const Icon(Icons.share_outlined),
+                    label: const Text('Share'),
+                  ),
+                ],
+              ),
             ),
           ),
         ],
@@ -412,234 +175,219 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
     );
   }
 
-  Widget _buildLineRow(String label, String value, {bool bold = false}) {
-    final style = TextStyle(
-      fontFamily: 'IBMPlexMono',
-      fontSize: 12,
-      fontWeight: bold ? FontWeight.w700 : FontWeight.w400,
-      color: AppTokens.ink,
-    );
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 1),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: [
-          Text(label, style: style),
-          Text(value, style: style),
-        ],
+  // ======================= PAPER =======================
+
+  Widget _paper(BuildContext context, ReceiptDocument document) {
+    return Container(
+      width: 320,
+      padding: const EdgeInsets.fromLTRB(20, 22, 20, 22),
+      decoration: BoxDecoration(
+        // Paper on purpose, in both themes: it previews thermal paper.
+        color: AppTokens.paper,
+        border: Border.all(
+          color: Theme.of(context).colorScheme.outlineVariant,
+          width: AppTokens.border,
+        ),
       ),
-    );
-  }
-
-  Widget _buildItemRow(BuildContext context, int index, SaleItem item) {
-    final canSingleLine =
-        item.quantity == 1 && (item.discount == null || item.discount == 0);
-    final lineNumber = '${index + 1}.';
-    final numberedName = '$lineNumber ${item.productName}';
-
-    return InkWell(
-      onTap: widget.readOnly ? null : () => _editItem(context, index, item),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 3),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
+      child: DefaultTextStyle(
+        style: _mono,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  if (canSingleLine)
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        Expanded(
-                          child: Text(
-                            numberedName,
-                            style: const TextStyle(
-                              fontFamily: 'IBMPlexMono',
-                              fontWeight: FontWeight.w600,
-                              color: AppTokens.ink,
-                            ),
-                          ),
-                        ),
-                        Text(
-                          formatMoney(item.subtotal),
-                          style: const TextStyle(
-                            fontFamily: 'IBMPlexMono',
-                            fontWeight: FontWeight.w700,
-                            color: AppTokens.ink,
-                          ),
-                        ),
-                      ],
-                    )
-                  else ...[
-                    Text(
-                      numberedName,
-                      style: const TextStyle(
-                        fontFamily: 'IBMPlexMono',
-                        fontWeight: FontWeight.w600,
-                        color: AppTokens.ink,
-                      ),
-                    ),
-                    Padding(
-                      padding: const EdgeInsets.only(left: 12, top: 1),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          Text(
-                            '${item.quantity} x ${formatMoney(item.price)}',
-                            style: const TextStyle(
-                              fontFamily: 'IBMPlexMono',
-                              color: AppTokens.mutedText,
-                            ),
-                          ),
-                          Text(
-                            formatMoney(item.subtotal),
-                            style: const TextStyle(
-                              fontFamily: 'IBMPlexMono',
-                              fontWeight: FontWeight.w700,
-                              color: AppTokens.ink,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                  if (item.profit != null)
-                    Padding(
-                      padding: const EdgeInsets.only(left: 12, top: 1),
-                      child: Text(
-                        'Profit: ${formatMoney(item.profit!)}',
-                        style: TextStyle(
-                          fontFamily: 'IBMPlexMono',
-                          fontSize: 10,
-                          color: item.profit! >= 0
-                              ? AppTokens.success
-                              : AppTokens.danger,
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-            ),
+            for (final line in document.header) _line(line),
+            const _DashedDivider(),
+            for (final item in document.items) _itemRow(context, item),
             if (!widget.readOnly)
-            SizedBox(
-              width: 24,
-              child: IconButton(
-                icon: const Icon(Icons.close, size: 14, color: AppTokens.mutedText),
-                padding: EdgeInsets.zero,
-                constraints: const BoxConstraints(),
-                visualDensity: VisualDensity.compact,
-                tooltip: 'Remove item',
-                onPressed: () => _removeItem(context, index),
+              Padding(
+                padding: const EdgeInsets.only(top: 6, bottom: 2),
+                child: OutlinedButton.icon(
+                  onPressed: () => _showAddItemDialog(context),
+                  icon: const Icon(Icons.add, size: 16),
+                  label: const Text('Add Item'),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: AppTokens.ink,
+                    side: const BorderSide(
+                        color: AppTokens.line, width: AppTokens.border),
+                    padding: const EdgeInsets.symmetric(vertical: 4),
+                    minimumSize: const Size(double.infinity, 32),
+                    textStyle: _mono.copyWith(fontWeight: FontWeight.w600),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(AppTokens.radiusS),
+                    ),
+                  ),
+                ),
               ),
-            ),
+            const _DashedDivider(),
+            for (final line in document.footer) _line(line),
           ],
         ),
       ),
     );
   }
 
-  Widget _buildCustomerBlock() {
-    final rawId = _sale.customerId!;
-    final looksLikeId = rawId.startsWith('cust_');
-    const nameStyle = TextStyle(
-      fontFamily: 'IBMPlexMono',
-      fontSize: 12,
-      color: AppTokens.ink,
-    );
-    const subStyle = TextStyle(
-      fontFamily: 'IBMPlexMono',
-      fontSize: 11,
-      color: AppTokens.mutedText,
-    );
-    if (!looksLikeId) {
-      return Text('Customer: $rawId', style: nameStyle);
+  Widget _line(ReceiptLine line) {
+    switch (line) {
+      case ReceiptTitle(:final text):
+        return Text(
+          text,
+          textAlign: TextAlign.center,
+          style: _mono.copyWith(
+              fontSize: 16, fontWeight: FontWeight.w700, letterSpacing: 1.2),
+        );
+      case ReceiptCentered(:final text, :final bold):
+        return Padding(
+          padding: EdgeInsets.only(top: bold ? 2 : 0),
+          child: Text(
+            text,
+            textAlign: TextAlign.center,
+            style: bold
+                ? _mono.copyWith(
+                    fontWeight: FontWeight.w700, letterSpacing: 0.6)
+                : null,
+          ),
+        );
+      case ReceiptText(:final text, :final indent, :final muted):
+        return Padding(
+          padding: EdgeInsets.only(left: 12.0 * indent),
+          child: Text(
+            text,
+            style: muted
+                ? _mono.copyWith(fontSize: 11, color: AppTokens.mutedText)
+                : null,
+          ),
+        );
+      case ReceiptMeta(:final date, :final reference):
+        return Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Text(date),
+            Text(reference, style: _mono.copyWith(fontWeight: FontWeight.w600)),
+          ],
+        );
+      case ReceiptPair(:final label, :final value, :final emphasis):
+        final style = switch (emphasis) {
+          ReceiptEmphasis.normal => _mono,
+          ReceiptEmphasis.bold => _mono.copyWith(fontWeight: FontWeight.w700),
+          ReceiptEmphasis.total => _mono.copyWith(
+              fontSize: 18, fontWeight: FontWeight.w700, letterSpacing: 0.8),
+          ReceiptEmphasis.alert => _mono.copyWith(
+              fontSize: 13,
+              fontWeight: FontWeight.w700,
+              color: AppTokens.danger),
+        };
+        return Padding(
+          padding: const EdgeInsets.symmetric(vertical: 1),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Flexible(child: Text(label, style: style)),
+              Text(value, style: style),
+            ],
+          ),
+        );
+      case ReceiptItemLine():
+        return const SizedBox.shrink();
+      case ReceiptDivider():
+        return const _DashedDivider();
     }
-    final async = ref.watch(customerByIdProvider(rawId));
-    final displayName = async.asData?.value?.name ??
-        _sale.customerNameSnapshot ??
-        rawId;
-    final phone = async.asData?.value?.phone;
-    final email = async.asData?.value?.email;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text('Customer: $displayName', style: nameStyle),
-        if ((phone ?? '').isNotEmpty)
-          Padding(
-            padding: const EdgeInsets.only(left: 12),
-            child: Text(phone!, style: subStyle),
-          ),
-        if ((email ?? '').isNotEmpty)
-          Padding(
-            padding: const EdgeInsets.only(left: 12),
-            child: Text(email!, style: subStyle),
-          ),
-      ],
-    );
   }
 
-  Widget _buildActionButton(
-      {required IconData icon,
-      required String label,
-      required VoidCallback onTap}) {
+  Widget _itemRow(BuildContext context, ReceiptItemLine line) {
+    final bold = _mono.copyWith(fontWeight: FontWeight.w600);
+    final amount = Text(line.amount,
+        style: _mono.copyWith(fontWeight: FontWeight.w700));
     return InkWell(
-      onTap: onTap,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(icon, color: Theme.of(context).colorScheme.primary),
-          const SizedBox(height: 4),
-          Text(
-            label,
-            style: TextStyle(
-              color: Theme.of(context).colorScheme.primary,
-              fontWeight: FontWeight.bold,
+      onTap: widget.readOnly
+          ? null
+          : () => _editItem(context, line.index, _sale.items[line.index]),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 3),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(
+              child: line.singleLine
+                  ? Row(
+                      children: [
+                        Expanded(child: Text(line.name, style: bold)),
+                        amount,
+                      ],
+                    )
+                  : Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(line.name, style: bold),
+                        Padding(
+                          padding: const EdgeInsets.only(left: 12, top: 1),
+                          child: Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Text(line.detail!,
+                                  style: _mono.copyWith(
+                                      color: AppTokens.mutedText)),
+                              amount,
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
             ),
-          ),
-        ],
+            if (!widget.readOnly)
+              SizedBox(
+                width: 24,
+                child: IconButton(
+                  icon: const Icon(Icons.close,
+                      size: 14, color: AppTokens.mutedText),
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(),
+                  visualDensity: VisualDensity.compact,
+                  tooltip: 'Remove item',
+                  onPressed: () => _removeItem(context, line.index),
+                ),
+              ),
+          ],
+        ),
       ),
     );
   }
 
-  double? _computeSaleProfit(Sale sale) {
-    double totalProfit = 0;
-    bool hasCost = false;
-    for (final item in sale.items) {
-      final p = item.profit;
-      if (p != null) {
-        totalProfit += p;
-        hasCost = true;
-      }
-    }
-    return hasCost ? totalProfit : null;
+  // ======================= EDITS =======================
+
+  /// Cloud-archive receipts are never changed here (the ledger service
+  /// also refuses receipts this phone does not hold).
+  bool _refuseReadOnly() {
+    if (!widget.readOnly) return false;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+          content: Text('This receipt is from the cloud archive: view only.')),
+    );
+    return true;
   }
 
-  Future<void> _editItem(BuildContext context, int index, SaleItem item) async {
+  Future<bool> _editPin(String subtitle) async {
     final allowed = await PinProtection.requirePinIfNeeded(
       context,
       isRequired: () => PinService().isPinRequired(PinKeys.editReceipt),
       title: 'Edit Receipt',
-      subtitle: 'Enter PIN to edit receipt items',
+      subtitle: subtitle,
     );
-    if (!allowed) {
-      return;
-    }
-    if (!mounted) {
-      return;
-    }
+    return allowed && mounted;
+  }
+
+  Future<void> _editItem(BuildContext context, int index, SaleItem item) async {
+    if (_refuseReadOnly()) return;
+    if (!await _editPin('Enter PIN to edit receipt items')) return;
 
     final quantityController =
         TextEditingController(text: item.quantity.toString());
-    final priceController =
-        TextEditingController(
+    final priceController = TextEditingController(
         text: item.price.toStringAsFixed(MoneyFormat.current.decimalDigits));
     final nameController = TextEditingController(text: item.productName);
 
-    showDialog(
+    if (!context.mounted) return;
+    await showDialog<void>(
       context: context,
-      builder: (context) => AlertDialog(
+      builder: (dialogContext) => AlertDialog(
         title: const Text('Edit Item'),
         content: Column(
           mainAxisSize: MainAxisSize.min,
@@ -648,16 +396,19 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
               controller: nameController,
               decoration: const InputDecoration(labelText: 'Product Name'),
             ),
-            const SizedBox(height: 16),
+            const SizedBox(height: AppTokens.space3),
             TextField(
               controller: quantityController,
               decoration: const InputDecoration(labelText: 'Quantity'),
               keyboardType: TextInputType.number,
             ),
-            const SizedBox(height: 16),
+            const SizedBox(height: AppTokens.space3),
             TextField(
               controller: priceController,
-              decoration: const InputDecoration(labelText: 'Price'),
+              decoration: InputDecoration(
+                labelText: 'Price',
+                prefixText: '${MoneyFormat.current.symbol} ',
+              ),
               keyboardType:
                   const TextInputType.numberWithOptions(decimal: true),
             ),
@@ -665,27 +416,25 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context),
+            onPressed: () => Navigator.pop(dialogContext),
             child: const Text('Cancel'),
           ),
-          ElevatedButton(
+          FilledButton(
             onPressed: () async {
               final quantity =
                   int.tryParse(quantityController.text) ?? item.quantity;
               final price = double.tryParse(priceController.text) ?? item.price;
               if (quantity <= 0 || price <= 0) {
-                ScaffoldMessenger.of(context).showSnackBar(
+                ScaffoldMessenger.of(dialogContext).showSnackBar(
                   const SnackBar(
                       content:
                           Text('Quantity and price must be greater than 0')),
                 );
                 return;
               }
-
-              final name = nameController.text.isEmpty
+              final name = nameController.text.trim().isEmpty
                   ? item.productName
-                  : nameController.text;
-
+                  : nameController.text.trim();
               final updatedItems = List<SaleItem>.from(_sale.items);
               updatedItems[index] = SaleItem(
                 productId: item.productId,
@@ -697,110 +446,76 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
                 unitsPerPackage: item.unitsPerPackage,
                 costPrice: item.costPrice,
               );
-
               await _updateSaleItems(updatedItems);
-              if (mounted) Navigator.pop(context);
+              if (dialogContext.mounted) Navigator.pop(dialogContext);
             },
             child: const Text('Save'),
           ),
         ],
       ),
     );
+    quantityController.dispose();
+    priceController.dispose();
+    nameController.dispose();
   }
 
   Future<void> _removeItem(BuildContext context, int index) async {
-    final allowed = await PinProtection.requirePinIfNeeded(
-      context,
-      isRequired: () => PinService().isPinRequired(PinKeys.editReceipt),
-      title: 'Edit Receipt',
-      subtitle: 'Enter PIN to remove items',
-    );
-    if (!allowed) {
-      return;
-    }
-    if (!mounted) {
-      return;
-    }
-
+    if (_refuseReadOnly()) return;
+    if (!await _editPin('Enter PIN to remove items')) return;
+    if (!context.mounted) return;
     if (_sale.items.length <= 1) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Cannot remove the last item')),
       );
       return;
     }
-
-    showDialog(
+    final confirmed = await showDialog<bool>(
       context: context,
-      builder: (context) => AlertDialog(
+      builder: (dialogContext) => AlertDialog(
         title: const Text('Remove Item'),
         content:
             Text('Remove ${_sale.items[index].productName} from this receipt?'),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context),
+            onPressed: () => Navigator.pop(dialogContext, false),
             child: const Text('Cancel'),
           ),
           TextButton(
-            onPressed: () async {
-              final updatedItems = List<SaleItem>.from(_sale.items)
-                ..removeAt(index);
-              await _updateSaleItems(updatedItems);
-              if (mounted) Navigator.pop(context);
-            },
-            style: TextButton.styleFrom(foregroundColor: Theme.of(context).colorScheme.error),
+            onPressed: () => Navigator.pop(dialogContext, true),
+            style: TextButton.styleFrom(
+                foregroundColor: Theme.of(dialogContext).colorScheme.error),
             child: const Text('Remove'),
           ),
         ],
       ),
     );
+    if (confirmed != true || !mounted) return;
+    await _updateSaleItems(List<SaleItem>.from(_sale.items)..removeAt(index));
   }
 
   Future<void> _showAddItemDialog(BuildContext context) async {
-    final allowed = await PinProtection.requirePinIfNeeded(
-      context,
-      isRequired: () => PinService().isPinRequired(PinKeys.editReceipt),
-      title: 'Edit Receipt',
-      subtitle: 'Enter PIN to add items',
-    );
-    if (!allowed) {
-      return;
-    }
-    if (!mounted) {
-      return;
-    }
-
-    showDialog(
+    if (_refuseReadOnly()) return;
+    if (!await _editPin('Enter PIN to add items')) return;
+    if (!context.mounted) return;
+    await showDialog<void>(
       context: context,
-      builder: (context) => _AddItemDialog(
-        onItemAdded:
-            (Product product, ProductPackage? package, int quantity) async {
-          final isSinglePkg = package?.id == productPackageSingleItemId;
-          final unitsPerPackage = package?.unitsPerPackage ?? 1;
-          final price = (package != null && !isSinglePkg)
-              ? sellingPriceForPackage(unitPrice: product.price, pkg: package)
-              : product.price;
-          final costPrice = (package != null &&
-                  !isSinglePkg &&
-                  package.packageCostPrice != null)
-              ? package.packageCostPrice! / package.unitsPerPackage
-              : product.costPrice;
+      builder: (_) => _AddItemDialog(
+        onItemAdded: (entry, quantity) async {
+          final product = entry.product;
+          final pkg = entry.isPackage ? entry.package : null;
           final newItem = SaleItem(
             productId: product.id,
-            productName: (package != null && !isSinglePkg)
-                ? '${product.name} (${package.name})'
-                : product.name,
+            productName: entry.isPackage ? entry.displayName : product.name,
             quantity: quantity,
-            price: price,
-            packageId: (package != null && !isSinglePkg) ? package.id : null,
-            packageName:
-                (package != null && !isSinglePkg) ? package.name : null,
-            unitsPerPackage:
-                (package != null && !isSinglePkg) ? unitsPerPackage : null,
-            costPrice: costPrice,
+            price: entry.isPackage ? entry.price : product.price,
+            packageId: pkg?.id,
+            packageName: pkg?.name,
+            unitsPerPackage: pkg?.unitsPerPackage,
+            costPrice: pkg?.packageCostPrice != null
+                ? pkg!.packageCostPrice! / pkg.unitsPerPackage
+                : product.costPrice,
           );
-
-          final updatedItems = List<SaleItem>.from(_sale.items)..add(newItem);
-          await _updateSaleItems(updatedItems);
+          return _updateSaleItems(List<SaleItem>.from(_sale.items)..add(newItem));
         },
       ),
     );
@@ -811,11 +526,12 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
         saleRepository: ref.read(saleRepositoryProvider),
       );
 
-  Future<void> _updateSaleItems(List<SaleItem> updatedItems) async {
+  /// Saves new lines through the ledger service (stock, rollback, the
+  /// customer's credit and bonus, sync). True when saved.
+  Future<bool> _updateSaleItems(List<SaleItem> updatedItems) async {
+    if (_refuseReadOnly()) return false;
     final SaleWriteResult result;
     try {
-      // Stock, the sale row, rollback, the customer's credit / bonus and
-      // the sync trigger all live in the ledger service.
       result = await _ledger().updateSaleItems(_sale, updatedItems);
     } catch (e) {
       if (mounted) {
@@ -823,7 +539,7 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
           SnackBar(content: Text('Error: $e')),
         );
       }
-      return;
+      return false;
     }
 
     // Refresh the sources; derived providers follow them.
@@ -832,22 +548,21 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
     ref.invalidate(inventoryMovementsProvider);
 
     if (mounted) {
-      setState(() {
-        _sale = result.sale;
-      });
+      setState(() => _sale = result.sale);
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content:
-              Text(result.customerWarning ?? 'Items updated successfully'),
+          content: Text(result.customerWarning ?? 'Items updated successfully'),
         ),
       );
     }
+    return true;
   }
 
-  /// Shares the receipt as plain text (WhatsApp, SMS, email…). Never
-  /// includes cost or profit.
-  Future<void> _shareReceipt(ReceiptSettings settings) async {
-    final text = receiptShareText(_sale, settings);
+  /// Shares the receipt as plain text (WhatsApp, SMS, email…). The same
+  /// document as the paper, so never cost or profit.
+  Future<void> _shareReceipt(
+      ReceiptDocument document, ReceiptSettings settings) async {
+    final text = document.toPlainText();
     if (kIsWeb ||
         defaultTargetPlatform == TargetPlatform.windows ||
         defaultTargetPlatform == TargetPlatform.linux) {
@@ -858,22 +573,22 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
       );
       return;
     }
-    await Share.share(text, subject: 'Receipt from ${settings.shopName}');
+    final shop = settings.headerName(accountShopName());
+    await Share.share(
+      text,
+      subject: shop.isEmpty ? 'Receipt' : 'Receipt from $shop',
+    );
   }
 
   Future<void> _deleteReceipt(BuildContext context) async {
+    if (_refuseReadOnly()) return;
     final allowed = await PinProtection.requirePinIfNeeded(
       context,
       isRequired: () => PinService().isPinRequired(PinKeys.deleteReceipt),
       title: 'Delete Receipt',
       subtitle: 'Enter PIN to delete this receipt',
     );
-    if (!allowed) {
-      return;
-    }
-    if (!mounted) {
-      return;
-    }
+    if (!allowed || !context.mounted) return;
 
     final hasCustomer = _sale.customerId != null;
     final shouldDelete = await showDialog<bool>(
@@ -901,12 +616,9 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
         ],
       ),
     );
+    if (shouldDelete != true || !context.mounted) return;
 
-    if (shouldDelete != true || !mounted) {
-      return;
-    }
-
-    final scaffoldMessenger = ScaffoldMessenger.of(context);
+    final messenger = ScaffoldMessenger.of(context);
     final navigator = Navigator.of(context);
     final SaleDeleteResult result;
     try {
@@ -914,26 +626,20 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
       // and the sync trigger all live in the ledger service.
       result = await _ledger().deleteSale(_sale);
     } catch (e) {
-      if (mounted) {
-        scaffoldMessenger.showSnackBar(
-          SnackBar(content: Text('Error deleting receipt: $e')),
-        );
-      }
+      messenger.showSnackBar(
+        SnackBar(content: Text('Error deleting receipt: $e')),
+      );
       return;
     }
 
-    // Refresh the sources; derived providers follow them.
     ref.invalidate(productsProvider);
     ref.invalidate(salesProvider);
     ref.invalidate(inventoryMovementsProvider);
-
-    if (!mounted) {
-      return;
-    }
+    if (!mounted) return;
 
     navigator.pop();
     final missing = result.missingProducts;
-    scaffoldMessenger.showSnackBar(
+    messenger.showSnackBar(
       SnackBar(
         content: Text(
           result.customerWarning ??
@@ -946,222 +652,229 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
   }
 
   Future<void> _showEditSaleDialog(BuildContext context) async {
-    final allowed = await PinProtection.requirePinIfNeeded(
-      context,
-      isRequired: () => PinService().isPinRequired(PinKeys.editReceipt),
-      title: 'Edit Receipt',
-      subtitle: 'Enter PIN to edit receipt details',
-    );
-    if (!allowed) {
-      return;
-    }
-    if (!mounted) {
-      return;
-    }
+    if (_refuseReadOnly()) return;
+    if (!await _editPin('Enter PIN to edit receipt details')) return;
+    final ledger = _ledger();
+    final hasRepayments = await ledger.hasRepayments(_sale.id);
+    if (!context.mounted) return;
 
+    final original = _sale;
     // Moving a receipt that used credit or still has money due to another
     // customer would leave their balances wrong, so it stays put.
     final customerLocked =
-        _sale.creditApplied > 0 || _sale.amountDue > 0.000001;
-    String? customerId = _sale.customerId;
-    String? customerName = _sale.customerNameSnapshot;
-    String paymentMethod = _sale.paymentMethod;
-    final methods = <String>{
-      'Cash',
-      'Card',
-      'Mobile Money',
-      'Other',
-      paymentMethod,
-    }.toList();
-    DateTime selectedDate = _sale.createdAt;
-    TimeOfDay selectedTime = TimeOfDay.fromDateTime(_sale.createdAt);
+        original.creditApplied > 0 || original.amountDue > 0.000001;
+    String? customerId = original.customerId;
+    String? customerName = original.customerNameSnapshot;
+    String paymentMethod = original.paymentMethod;
+    DateTime selectedDate = original.createdAt;
+    TimeOfDay selectedTime = TimeOfDay.fromDateTime(original.createdAt);
 
-    showDialog(
+    final updated = await showDialog<Sale>(
       context: context,
-      builder: (context) => StatefulBuilder(
-        builder: (context, setState) => AlertDialog(
-          title: const Text('Edit Sale Details'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('Customer'),
-                  subtitle: Text(customerLocked
-                      ? '${customerName ?? 'None'} (has credit or amount due)'
-                      : (customerName ?? 'None')),
-                  trailing: customerLocked
-                      ? null
-                      : Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            if (customerId != null)
-                              IconButton(
-                                tooltip: 'Clear customer',
-                                icon: const Icon(Icons.clear),
-                                onPressed: () => setState(() {
-                                  customerId = null;
-                                  customerName = null;
-                                }),
-                              ),
-                            const Icon(Icons.chevron_right),
-                          ],
-                        ),
-                  onTap: customerLocked
-                      ? null
-                      : () async {
-                          final picked =
-                              await showCustomerPickerSheet(context);
-                          if (picked != null) {
-                            setState(() {
-                              customerId = picked.id;
-                              customerName = picked.name;
-                            });
-                          }
-                        },
-                ),
-                const SizedBox(height: 16),
-                DropdownButtonFormField<String>(
-                  value: paymentMethod,
-                  decoration:
-                      const InputDecoration(labelText: 'Payment Method'),
-                  items: methods
-                      .map((m) => DropdownMenuItem(value: m, child: Text(m)))
-                      .toList(),
-                  onChanged: (val) => setState(() => paymentMethod = val!),
-                ),
-                const SizedBox(height: 16),
-                ListTile(
-                  title: const Text('Date & Time'),
-                  subtitle: Text(DateFormat('yyyy-MM-dd HH:mm').format(
-                    DateTime(
-                      selectedDate.year,
-                      selectedDate.month,
-                      selectedDate.day,
-                      selectedTime.hour,
-                      selectedTime.minute,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) {
+          final methods = original.switchablePaymentMethods(
+            hasRepayments: hasRepayments,
+            customerId: customerId,
+          );
+          if (!methods.contains(paymentMethod)) {
+            paymentMethod = original.paymentMethod;
+          }
+          final methodLocked = methods.length == 1;
+          return AlertDialog(
+            title: const Text('Edit Sale Details'),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Customer'),
+                    subtitle: Text(customerLocked
+                        ? '${customerName ?? 'None'} (has credit or amount due)'
+                        : (customerName ?? 'None')),
+                    trailing: customerLocked
+                        ? null
+                        : Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (customerId != null)
+                                IconButton(
+                                  tooltip: 'Clear customer',
+                                  icon: const Icon(Icons.clear),
+                                  onPressed: () => setDialogState(() {
+                                    customerId = null;
+                                    customerName = null;
+                                  }),
+                                ),
+                              const Icon(Icons.chevron_right),
+                            ],
+                          ),
+                    onTap: customerLocked
+                        ? null
+                        : () async {
+                            final picked =
+                                await showCustomerPickerSheet(dialogContext);
+                            if (picked != null) {
+                              setDialogState(() {
+                                customerId = picked.id;
+                                customerName = picked.name;
+                              });
+                            }
+                          },
+                  ),
+                  const SizedBox(height: AppTokens.space3),
+                  DropdownButtonFormField<String>(
+                    key: ValueKey('method-${methods.join('|')}-$paymentMethod'),
+                    initialValue: paymentMethod,
+                    decoration: InputDecoration(
+                      labelText: 'Payment Method',
+                      helperText: methodLocked && !original.isPaidInFull
+                          ? 'Record a payment to settle what is due first.'
+                          : null,
+                      helperMaxLines: 2,
                     ),
-                  )),
-                  trailing: const Icon(Icons.calendar_today),
-                  onTap: () async {
-                    final date = await showDatePicker(
-                      context: context,
-                      initialDate: selectedDate,
-                      firstDate: DateTime(2000),
-                      lastDate: DateTime.now(),
-                    );
-                    if (date != null) {
+                    items: [
+                      for (final m in methods)
+                        DropdownMenuItem(value: m, child: Text(m)),
+                    ],
+                    onChanged: methodLocked
+                        ? null
+                        : (val) => setDialogState(() => paymentMethod = val!),
+                  ),
+                  if (paymentMethod == kPaymentPayLater &&
+                      original.paymentMethod != kPaymentPayLater)
+                    Padding(
+                      padding: const EdgeInsets.only(top: AppTokens.space2),
+                      child: Text(
+                        'The full ${formatMoney(original.total)} becomes due '
+                        'from ${customerName ?? 'the customer'}.',
+                        style: TextStyle(color: context.appExtras.warning),
+                      ),
+                    ),
+                  const SizedBox(height: AppTokens.space3),
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Date & Time'),
+                    subtitle: Text(DateFormat('yyyy-MM-dd HH:mm').format(
+                      DateTime(
+                        selectedDate.year,
+                        selectedDate.month,
+                        selectedDate.day,
+                        selectedTime.hour,
+                        selectedTime.minute,
+                      ),
+                    )),
+                    trailing: const Icon(Icons.calendar_today),
+                    onTap: () async {
+                      final date = await showDatePicker(
+                        context: dialogContext,
+                        initialDate: selectedDate,
+                        firstDate: DateTime(2000),
+                        lastDate: DateTime.now(),
+                      );
+                      if (date == null || !dialogContext.mounted) return;
                       final time = await showTimePicker(
-                        context: context,
+                        context: dialogContext,
                         initialTime: selectedTime,
                       );
                       if (time != null) {
-                        setState(() {
+                        setDialogState(() {
                           selectedDate = date;
                           selectedTime = time;
                         });
                       }
-                    }
-                  },
-                ),
-              ],
+                    },
+                  ),
+                ],
+              ),
             ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('Cancel'),
-            ),
-            ElevatedButton(
-              onPressed: () async {
-                final newDateTime = DateTime(
-                  selectedDate.year,
-                  selectedDate.month,
-                  selectedDate.day,
-                  selectedTime.hour,
-                  selectedTime.minute,
-                );
-
-                final updatedSale = _sale.copyWith(
-                  paymentMethod: paymentMethod,
-                  customerId: customerId,
-                  customerNameSnapshot: customerName,
-                  cashReceived:
-                      paymentMethod == 'Cash' ? _sale.cashReceived : null,
-                  change: paymentMethod == 'Cash' ? _sale.change : null,
-                  createdAt: newDateTime,
-                );
-
-                await ref.read(saleRepositoryProvider).updateSale(updatedSale);
-                DataSyncTriggers.trigger(reason: 'receipt_details_updated');
-
-                // Derived sale providers follow the ledger.
-                ref.invalidate(salesProvider);
-
-                if (mounted) {
-                  this.setState(() {
-                    _sale = updatedSale;
-                  });
-                  Navigator.pop(context);
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('Sale updated successfully')),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialogContext),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                onPressed: () {
+                  if (paymentMethod == kPaymentPayLater &&
+                      original.paymentMethod != kPaymentPayLater &&
+                      customerId == null) {
+                    ScaffoldMessenger.of(dialogContext).showSnackBar(
+                      const SnackBar(
+                          content: Text('Pay Later needs a customer.')),
+                    );
+                    return;
+                  }
+                  Navigator.pop(
+                    dialogContext,
+                    original.withPaymentMethod(paymentMethod).copyWith(
+                          customerId: customerId,
+                          customerNameSnapshot: customerName,
+                          createdAt: DateTime(
+                            selectedDate.year,
+                            selectedDate.month,
+                            selectedDate.day,
+                            selectedTime.hour,
+                            selectedTime.minute,
+                          ),
+                        ),
                   );
-                }
-              },
-              child: const Text('Save'),
-            ),
-          ],
-        ),
+                },
+                child: const Text('Save'),
+              ),
+            ],
+          );
+        },
       ),
+    );
+    if (updated == null || !mounted) return;
+
+    final messenger = ScaffoldMessenger.of(this.context);
+    final SaleWriteResult result;
+    try {
+      result = await ledger.updateSaleDetails(original, updated);
+    } catch (e) {
+      messenger.showSnackBar(SnackBar(content: Text('Error: $e')));
+      return;
+    }
+    ref.invalidate(salesProvider);
+    if (!mounted) return;
+    setState(() => _sale = result.sale);
+    messenger.showSnackBar(
+      SnackBar(
+          content: Text(result.customerWarning ?? 'Sale updated successfully')),
     );
   }
 
+  // ======================= PRINT =======================
+
   Future<void> _printReceipt(ReceiptSettings settings) async {
-    if (!await LicenseGate.ensure(context, FeatureKey.printing)) {
-      return;
-    }
+    if (!await LicenseGate.ensure(context, FeatureKey.printing)) return;
     final printerService = ref.read(printerServiceProvider);
     final receiptPrintService = ReceiptPrintService();
 
     try {
-      final printCount = await receiptPrintService.getPrintCount(_sale.id);
-      final nextPrintNumber = printCount + 1;
-      if (!mounted) {
-        return;
-      }
-
-      if (printCount >= 1) {
+      // A copy was printed already: reprints always need the PIN.
+      if (await receiptPrintService.getPrintCount(_sale.id) >= 1) {
+        if (!mounted) return;
         final allowed = await PinProtection.requirePinIfNeeded(
           context,
           isRequired: () async => true,
           title: 'Reprint Receipt',
           subtitle: 'Enter PIN to reprint this receipt',
         );
-        if (!mounted) {
-          return;
-        }
-        if (!allowed) {
-          return;
-        }
+        if (!allowed || !mounted) return;
       }
 
-      await printerService.printReceipt(
-        _sale,
-        settings,
-        printNumber: nextPrintNumber,
-      );
-      await receiptPrintService.markPrinted(
-        _sale.id,
-        printNumber: nextPrintNumber,
-      );
-
+      // Numbering happens inside the print job, so a concurrent auto-print
+      // cannot also claim the original.
+      final number =
+          await receiptPrintService.printSale(printerService, _sale, settings);
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              'Printing... (${receiptPrintService.buildPrintLabel(nextPrintNumber)})',
-            ),
+                'Printing... (${receiptPrintService.buildPrintLabel(number)})'),
           ),
         );
       }
@@ -1170,366 +883,78 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('Print Error: $e')),
         );
-        showDialog(
+        showDialog<void>(
           context: context,
-          builder: (context) => const PrinterDialog(),
+          builder: (_) => const PrinterDialog(),
         );
       }
     }
   }
 }
 
-class _AddEntry {
-  final Product product;
-  final ProductPackage? package;
-  const _AddEntry(this.product, [this.package]);
+/// Staff-only profit for the receipt, below the paper (never printed or
+/// shared). Hidden when no line has a cost.
+class _ProfitPanel extends StatelessWidget {
+  const _ProfitPanel({required this.sale});
 
-  String get key => '${product.id}_${package?.id ?? ''}';
-}
-
-class _AddItemDialog extends ConsumerStatefulWidget {
-  final Function(Product product, ProductPackage? package, int quantity)
-      onItemAdded;
-
-  const _AddItemDialog({required this.onItemAdded});
-
-  @override
-  ConsumerState<_AddItemDialog> createState() => _AddItemDialogState();
-}
-
-class _AddItemDialogState extends ConsumerState<_AddItemDialog> {
-  final TextEditingController _searchController = TextEditingController();
-  final TextEditingController _quantityController =
-      TextEditingController(text: '1');
-  String _searchQuery = '';
-  _AddEntry? _selectedEntry;
-
-  @override
-  void dispose() {
-    _searchController.dispose();
-    _quantityController.dispose();
-    super.dispose();
-  }
-
-  List<_AddEntry> _buildEntries(List<Product> products) {
-    final entries = <_AddEntry>[];
-    for (final product in products) {
-      if (product.packages.isEmpty) {
-        entries.add(_AddEntry(product));
-      } else {
-        if (product.price > 0) {
-          entries.add(_AddEntry(
-            product,
-            ProductPackage(
-              id: productPackageSingleItemId,
-              name: 'Single',
-              unitsPerPackage: 1,
-            ),
-          ));
-        }
-        for (final pkg in product.packages) {
-          entries.add(_AddEntry(product, pkg));
-        }
-      }
-    }
-    return entries;
-  }
+  final Sale sale;
 
   @override
   Widget build(BuildContext context) {
-    final productsAsync = ref.watch(productsProvider);
+    final lines = [
+      for (var i = 0; i < sale.items.length; i++)
+        if (sale.items[i].profit != null) (i, sale.items[i]),
+    ];
+    if (lines.isEmpty) return const SizedBox.shrink();
+    final extras = context.appExtras;
+    final total = lines.fold<double>(0, (sum, l) => sum + l.$2.profit!);
+    Color tone(double v) => v >= 0 ? extras.success : extras.danger;
 
-    return Dialog(
-      child: Container(
-        width: MediaQuery.of(context).size.width * 0.9,
-        height: MediaQuery.of(context).size.height * 0.8,
-        padding: const EdgeInsets.all(16),
+    return Container(
+      width: 320,
+      margin: const EdgeInsets.only(top: AppTokens.space3),
+      child: AppPanel(
         child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            // Header
             Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                const Text(
-                  'Add Item to Receipt',
-                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                Icon(Icons.lock_outline, size: 16, color: extras.muted),
+                const SizedBox(width: AppTokens.space1),
+                Expanded(
+                  child: Text('Profit (staff only)',
+                      style: TextStyle(
+                          color: extras.muted, fontWeight: FontWeight.w600)),
                 ),
-                IconButton(
-                  icon: const Icon(Icons.close),
-                  onPressed: () => Navigator.pop(context),
+                Text(
+                  formatMoney(total),
+                  style: TextStyle(
+                      color: tone(total), fontWeight: FontWeight.w700),
                 ),
               ],
             ),
-            const SizedBox(height: 16),
-
-            // Search bar
-            TextField(
-              controller: _searchController,
-              decoration: InputDecoration(
-                hintText: 'Search products...',
-                prefixIcon: const Icon(Icons.search),
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(AppTokens.radiusS),
+            if (lines.length > 1) ...[
+              const Divider(height: AppTokens.space3),
+              for (final (i, item) in lines)
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 2),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          '${i + 1}. ${item.productName}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(color: extras.muted, fontSize: 12),
+                        ),
+                      ),
+                      Text(
+                        formatMoney(item.profit!),
+                        style: TextStyle(color: tone(item.profit!), fontSize: 12),
+                      ),
+                    ],
+                  ),
                 ),
-                suffixIcon: _searchController.text.isNotEmpty
-                    ? IconButton(
-                        icon: const Icon(Icons.clear),
-                        onPressed: () {
-                          setState(() {
-                            _searchController.clear();
-                            _searchQuery = '';
-                          });
-                        },
-                      )
-                    : null,
-              ),
-              onChanged: (value) {
-                setState(() {
-                  _searchQuery = value.toLowerCase();
-                });
-              },
-            ),
-            const SizedBox(height: 16),
-
-            // Product list
-            Expanded(
-              child: productsAsync.when(
-                data: (products) {
-                  final filteredProducts = _searchQuery.isEmpty
-                      ? products
-                      : products
-                          .where((p) =>
-                              p.name.toLowerCase().contains(_searchQuery) ||
-                              (p.barcode
-                                      ?.toLowerCase()
-                                      .contains(_searchQuery) ??
-                                  false) ||
-                              (p.sku?.toLowerCase().contains(_searchQuery) ??
-                                  false))
-                          .toList();
-                  final filtered = _buildEntries(filteredProducts);
-
-                  if (filtered.isEmpty) {
-                    return Center(
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Icon(Icons.search_off,
-                              size: 64, color: context.appExtras.borderStrong),
-                          const SizedBox(height: 16),
-                          Text(
-                            _searchQuery.isEmpty
-                                ? 'No products available'
-                                : 'No products found for "$_searchQuery"',
-                            style: TextStyle(color: context.appExtras.muted),
-                          ),
-                          if (_searchQuery.isNotEmpty) ...[
-                            const SizedBox(height: 24),
-                            ElevatedButton.icon(
-                              onPressed: () async {
-                                final allowed =
-                                    await PinProtection.requirePinIfNeeded(
-                                  context,
-                                  isRequired: () =>
-                                      PinService().isPinRequired(PinKeys.addProduct),
-                                  title: 'Add Product',
-                                  subtitle: 'Enter PIN to add a product',
-                                );
-                                if (!allowed) {
-                                  return;
-                                }
-                                if (!mounted) {
-                                  return;
-                                }
-                                Navigator.pop(context);
-                                context.push(
-                                    '/products/add?name=${Uri.encodeComponent(_searchQuery)}');
-                              },
-                              icon: const Icon(Icons.add),
-                              label: const Text('Create Product'),
-                              style: ElevatedButton.styleFrom(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 24,
-                                  vertical: 12,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ],
-                      ),
-                    );
-                  }
-
-                  return ListView.separated(
-                    itemCount: filtered.length,
-                    separatorBuilder: (_, __) => const Divider(height: 1),
-                    itemBuilder: (context, index) {
-                      final entry = filtered[index];
-                      final product = entry.product;
-                      final pkg = entry.package;
-                      final isSingleEntry =
-                          pkg?.id == productPackageSingleItemId;
-                      final isPackageEntry = pkg != null && !isSingleEntry;
-                      final isSelected = _selectedEntry?.key == entry.key;
-                      final displayPrice = isPackageEntry
-                          ? sellingPriceForPackage(
-                              unitPrice: product.price, pkg: pkg)
-                          : product.price;
-                      final stockCount = isPackageEntry
-                          ? pkg.packageCount
-                          : isSingleEntry
-                              ? product.looseStock
-                              : product.stock;
-                      final displayName = pkg != null
-                          ? '${product.name} (${pkg.name})'
-                          : product.name;
-
-                      return ListTile(
-                        selected: isSelected,
-                        selectedTileColor: Theme.of(context)
-                            .colorScheme
-                            .primary
-                            .withValues(alpha: 0.1),
-                        leading: Container(
-                          width: 48,
-                          height: 48,
-                          decoration: BoxDecoration(
-                            color: context.appExtras.border,
-                            borderRadius: BorderRadius.circular(AppTokens.radiusS),
-                          ),
-                          child: Icon(
-                            Icons.inventory_2_outlined,
-                            color: context.appExtras.muted,
-                          ),
-                        ),
-                        title: Text(
-                          displayName,
-                          style: const TextStyle(fontWeight: FontWeight.w500),
-                        ),
-                        subtitle: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(formatMoney(displayPrice)),
-                            Text(
-                              'Stock: $stockCount',
-                              style: TextStyle(
-                                color: stockCount < 10
-                                    ? context.appExtras.danger
-                                    : context.appExtras.muted,
-                                fontSize: 12,
-                              ),
-                            ),
-                          ],
-                        ),
-                        trailing: isSelected
-                            ? Icon(
-                                Icons.check_circle,
-                                color: Theme.of(context).colorScheme.primary,
-                              )
-                            : null,
-                        onTap: () {
-                          setState(() {
-                            _selectedEntry = entry;
-                          });
-                        },
-                      );
-                    },
-                  );
-                },
-                loading: () => const Center(child: CircularProgressIndicator()),
-                error: (err, stack) => Center(
-                  child: Text('Error loading products: $err'),
-                ),
-              ),
-            ),
-
-            // Quantity and Add button
-            if (_selectedEntry != null) ...[
-              const Divider(height: 24),
-              Builder(builder: (context) {
-                final selectedEntry = _selectedEntry!;
-                final product = selectedEntry.product;
-                final pkg = selectedEntry.package;
-                final isSingleEntry =
-                    pkg?.id == productPackageSingleItemId;
-                final isPackageEntry = pkg != null && !isSingleEntry;
-                final unitsPerPackage = pkg?.unitsPerPackage ?? 1;
-                final unitPrice = isPackageEntry
-                    ? sellingPriceForPackage(
-                        unitPrice: product.price, pkg: pkg)
-                    : product.price;
-                final qty = int.tryParse(_quantityController.text) ?? 1;
-                final displayName = pkg != null
-                    ? '${product.name} (${pkg.name})'
-                    : product.name;
-
-                return Row(
-                  children: [
-                    Expanded(
-                      child: TextField(
-                        controller: _quantityController,
-                        onChanged: (_) => setState(() {}),
-                        decoration: InputDecoration(
-                          labelText:
-                              isPackageEntry ? 'Packs' : 'Quantity',
-                          border: const OutlineInputBorder(),
-                        ),
-                        keyboardType: TextInputType.number,
-                      ),
-                    ),
-                    const SizedBox(width: 16),
-                    Expanded(
-                      flex: 2,
-                      child: ElevatedButton.icon(
-                        onPressed: () async {
-                          final quantity =
-                              int.tryParse(_quantityController.text) ?? 1;
-                          if (quantity <= 0) {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(
-                                content: Text('Please enter a valid quantity'),
-                              ),
-                            );
-                            return;
-                          }
-
-                          final baseUnitsNeeded = quantity * unitsPerPackage;
-                          if (product.stock < baseUnitsNeeded) {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(
-                                content: Text(
-                                  'Only ${product.stock} units available.',
-                                ),
-                              ),
-                            );
-                            return;
-                          }
-
-                          await widget.onItemAdded(product, pkg, quantity);
-                          if (mounted) {
-                            Navigator.pop(context);
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(
-                                content: Text(
-                                  '$displayName added to receipt',
-                                ),
-                              ),
-                            );
-                          }
-                        },
-                        icon: const Icon(Icons.add),
-                        label: Text(
-                          'Add to Receipt (${formatMoney((unitPrice * qty))})',
-                        ),
-                        style: ElevatedButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(vertical: 16),
-                        ),
-                      ),
-                    ),
-                  ],
-                );
-              }),
             ],
           ],
         ),
@@ -1538,9 +963,231 @@ class _AddItemDialogState extends ConsumerState<_AddItemDialog> {
   }
 }
 
-/// Thin dashed horizontal rule used between sections of the printed receipt
-/// preview. Tighter and lower-contrast than [Divider] so the receipt feels
-/// compact and readable in the same way thermal-printed dashes do.
+class _AddItemDialog extends ConsumerStatefulWidget {
+  const _AddItemDialog({required this.onItemAdded});
+
+  /// Adds [quantity] of the entry; true when the receipt was saved.
+  final Future<bool> Function(CatalogEntry entry, int quantity) onItemAdded;
+
+  @override
+  ConsumerState<_AddItemDialog> createState() => _AddItemDialogState();
+}
+
+class _AddItemDialogState extends ConsumerState<_AddItemDialog> {
+  final TextEditingController _quantityController =
+      TextEditingController(text: '1');
+  String _searchQuery = '';
+  CatalogEntry? _selected;
+  bool _saving = false;
+
+  @override
+  void dispose() {
+    _quantityController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _add() async {
+    final entry = _selected;
+    if (entry == null || _saving) return;
+    final quantity = int.tryParse(_quantityController.text) ?? 0;
+    if (quantity <= 0) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Please enter a valid quantity')),
+      );
+      return;
+    }
+    final unitsNeeded =
+        quantity * (entry.isPackage ? entry.package!.unitsPerPackage : 1);
+    if (entry.product.stock < unitsNeeded) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+            content: Text('Only ${entry.product.stock} units available.')),
+      );
+      return;
+    }
+    setState(() => _saving = true);
+    final saved = await widget.onItemAdded(entry, quantity);
+    if (!mounted) return;
+    setState(() => _saving = false);
+    if (saved) Navigator.pop(context);
+  }
+
+  Future<void> _createProduct() async {
+    final allowed = await PinProtection.requirePinIfNeeded(
+      context,
+      isRequired: () => PinService().isPinRequired(PinKeys.addProduct),
+      title: 'Add Product',
+      subtitle: 'Enter PIN to add a product',
+    );
+    if (!allowed || !mounted) return;
+    final router = GoRouter.of(context);
+    Navigator.pop(context);
+    router.push('/products/add?name=${Uri.encodeComponent(_searchQuery)}');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final productsAsync = ref.watch(productsProvider);
+    final extras = context.appExtras;
+    final colors = Theme.of(context).colorScheme;
+    final size = MediaQuery.of(context).size;
+
+    return Dialog(
+      child: SizedBox(
+        width: size.width * 0.9,
+        height: size.height * 0.8,
+        child: Padding(
+          padding: const EdgeInsets.all(AppTokens.space3),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      'Add Item to Receipt',
+                      style: Theme.of(context)
+                          .textTheme
+                          .titleMedium
+                          ?.copyWith(fontWeight: FontWeight.w700),
+                    ),
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.close),
+                    onPressed: () => Navigator.pop(context),
+                  ),
+                ],
+              ),
+              const SizedBox(height: AppTokens.space2),
+              AppSearchField(
+                hintText: 'Search name, barcode or SKU',
+                onChanged: (v) =>
+                    setState(() => _searchQuery = v.trim().toLowerCase()),
+              ),
+              const SizedBox(height: AppTokens.space2),
+              Expanded(
+                child: productsAsync.when(
+                  skipLoadingOnReload: true,
+                  loading: () =>
+                      const Center(child: CircularProgressIndicator()),
+                  error: (err, _) =>
+                      Center(child: Text('Error loading products: $err')),
+                  data: (products) {
+                    final entries = buildCatalogEntries(products
+                        .where((p) => productMatchesQuery(p, _searchQuery)));
+                    if (entries.isEmpty) {
+                      return Center(
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(Icons.search_off,
+                                size: 64, color: extras.borderStrong),
+                            const SizedBox(height: AppTokens.space3),
+                            Text(
+                              _searchQuery.isEmpty
+                                  ? 'No products available'
+                                  : 'No products found for "$_searchQuery"',
+                              style: TextStyle(color: extras.muted),
+                            ),
+                            if (_searchQuery.isNotEmpty) ...[
+                              const SizedBox(height: AppTokens.space4),
+                              FilledButton.icon(
+                                onPressed: _createProduct,
+                                icon: const Icon(Icons.add),
+                                label: const Text('Create Product'),
+                              ),
+                            ],
+                          ],
+                        ),
+                      );
+                    }
+                    return ListView.separated(
+                      itemCount: entries.length,
+                      separatorBuilder: (_, __) => const Divider(height: 1),
+                      itemBuilder: (context, index) {
+                        final entry = entries[index];
+                        final isSelected = _selected?.key == entry.key;
+                        final low =
+                            StockLevels.needsReorder(entry.product.stock);
+                        return ListTile(
+                          selected: isSelected,
+                          selectedTileColor: extras.accentSoft,
+                          leading: Container(
+                            width: 48,
+                            height: 48,
+                            decoration: BoxDecoration(
+                              color: extras.panelAlt,
+                              borderRadius:
+                                  BorderRadius.circular(AppTokens.radiusS),
+                            ),
+                            child: Icon(Icons.inventory_2_outlined,
+                                color: extras.muted),
+                          ),
+                          title: Text(entry.displayName,
+                              style:
+                                  const TextStyle(fontWeight: FontWeight.w500)),
+                          subtitle: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(formatMoney(entry.price)),
+                              Text(
+                                entry.stockLabel,
+                                style: TextStyle(
+                                  color: low ? extras.danger : extras.muted,
+                                  fontSize: 12,
+                                ),
+                              ),
+                            ],
+                          ),
+                          trailing: isSelected
+                              ? Icon(Icons.check_circle, color: colors.primary)
+                              : null,
+                          onTap: () => setState(() => _selected = entry),
+                        );
+                      },
+                    );
+                  },
+                ),
+              ),
+              if (_selected != null) ...[
+                const Divider(height: AppTokens.space4),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _quantityController,
+                        onChanged: (_) => setState(() {}),
+                        decoration: InputDecoration(
+                          labelText:
+                              _selected!.isPackage ? 'Packs' : 'Quantity',
+                        ),
+                        keyboardType: TextInputType.number,
+                      ),
+                    ),
+                    const SizedBox(width: AppTokens.space3),
+                    Expanded(
+                      flex: 2,
+                      child: FilledButton.icon(
+                        onPressed: _saving ? null : _add,
+                        icon: const Icon(Icons.add),
+                        label: Text(
+                          'Add to Receipt (${formatMoney(_selected!.price * (int.tryParse(_quantityController.text) ?? 1))})',
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Thin dashed rule between sections of the receipt preview, like the
+/// dashes a thermal printer draws.
 class _DashedDivider extends StatelessWidget {
   const _DashedDivider();
 
@@ -1573,44 +1220,19 @@ class _DashedDivider extends StatelessWidget {
   }
 }
 
-/// Plain-text receipt for sharing: header, numbered lines, totals and
-/// what is still due. No cost or profit.
+/// Plain-text receipt for sharing: the same [ReceiptDocument] as the
+/// paper and the printer, so never cost or profit.
 @visibleForTesting
-String receiptShareText(Sale sale, ReceiptSettings settings) {
-  final d = sale.createdAt.toLocal();
-  String two(int n) => n.toString().padLeft(2, '0');
-  final lines = <String>[
-    settings.shopName,
-    if (settings.addressLine1.isNotEmpty) settings.addressLine1,
-    if (settings.addressLine2.isNotEmpty) settings.addressLine2,
-    if (settings.phone.isNotEmpty) 'Tel: ${settings.phone}',
-    '',
-    'Receipt #${sale.id.length > 8 ? sale.id.substring(0, 8).toUpperCase() : sale.id.toUpperCase()}',
-    '${d.year}-${two(d.month)}-${two(d.day)} ${two(d.hour)}:${two(d.minute)}',
-    if ((sale.customerNameSnapshot ?? '').isNotEmpty)
-      'Customer: ${sale.customerNameSnapshot}',
-    '',
-  ];
-  for (var i = 0; i < sale.items.length; i++) {
-    final item = sale.items[i];
-    lines.add('${i + 1}. ${item.productName}  '
-        '${item.quantity} x ${formatMoney(item.price)} = '
-        '${formatMoney(item.subtotal)}');
-  }
-  lines.add('');
-  if (sale.creditApplied > 0) {
-    lines.add('Credit applied: -${formatMoney(sale.creditApplied)}');
-  }
-  lines.add('TOTAL: ${formatMoney(sale.total)}');
-  lines.add('Payment: ${sale.paymentMethod}');
-  if (sale.amountDue > 0.000001) {
-    lines.add('Paid: ${formatMoney(sale.amountPaid)}');
-    lines.add('Amount due: ${formatMoney(sale.amountDue)}');
-  }
-  if (settings.footerMessage.isNotEmpty) {
-    lines
-      ..add('')
-      ..add(settings.footerMessage);
-  }
-  return lines.join('\n');
+String receiptShareText(
+  Sale sale,
+  ReceiptSettings settings, {
+  Customer? customer,
+  String? fallbackShopName,
+}) {
+  return ReceiptDocument.build(
+    sale,
+    settings,
+    customer: customer,
+    fallbackShopName: fallbackShopName,
+  ).toPlainText();
 }
