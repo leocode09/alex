@@ -168,7 +168,11 @@ class _PinSetupPageState extends State<PinSetupPage> {
       return;
     }
     messenger.showSnackBar(const SnackBar(content: Text('PIN changed.')));
-    context.pop();
+    // Pop only this page: if the gate redirected meanwhile, popping would
+    // act on the redirected stack instead of returning to Settings.
+    if (ModalRoute.of(context)?.isCurrent ?? false) {
+      context.pop();
+    }
   }
 
   Future<void> _savePinWithPreferences() async {

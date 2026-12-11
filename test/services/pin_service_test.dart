@@ -360,6 +360,70 @@ void main() {
       final prefs = await SharedPreferences.getInstance();
       expect(prefs.getInt('pin_failed_count'), isNull);
     });
+
+    test('a clock moved back restarts the wait from the step length',
+        () async {
+      await setUpPrefs(_storedPin('1234'));
+      account = AccountState.firebaseDown;
+      var now = DateTime(2026, 12, 10, 9);
+      service.debugNow = () => now;
+      for (var i = 0; i < PinService.freeAttempts; i++) {
+        expect(await service.verifyPin('0000'), isFalse);
+      }
+      expect(service.lockedFor(), const Duration(seconds: 30));
+
+      // The network corrects a clock that ran 6 hours ahead.
+      now = now.subtract(const Duration(hours: 6));
+      expect(service.lockedFor(), const Duration(seconds: 30));
+      now = now.add(const Duration(seconds: 10));
+      expect(service.lockedFor(), const Duration(seconds: 20));
+      now = now.add(const Duration(seconds: 21));
+      expect(service.lockedFor(), Duration.zero);
+      expect(await service.verifyPin('1234'), isTrue);
+    });
+  });
+
+  group('a PIN change keeps an unlocked session', () {
+    const changed = ShopPinFetchResult.found(
+      (pin: '9999', preferences: {'login': true}),
+    );
+
+    test('owner changing the PIN stays unlocked', () async {
+      await setUpPrefs(_storedPin('1234', shopId: _shop));
+      account = _owner;
+      expect(await service.verifyPin('1234'), isTrue);
+      expect(await service.updatePin('5555'), isTrue);
+      expect(service.current.sessionVerified, isTrue);
+      expect(await service.getStoredPin(), '5555');
+    });
+
+    test('staff importing a changed PIN mid-sale stay unlocked', () async {
+      await setUpPrefs(_storedPin('4321', inherited: true, shopId: _shop));
+      account = _staff;
+      expect(await service.verifyPin('4321'), isTrue);
+      await service.applyRemoteShopPin(_staff, changed);
+      expect(await service.getStoredPin(), '9999');
+      expect(service.current.sessionVerified, isTrue);
+    });
+
+    test('another owner phone adopting the cloud PIN stays unlocked',
+        () async {
+      await setUpPrefs(_storedPin('1234', shopId: _shop));
+      account = _owner;
+      expect(await service.verifyPin('1234'), isTrue);
+      await service.applyRemoteShopPin(_owner, changed);
+      expect(await service.getStoredPin(), '9999');
+      expect(service.current.sessionVerified, isTrue);
+    });
+
+    test('a locked device stays locked and needs the new PIN', () async {
+      await setUpPrefs(_storedPin('4321', inherited: true, shopId: _shop));
+      account = _staff;
+      await service.applyRemoteShopPin(_staff, changed);
+      expect(service.current.sessionVerified, isFalse);
+      expect(await service.verifyPin('4321'), isFalse);
+      expect(await service.verifyPin('9999'), isTrue);
+    });
   });
 
   group('PinFeatures catalogue', () {

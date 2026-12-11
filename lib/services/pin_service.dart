@@ -202,10 +202,16 @@ class PinService {
   Duration lockedFor() {
     final until = _lockedUntil;
     if (until == null) return Duration.zero;
-    final left = until.difference(_now());
-    // A clock moved far back must not lock the keypad for hours.
+    final now = _now();
+    final left = until.difference(now);
+    // A clock moved far back must not lock the keypad for hours: restart
+    // the wait from the step length so the countdown runs down again.
     final cap = lockoutAfter(_failedAttempts);
-    if (left > cap) return cap;
+    if (left > cap) {
+      _lockedUntil = now.add(cap);
+      unawaited(_saveLockout());
+      return cap;
+    }
     return left.isNegative ? Duration.zero : left;
   }
 
@@ -477,8 +483,8 @@ class PinService {
     }
   }
 
-  /// Writes an owner-published PIN locally. Only touches storage (and
-  /// only resets the session) when something actually differs.
+  /// Writes an owner-published PIN locally. Only touches storage when
+  /// something actually differs, and never resets the PIN session.
   Future<bool> _storeShopPin({
     required String pin,
     required Map<String, bool> preferences,
@@ -516,12 +522,16 @@ class PinService {
       await prefs.setString(_pinPreferencesKey, jsonEncode(merged));
     }
     _pin = pin;
+    // A PIN change never re-locks a session that is already unlocked:
+    // the owner who just typed the new PIN twice, and staff or other owner
+    // phones importing it mid-sale, keep working. The new PIN is asked at
+    // the next lock (restart, account change). A device that was not
+    // unlocked stays locked (sessionVerified is only set by verifyPin).
     _setState(current.copyWith(
       isPinSet: true,
       usesShopOwnerPin: inherited,
       shopId: shopId,
       preferences: merged,
-      sessionVerified: pinChanged ? false : null,
     ));
     return true;
   }
