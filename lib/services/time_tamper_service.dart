@@ -157,7 +157,7 @@ class TimeTamperService {
   /// clock, so time-zone and daylight-saving changes, travel, and the
   /// network correcting a clock that ran behind never lock the app. Only
   /// the clock going back by more than [threshold] counts: that is how a
-  /// sale or licence date would be faked.
+  /// sale or license date would be faked.
   @visibleForTesting
   static String? driftReason({
     required int? lastWallMs,

@@ -79,9 +79,13 @@ typedef LanAccessResolver = Future<LanAccess> Function(AccountState? account);
 ///   a counter nonce ([LanFrameCipher]). A tampered, replayed or reordered
 ///   frame drops the connection, and a device relaying the handshake
 ///   without the key only ever forwards ciphertext.
-/// * Data: deltas (`exportChangedSince`) for ordinary triggers, a full
-///   snapshot on connect and every [_fullSnapshotInterval]; large snapshots
-///   are split into several messages by [SyncFrameCodec].
+/// * Data: deltas (`exportChangedSince`) for ordinary triggers; the whole
+///   history (`exportAllData`) when a peer connects, on "Sync now" and on
+///   the first send, so a new, replaced, wiped or long-away phone gets
+///   every sale back; and every [_fullSnapshotInterval] a bounded safety-net
+///   snapshot (`exportPeerSnapshot`: sales in the retention window plus
+///   unpaid / not-yet-backed-up ones) for peers that stayed connected.
+///   Large snapshots are split into several messages by [SyncFrameCodec].
 ///
 /// Only `SyncCoordinator` calls [start] / [stop]. [triggerSync] never starts
 /// the service; it is a cheap no-op while stopped.
@@ -240,7 +244,11 @@ class LanSyncService extends ChangeNotifier {
   DateTime? _lastSentAt;
   DateTime? _lastFullSentAt;
   int _lastSentTombstoneCount = -1;
-  bool _forceFullSync = false;
+  // A connected peer or "Sync now" asks for the whole history. Counted, not
+  // a flag, so a request made while a send is in flight is not cleared by
+  // that send finishing.
+  int _fullHistoryRequestSeq = 0;
+  int _fullHistorySentSeq = 0;
 
   String? _deviceId;
   String? _deviceName;
@@ -481,7 +489,7 @@ class LanSyncService extends ChangeNotifier {
     _lastFullSentAt = null;
     _lastSentTombstoneCount = -1;
     _lastSentSettingsMs = 0;
-    _forceFullSync = false;
+    _fullHistorySentSeq = _fullHistoryRequestSeq;
     _messageCache.clear();
     _chunkAssembler.clear();
     _key = null;
@@ -668,10 +676,10 @@ class LanSyncService extends ChangeNotifier {
   void triggerSync({String reason = 'update'}) {
     if (kIsWeb || !_running) return;
     if (reason == 'lan_connected' || reason == 'manual') {
-      // A (re)connected peer may have missed any number of deltas — give it
-      // a full snapshot. "Sync now" does the same so a user who thinks
-      // something is missing gets everything.
-      _forceFullSync = true;
+      // A (re)connected peer may have missed any number of deltas, or be a
+      // new / wiped phone with no history — give it everything. "Sync now"
+      // does the same so a user who thinks something is missing gets it.
+      _fullHistoryRequestSeq++;
     }
     _syncRequestSeq++;
     _pendingSync = true;
@@ -1688,17 +1696,23 @@ class LanSyncService extends ChangeNotifier {
       await _ensureDeviceInfo();
       // Delta by default: one sale puts a few KB on the wire instead of the
       // full dataset, which is what keeps sync realtime on slow hotspot
-      // Wi-Fi. Fulls go out on peer connect and every _fullSnapshotInterval.
+      // Wi-Fi. The whole history goes out on peer connect / "Sync now" /
+      // the first send; a bounded safety-net snapshot every
+      // _fullSnapshotInterval.
       final exportStartedAt = DateTime.now();
       final since = _lastSentAt?.subtract(_deltaGrace);
       final lastFull = _lastFullSentAt;
-      final sendFull = _forceFullSync ||
+      final historySeq = _fullHistoryRequestSeq;
+      final fullHistory = historySeq != _fullHistorySentSeq ||
           since == null ||
-          lastFull == null ||
+          lastFull == null;
+      final sendFull = fullHistory ||
           exportStartedAt.difference(lastFull) >= _fullSnapshotInterval;
-      final exported = sendFull
+      final exported = fullHistory
           ? await _syncService.exportAllData()
-          : await _syncService.exportChangedSince(since);
+          : sendFull
+              ? await _syncService.exportPeerSnapshot()
+              : await _syncService.exportChangedSince(since);
       if (gen != _generation) return false;
       // Always stamp the LAN install id as the origin so peers never
       // mistake our data for their own.
@@ -1716,7 +1730,10 @@ class LanSyncService extends ChangeNotifier {
         // Nothing new to share (an item-less delta still goes out when the
         // tombstone total moved, so deletions propagate immediately).
         _markSent(exportStartedAt,
-            full: sendFull, tombstones: tombstoneCount, settingsMs: settingsMs);
+            full: sendFull,
+            historySeq: fullHistory ? historySeq : null,
+            tombstones: tombstoneCount,
+            settingsMs: settingsMs);
         return true;
       }
 
@@ -1744,7 +1761,10 @@ class LanSyncService extends ChangeNotifier {
         _lastError = result.error;
         _addLog(result.error!);
         _markSent(exportStartedAt,
-            full: sendFull, tombstones: tombstoneCount, settingsMs: settingsMs);
+            full: sendFull,
+            historySeq: fullHistory ? historySeq : null,
+            tombstones: tombstoneCount,
+            settingsMs: settingsMs);
         return true;
       }
       if (result.skippedItems > 0) {
@@ -1767,7 +1787,10 @@ class LanSyncService extends ChangeNotifier {
         );
       }
       _markSent(exportStartedAt,
-          full: sendFull, tombstones: tombstoneCount, settingsMs: settingsMs);
+          full: sendFull,
+          historySeq: fullHistory ? historySeq : null,
+          tombstones: tombstoneCount,
+          settingsMs: settingsMs);
       _lastError = null;
       final details = [
         _formatSyncDataSummary(data),
@@ -1775,7 +1798,7 @@ class LanSyncService extends ChangeNotifier {
         if (result.chunkCount > result.partCount) '${result.chunkCount} frames',
       ].join(', ');
       _addLog(
-        'Shared ${sendFull ? 'full' : 'delta'} sync data ($details) to '
+        'Shared ${fullHistory ? 'full' : sendFull ? 'recent' : 'delta'} sync data ($details) to '
         '$delivered device(s).',
       );
       return true;
@@ -1792,14 +1815,14 @@ class LanSyncService extends ChangeNotifier {
   void _markSent(
     DateTime exportStartedAt, {
     required bool full,
+    required int? historySeq,
     required int tombstones,
     required int settingsMs,
   }) {
     _lastSentAt = exportStartedAt;
-    if (full) {
-      _lastFullSentAt = exportStartedAt;
-      _forceFullSync = false;
-    }
+    if (full) _lastFullSentAt = exportStartedAt;
+    // Only the requests this send answered: one made meanwhile still waits.
+    if (historySeq != null) _fullHistorySentSeq = historySeq;
     _lastSentTombstoneCount = tombstones;
     if (settingsMs > _lastSentSettingsMs) _lastSentSettingsMs = settingsMs;
   }

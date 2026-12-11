@@ -30,14 +30,14 @@ Duration licenseRetryDelay(int failures, {String? code}) {
 /// Produces the merged [LicensePolicy] for the rest of the app.
 ///
 /// It follows [AccountService.watch] for the signed-in uid and linked shop
-/// and listens to exactly two docs: `/shops/{shopId}` (licence fields) and
+/// and listens to exactly two docs: `/shops/{shopId}` (license fields) and
 /// `/devices/{installId}` (`blocked`). A listener that errors is nulled and
 /// re-attached with backoff; the last-known policy is kept meanwhile so an
 /// error never lifts (or invents) a block. When signed out, or without
 /// Firebase, the policy is [LicensePolicy.unrestricted].
 ///
 /// The stream only emits when the policy changes, plus once when a known
-/// licence expiry passes so the router re-evaluates the lock.
+/// license expiry passes so the router re-evaluates the lock.
 ///
 /// This service does not enforce the policy on its own — the `LicenseGate`
 /// helper and the router redirect consume it.
@@ -172,7 +172,7 @@ class LicenseService {
     // While the account is still resolving, keep the shop listener as is
     // so a disabled shop doesn't flicker unlocked.
     if (account.stage != AccountStage.unknown || uid == null) {
-      // Only accounts that reach the POS need the shop licence; pending or
+      // Only accounts that reach the POS need the shop license; pending or
       // rejected registrations are gated by the account screens anyway
       // (and rejected staff can't read the shop doc).
       final shopId = account.allowsAppAccess ? account.linkedShopId : null;
@@ -267,7 +267,7 @@ class _DocWatch {
       return;
     }
     if (path != _path) {
-      // Another shop's licence never applies to this one.
+      // Another shop's license never applies to this one.
       data = null;
       _failures = 0;
     }

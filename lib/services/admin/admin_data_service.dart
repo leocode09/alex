@@ -169,9 +169,15 @@ class AdminDataService extends ChangeNotifier {
     return [for (final d in snap.docs) AdminDoc(d.id, d.data())];
   }
 
+  /// Days of usage the shop detail page shows.
+  static const int usageDays = 7;
+
   /// `GET /shops/{id}/usageDaily where day >= today-(days-1)` and sums the
   /// counters (≤ [days] doc reads).
-  Future<AdminUsageTotals> fetchShopUsage(String shopId, {int days = 7}) async {
+  Future<AdminUsageTotals> fetchShopUsage(
+    String shopId, {
+    int days = usageDays,
+  }) async {
     final now = DateTime.now();
     final from = DateTime(now.year, now.month, now.day - (days - 1));
     final snap = await _requireDb()
@@ -251,11 +257,11 @@ class AdminDataService extends ChangeNotifier {
       return next;
     });
     // No client-side timeout: a transaction that times out here may still
-    // commit, and a retry would then extend the licence twice.
+    // commit, and a retry would then extend the license twice.
     return next;
   }
 
-  /// Sets an exact licence expiry (end of [day]) or clears it (null).
+  /// Sets an exact license expiry (end of [day]) or clears it (null).
   Future<void> setShopLicenseExpiry(String id, DateTime? day) {
     return updateShop(id, {
       'licenseExpiresAt':

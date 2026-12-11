@@ -3,7 +3,6 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:go_router/go_router.dart';
 
 import '../../../models/account_state.dart';
 import '../../../providers/account_provider.dart';
@@ -153,17 +152,15 @@ class _ShopPinWaitingPageState extends ConsumerState<ShopPinWaitingPage> {
     _retryTimer?.cancel();
     await _sub?.cancel();
     _sub = null;
-    PinService().clearSessionVerified();
-    try {
-      await ref
-          .read(accountServiceProvider)
-          .logoutAccount()
-          .timeout(const Duration(seconds: 10));
-    } catch (_) {
-      // Navigation below still lets the user sign in again.
-    }
-    if (mounted) {
-      context.go('/account-login');
+    if (!mounted) return;
+    // The one shared log-out; the router clears the PIN session and opens
+    // the login page once the account is signed out.
+    final messenger = ScaffoldMessenger.of(context);
+    final result = await ref.read(accountServiceProvider).logoutAccount();
+    if (!mounted) return;
+    setState(() => _loggingOut = false);
+    if (!result.success) {
+      messenger.showSnackBar(SnackBar(content: Text(result.message)));
     }
   }
 
@@ -235,7 +232,7 @@ class _ShopPinWaitingPageState extends ConsumerState<ShopPinWaitingPage> {
                   'Waiting for the shop PIN',
                   textAlign: TextAlign.center,
                   style: textTheme.titleLarge
-                      ?.copyWith(fontWeight: FontWeight.w800),
+                      ?.copyWith(fontWeight: FontWeight.w700),
                 ),
                 const SizedBox(height: AppTokens.space2),
                 Text(

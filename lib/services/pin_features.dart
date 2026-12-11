@@ -60,7 +60,7 @@ class PinFeature {
   final String subtitle;
   final bool defaultRequired;
 
-  /// The licence feature whose admin "Force PIN" flag also requires the
+  /// The license feature whose admin "Force PIN" flag also requires the
   /// PIN for this action, if any.
   final FeatureKey? forcedBy;
 }

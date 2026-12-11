@@ -136,7 +136,7 @@ class SyncCoordinator {
     unawaited(_schedule());
   }
 
-  /// [force] re-evaluates an unchanged policy (a licence expiry passing
+  /// [force] re-evaluates an unchanged policy (a license expiry passing
   /// changes the decision without changing the policy value).
   void updatePolicy(LicensePolicy policy, {bool force = false}) {
     if (!force && policy == _policy) return;

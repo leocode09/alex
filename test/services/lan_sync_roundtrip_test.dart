@@ -3,10 +3,14 @@ import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart' show inMemoryDatabasePath;
 
 import 'package:alex/models/product.dart';
+import 'package:alex/models/sale.dart';
 import 'package:alex/models/sync_data.dart';
 import 'package:alex/repositories/product_repository.dart';
+import 'package:alex/repositories/sale_repository.dart';
+import 'package:alex/services/db/app_database.dart';
 import 'package:alex/services/lan_sync_service.dart';
 
 import 'lan_fake_peer.dart';
@@ -320,6 +324,41 @@ void main() {
     await peer.close();
     await service.stop();
   }, timeout: const Timeout(Duration(minutes: 3)));
+
+  // The connect snapshot is the whole history, not the bounded periodic
+  // one: a new, replaced or wiped phone in a shop without cloud backup has
+  // no other way to get older paid sales back.
+  test('a newly connected peer receives old paid sales', () async {
+    await AppDatabase.instance.debugReset(path: inMemoryDatabasePath);
+    SaleRepository.debugReset();
+    try {
+      final old = DateTime.now().subtract(const Duration(days: 90));
+      await SaleRepository().insertSale(Sale(
+        id: 'old-paid-sale',
+        items: [
+          SaleItem(productId: 'p', productName: 'P', quantity: 1, price: 10),
+        ],
+        total: 10,
+        amountPaid: 10,
+        paymentMethod: 'cash',
+        employeeId: 'tester',
+        createdAt: old,
+        updatedAt: old,
+      ));
+      final service = await _startService();
+      final peer = await _connectVerifiedPeer(service, id: 'new_phone');
+      await waitFor(
+        () => peer.sawSyncContaining('"old-paid-sale"'),
+        timeout: const Duration(seconds: 20),
+        label: 'old paid sale reaches the newly connected peer',
+      );
+      await peer.close();
+      await service.stop();
+    } finally {
+      await AppDatabase.instance.debugReset();
+      SaleRepository.debugReset();
+    }
+  }, timeout: const Timeout(Duration(minutes: 1)));
 
   test('LAN handshake rejects devices without the shop key', () async {
     final service = await _startService();

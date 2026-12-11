@@ -10,6 +10,7 @@ import '../../design_system/app_theme_extensions.dart';
 import '../../design_system/app_tokens.dart';
 import '../../design_system/widgets/app_panel.dart';
 import 'admin_heuristics.dart';
+import 'widgets/admin_info_row.dart';
 import 'widgets/admin_status_badge.dart';
 
 /// One install: what it last reported (user, shop, model, app version,
@@ -195,12 +196,14 @@ class _AdminDeviceDetailPageState extends State<AdminDeviceDetailPage> {
     final firstSeen = AdminHeuristics.parseTs(data['firstSeenAt']);
     final shopId = AdminHeuristics.str(data['shopId']);
     final shopName = AdminHeuristics.str(data['shopName']);
+    // `ownerUid` is a fallback for device docs written before the heartbeat
+    // (which writes `uid`) existed; kept 2026-12 until none of those remain.
     final uid = AdminHeuristics.str(data['uid']) ??
         AdminHeuristics.str(data['ownerUid']);
     return AppPanel(
       child: Column(
         children: [
-          _Row(
+          AdminInfoRow(
             'Last seen',
             lastSeen == null
                 ? 'never'
@@ -208,15 +211,15 @@ class _AdminDeviceDetailPageState extends State<AdminDeviceDetailPage> {
                     '(${AdminHeuristics.relative(lastSeen)})',
           ),
           if (firstSeen != null)
-            _Row('First seen', AdminHeuristics.fmtDateTime(firstSeen)),
-          _Row('App version', AdminHeuristics.str(data['appVersion']) ?? '—'),
-          _Row('Platform', AdminHeuristics.str(data['platform']) ?? '—'),
-          _Row('Model', AdminHeuristics.str(data['model']) ?? '—'),
-          _Row('User uid', uid ?? '—', mono: true),
+            AdminInfoRow('First seen', AdminHeuristics.fmtDateTime(firstSeen)),
+          AdminInfoRow('App version', AdminHeuristics.str(data['appVersion']) ?? '—'),
+          AdminInfoRow('Platform', AdminHeuristics.str(data['platform']) ?? '—'),
+          AdminInfoRow('Model', AdminHeuristics.str(data['model']) ?? '—'),
+          AdminInfoRow('User uid', uid ?? '—', mono: true),
           if (shopId == null)
-            const _Row('Shop', 'No shop')
+            const AdminInfoRow('Shop', 'No shop')
           else
-            _Row(
+            AdminInfoRow(
               'Shop',
               shopName ?? shopId,
               onTap: () => context.push('/admin/shops/$shopId'),
@@ -255,42 +258,6 @@ class _AdminDeviceDetailPageState extends State<AdminDeviceDetailPage> {
                     style: TextStyle(color: extras.danger),
                   ),
                 ),
-        ],
-      ),
-    );
-  }
-}
-
-class _Row extends StatelessWidget {
-  final String label;
-  final String value;
-  final bool mono;
-  final VoidCallback? onTap;
-
-  const _Row(this.label, this.value, {this.mono = false, this.onTap});
-
-  @override
-  Widget build(BuildContext context) {
-    final extras = context.appExtras;
-    final valueStyle = TextStyle(
-      fontFamily: mono ? AppTokens.fontMono : null,
-      color: onTap != null ? Theme.of(context).colorScheme.primary : null,
-      fontWeight: onTap != null ? FontWeight.w600 : null,
-    );
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 2),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          SizedBox(
-            width: 110,
-            child: Text(label, style: TextStyle(color: extras.muted)),
-          ),
-          Expanded(
-            child: onTap != null
-                ? InkWell(onTap: onTap, child: Text(value, style: valueStyle))
-                : SelectableText(value, style: valueStyle),
-          ),
         ],
       ),
     );

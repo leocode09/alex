@@ -1,5 +1,6 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/foundation.dart';
+import 'package:intl/intl.dart';
 
 /// Every gateable feature the super admin can turn on/off.
 ///
@@ -52,7 +53,7 @@ class LicensePolicy {
   /// Overall shop kill-switch. When false, the app is fully locked.
   final bool enabled;
 
-  /// Shop licence expiry. When in the past, the app is locked.
+  /// Shop license expiry. When in the past, the app is locked.
   final DateTime? expiresAt;
 
   /// Whether the admin has explicitly blocked this specific install.
@@ -118,18 +119,12 @@ class LicensePolicy {
       final at = expiresAt!;
       return LicenseBlock(
         title: 'License expired',
-        message: 'The license for this shop expired on ${_fmtDate(at)}. '
+        message: 'The license for this shop expired on '
+            '${DateFormat('yyyy-MM-dd').format(at)}. '
             'Contact your administrator to renew it.',
       );
     }
     return null;
-  }
-
-  static String _fmtDate(DateTime at) {
-    final y = at.year.toString().padLeft(4, '0');
-    final m = at.month.toString().padLeft(2, '0');
-    final d = at.day.toString().padLeft(2, '0');
-    return '$y-$m-$d';
   }
 
   /// Merge a shop doc and (optionally) a device doc into a policy.

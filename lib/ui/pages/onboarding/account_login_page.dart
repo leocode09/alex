@@ -144,7 +144,7 @@ class _AccountLoginPageState extends ConsumerState<AccountLoginPage> {
                               Text(
                                 'Welcome back',
                                 style: theme.textTheme.headlineSmall?.copyWith(
-                                  fontWeight: FontWeight.w800,
+                                  fontWeight: FontWeight.w700,
                                 ),
                               ),
                               const SizedBox(height: 4),
@@ -242,8 +242,11 @@ class _AccountLoginPageState extends ConsumerState<AccountLoginPage> {
                       ),
                     ),
                     const SizedBox(height: AppTokens.space3),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
+                    // Wraps instead of overflowing on narrow phones or
+                    // with large text.
+                    Wrap(
+                      alignment: WrapAlignment.center,
+                      crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
                         Text(
                           "Don't have an account?",

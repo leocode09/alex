@@ -191,6 +191,8 @@ class CloudPushPlanner {
     final seenTombstones = <String>{};
 
     for (final record in records) {
+      // Legacy collections stay on the phone and travel over LAN only.
+      if (SyncCollections.lanOnly.contains(record.collection)) continue;
       final key = record.key;
       if (tombstoneKeys.contains(key) || !seen.add(key)) continue;
       final known = knownRemoteVersions[key];
@@ -210,6 +212,7 @@ class CloudPushPlanner {
     }
 
     for (final entry in tombstones.entries) {
+      if (SyncCollections.lanOnly.contains(entry.key)) continue;
       for (final id in entry.value) {
         final key = SyncCollections.key(entry.key, id);
         if (pushedTombstones.contains(key) || !seenTombstones.add(key)) {

@@ -198,6 +198,10 @@ class AccountService {
   static const String _prefsPrefix = 'account_state_v2_';
   static const Duration _readTimeout = Duration(seconds: 12);
   static const Duration _ackTimeout = Duration(seconds: 6);
+
+  /// Longest a log-out waits for Firebase / local clean-up before it
+  /// reports the user signed out anyway (offline or wedged plugin).
+  static const Duration logoutTimeout = Duration(seconds: 10);
   static const GetOptions _server = GetOptions(source: Source.server);
   static const String codeAlphabet = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
   static const int codeLength = 6;
@@ -727,17 +731,38 @@ class AccountService {
 
   /// Signs out and forgets this device's shop link. The per-uid saved
   /// state is kept so the same user's next login opens instantly.
+  ///
+  /// This is the one log-out for every page: callers just await it and
+  /// let the router react to [AccountStage.signedOut] (it clears the PIN
+  /// session and opens the login page). Each step is bounded by
+  /// [logoutTimeout], so a slow or offline sign-out still ends signed out,
+  /// and a wedged start-up ends with a message instead of spinning.
   Future<AccountActionResult> logoutAccount() async {
-    await _ensureStarted();
+    if (!await _bounded(_ensureStarted(), 'start')) {
+      return AccountActionResult.fail(
+          'The app is still starting. Check the connection and try again.');
+    }
     if (!FirebaseInit.available) {
       return AccountActionResult.fail(
           'Cloud is not configured on this device.');
     }
     _resetSession();
-    await _auth.signOut();
-    await _forgetLocalShop();
+    await _bounded(_auth.signOut(), 'sign-out');
+    await _bounded(_forgetLocalShop(), 'forget local shop');
     _emit(AccountState.signedOut);
     return AccountActionResult.ok('Logged out.');
+  }
+
+  /// Awaits [work] for at most [logoutTimeout]; false when it timed out or
+  /// failed.
+  static Future<bool> _bounded(Future<void> work, String what) async {
+    try {
+      await work.timeout(logoutTimeout);
+      return true;
+    } catch (e) {
+      if (kDebugMode) debugPrint('AccountService logout $what: $e');
+      return false;
+    }
   }
 
   Future<AccountActionResult> updateDisplayName(String displayName) async {
