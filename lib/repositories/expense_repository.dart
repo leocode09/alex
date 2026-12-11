@@ -18,6 +18,14 @@ class ExpenseRepository {
   Future<bool> insertExpense(Expense expense) =>
       guardBlobWrite('Expense insert', () => _expenses.save(expense));
 
+  /// Saves an edited expense with a fresh `updatedAt`, so the edit wins
+  /// the newest-`updatedAt` merge on every other device.
+  Future<bool> updateExpense(Expense expense, {DateTime? now}) =>
+      guardBlobWrite(
+        'Expense update',
+        () => _expenses.save(expense.copyWith(updatedAt: now ?? DateTime.now())),
+      );
+
   /// Deletes the expense and records a tombstone for other devices.
   Future<bool> deleteExpense(String id) =>
       guardBlobWrite('Expense delete', () => _expenses.delete(id));
@@ -31,12 +39,6 @@ class ExpenseRepository {
   /// Sync import (newest `updatedAt` wins). Returns the applied ids.
   Future<List<String>> upsertFromSync(List<Expense> incoming) =>
       _expenses.upsertFromSync(incoming);
-
-  /// Sum of every expense amount.
-  Future<double> getTotalExpenses() async {
-    final expenses = await _expenses.getAll();
-    return expenses.fold<double>(0.0, (sum, e) => sum + e.amount);
-  }
 
   Future<bool> replaceAllExpenses(List<Expense> expenses) =>
       _expenses.replaceAll(expenses);

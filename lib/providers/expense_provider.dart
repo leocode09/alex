@@ -14,9 +14,3 @@ final expensesProvider = FutureProvider<List<Expense>>((ref) async {
   final repository = ref.watch(expenseRepositoryProvider);
   return await repository.getAllExpenses();
 });
-
-final totalExpensesProvider = FutureProvider<double>((ref) async {
-  ref.watch(syncChangesProvider(SyncCollections.expenses));
-  final repository = ref.watch(expenseRepositoryProvider);
-  return await repository.getTotalExpenses();
-});
