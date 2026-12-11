@@ -1,5 +1,8 @@
+import 'package:flutter/material.dart' show DateTimeRange;
+
 import '../models/product.dart';
 import '../models/sale.dart';
+import 'report_period.dart';
 
 /// Payment-method line of the sales report.
 class PaymentMetrics {
@@ -24,16 +27,21 @@ class ProductPerformance {
 
 /// Totals for the Sales tab.
 ///
-/// * [recordedSales]: Σ sale totals (what was billed, after credit).
+/// * [grossSales]: Σ line price × quantity, before line discounts.
 /// * [netSales]: Σ line subtotals (after line discounts) — the base for
 ///   profit and margin.
-/// * [collected] / [outstanding]: paid now vs still due (Pay Later).
+/// * [recordedSales]: Σ sale totals (what was billed: net sales minus
+///   store credit redeemed, [creditUsed]).
+/// * [collected] / [outstanding]: paid vs still due, so a Pay Later or
+///   part-paid sale counts as outstanding until it is repaid
+///   (`collected + outstanding == recordedSales`).
 /// * [cogs] uses the cost captured on each line at sale time
 ///   ([SaleItem.costPrice]); lines sold before costs were captured fall
 ///   back to today's product cost and are counted in [estimatedCostItems].
 class SalesMetrics {
   const SalesMetrics({
     required this.recordedSales,
+    required this.creditUsed,
     required this.discounts,
     required this.netSales,
     required this.collected,
@@ -48,6 +56,7 @@ class SalesMetrics {
   });
 
   final double recordedSales;
+  final double creditUsed;
   final double discounts;
   final double netSales;
   final double collected;
@@ -60,6 +69,7 @@ class SalesMetrics {
   final int missingCostItems;
   final Map<String, PaymentMetrics> paymentBreakdown;
 
+  double get grossSales => netSales + discounts;
   double get adjustments => recordedSales - netSales;
   double get avgOrder => orders > 0 ? netSales / orders : 0.0;
   double get grossProfit => netSales - cogs;
@@ -105,6 +115,7 @@ abstract final class ReportMetrics {
   }) {
     final productById = {for (final p in products) p.id: p};
     var recorded = 0.0;
+    var credit = 0.0;
     var discounts = 0.0;
     var net = 0.0;
     var collected = 0.0;
@@ -118,6 +129,7 @@ abstract final class ReportMetrics {
 
     for (final sale in sales) {
       recorded += sale.total;
+      credit += sale.creditApplied;
       collected += sale.amountPaid < sale.total ? sale.amountPaid : sale.total;
       outstanding += sale.amountDue;
       final method =
@@ -154,6 +166,7 @@ abstract final class ReportMetrics {
 
     return SalesMetrics(
       recordedSales: recorded,
+      creditUsed: credit,
       discounts: discounts,
       netSales: net,
       collected: collected,
@@ -219,4 +232,125 @@ abstract final class ReportMetrics {
       missingCostUnits: missing,
     );
   }
+
+  /// Net sales of one sale (Σ line subtotals), limited to the lines that
+  /// pass [itemFilter] when given.
+  static double saleNet(Sale sale, {bool Function(SaleItem item)? itemFilter}) {
+    var net = 0.0;
+    for (final item in sale.items) {
+      if (itemFilter != null && !itemFilter(item)) continue;
+      net += item.subtotal;
+    }
+    return net;
+  }
+
+  /// Orders and net sales per employee id.
+  static Map<String, ({int orders, double netSales})> staff(List<Sale> sales) {
+    final stats = <String, ({int orders, double netSales})>{};
+    for (final sale in sales) {
+      final prev = stats[sale.employeeId];
+      stats[sale.employeeId] = (
+        orders: (prev?.orders ?? 0) + 1,
+        netSales: (prev?.netSales ?? 0) + saleNet(sale),
+      );
+    }
+    return stats;
+  }
+
+  /// Ranges up to this many days are charted per day; longer ones per
+  /// month.
+  static const int maxDailyBuckets = 62;
+
+  /// Net sales over [range] (half-open) in time buckets: hours when the
+  /// range spans at most a day (a custom 22:00–02:00 range gives four
+  /// hours across midnight), days up to [maxDailyBuckets], otherwise
+  /// calendar months (spanning years when needed). Each sale is placed in
+  /// one pass; sales outside [range] are ignored.
+  static RevenueSeries revenueSeries(
+    List<Sale> sales,
+    DateTimeRange range, {
+    bool Function(SaleItem item)? itemFilter,
+  }) {
+    final start = range.start;
+    final end = range.end.isAfter(start)
+        ? range.end
+        : start.add(const Duration(microseconds: 1));
+    final last = end.subtract(const Duration(microseconds: 1));
+    final starts = <DateTime>[];
+    void addBucket(DateTime b) {
+      if (starts.isEmpty || b.isAfter(starts.last)) starts.add(b);
+    }
+
+    RevenueBucket unit;
+    final dayAfterStart = DateTime(
+        start.year, start.month, start.day + 1, start.hour, start.minute);
+    if (!end.isAfter(dayAfterStart)) {
+      unit = RevenueBucket.hour;
+      for (var i = 0;; i++) {
+        final b = DateTime(start.year, start.month, start.day, start.hour + i);
+        if (!b.isBefore(end)) break;
+        addBucket(b);
+      }
+    } else {
+      final firstDay = DateTime(start.year, start.month, start.day);
+      final lastDay = DateTime(last.year, last.month, last.day);
+      final days = <DateTime>[];
+      for (var i = 0; days.length <= maxDailyBuckets; i++) {
+        final d = DateTime(firstDay.year, firstDay.month, firstDay.day + i);
+        if (d.isAfter(lastDay)) break;
+        days.add(d);
+      }
+      if (days.length <= maxDailyBuckets) {
+        unit = RevenueBucket.day;
+        days.forEach(addBucket);
+      } else {
+        unit = RevenueBucket.month;
+        for (var i = 0;; i++) {
+          final m = DateTime(start.year, start.month + i, 1);
+          if (m.isAfter(last)) break;
+          addBucket(m);
+        }
+      }
+    }
+
+    final values = List<double>.filled(starts.length, 0.0);
+    for (final sale in sales) {
+      final t = sale.createdAt;
+      if (!ReportPeriod.contains(DateTimeRange(start: start, end: end), t)) {
+        continue;
+      }
+      // Last bucket starting at or before t.
+      var lo = 0;
+      var hi = starts.length;
+      while (lo < hi) {
+        final mid = (lo + hi) >> 1;
+        if (starts[mid].isAfter(t)) {
+          hi = mid;
+        } else {
+          lo = mid + 1;
+        }
+      }
+      final index = lo - 1 < 0 ? 0 : lo - 1;
+      values[index] += saleNet(sale, itemFilter: itemFilter);
+    }
+    return RevenueSeries(unit, starts, values);
+  }
+}
+
+/// Bucket size of a [RevenueSeries].
+enum RevenueBucket { hour, day, month }
+
+/// Net sales per time bucket; [starts] and [values] have the same length.
+class RevenueSeries {
+  const RevenueSeries(this.unit, this.starts, this.values);
+
+  final RevenueBucket unit;
+
+  /// Start of each bucket, ascending.
+  final List<DateTime> starts;
+  final List<double> values;
+
+  bool get isEmpty => starts.isEmpty;
+  double get maxValue =>
+      values.fold<double>(0.0, (m, v) => v > m ? v : m);
 }

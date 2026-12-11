@@ -1,6 +1,7 @@
 import 'package:alex/models/product.dart';
 import 'package:alex/models/sale.dart';
 import 'package:alex/services/report_metrics.dart';
+import 'package:flutter/material.dart' show DateTimeRange;
 import 'package:flutter_test/flutter_test.dart';
 
 SaleItem _item(
@@ -118,5 +119,142 @@ void main() {
     expect(v.retail, 48);
     expect(v.cost, 24);
     expect(v.missingCostUnits, 0);
+  });
+
+  test('credit-redeemed sales: billed is net sales minus credit', () {
+    final items = [_item('soap', 2, 5, cost: 1)];
+    final sale = Sale(
+      id: 'cr',
+      items: items,
+      total: 7,
+      creditApplied: 3,
+      amountPaid: 7,
+      paymentMethod: 'Cash',
+      employeeId: 'till',
+      createdAt: DateTime(2026, 12, 1),
+    );
+    final m = ReportMetrics.sales([sale]);
+    expect(m.netSales, 10);
+    expect(m.recordedSales, 7);
+    expect(m.creditUsed, 3);
+    expect(m.collected + m.outstanding, m.recordedSales);
+    expect(m.grossProfit, 8); // profit is on net sales, not on billed
+  });
+
+  test('gross sales are before line discounts', () {
+    final discounted = SaleItem(
+      productId: 'soap',
+      productName: 'Soap',
+      quantity: 2,
+      price: 5,
+      discount: 1,
+    );
+    final m = ReportMetrics.sales([_sale('d', [discounted])]);
+    expect(m.netSales, 8);
+    expect(m.discounts, 2);
+    expect(m.grossSales, 10);
+  });
+
+  test('staff totals are net sales per employee', () {
+    Sale by(String who, double price) => Sale(
+          id: '$who$price',
+          items: [_item('soap', 1, price)],
+          total: price,
+          paymentMethod: 'Cash',
+          employeeId: who,
+        );
+    final s = ReportMetrics.staff([by('ann', 5), by('ann', 3), by('bo', 4)]);
+    expect(s['ann'], (orders: 2, netSales: 8.0));
+    expect(s['bo'], (orders: 1, netSales: 4.0));
+  });
+
+  group('revenueSeries', () {
+    DateTimeRange r(DateTime a, DateTime b) => DateTimeRange(start: a, end: b);
+
+    test('a day is charted per hour', () {
+      final s = ReportMetrics.revenueSeries(
+        [
+          _sale('a', [_item('soap', 1, 3)], at: DateTime(2026, 12, 1, 0)),
+          _sale('b', [_item('soap', 1, 4)],
+              at: DateTime(2026, 12, 1, 23, 59, 59)),
+          _sale('x', [_item('soap', 1, 9)], at: DateTime(2026, 12, 2)),
+        ],
+        r(DateTime(2026, 12, 1), DateTime(2026, 12, 2)),
+      );
+      expect(s.unit, RevenueBucket.hour);
+      expect(s.starts.length, 24);
+      expect(s.values.first, 3);
+      expect(s.values.last, 4);
+      expect(s.values.fold<double>(0, (a, b) => a + b), 7);
+    });
+
+    test('a custom range across midnight keeps both days', () {
+      final s = ReportMetrics.revenueSeries(
+        [
+          _sale('a', [_item('soap', 1, 3)], at: DateTime(2026, 12, 1, 23, 30)),
+          _sale('b', [_item('soap', 1, 4)], at: DateTime(2026, 12, 2, 1, 10)),
+        ],
+        r(DateTime(2026, 12, 1, 22), DateTime(2026, 12, 2, 2)),
+      );
+      expect(s.unit, RevenueBucket.hour);
+      expect(s.starts, [
+        DateTime(2026, 12, 1, 22),
+        DateTime(2026, 12, 1, 23),
+        DateTime(2026, 12, 2, 0),
+        DateTime(2026, 12, 2, 1),
+      ]);
+      expect(s.values, [0, 3, 0, 4]);
+    });
+
+    test('up to 62 days are charted per day', () {
+      final s = ReportMetrics.revenueSeries(
+        [_sale('a', [_item('soap', 1, 3)], at: DateTime(2026, 12, 3, 12))],
+        r(DateTime(2026, 11, 1), DateTime(2026, 12, 11)),
+      );
+      expect(s.unit, RevenueBucket.day);
+      expect(s.starts.length, 40);
+      expect(s.starts.first, DateTime(2026, 11, 1));
+      expect(s.starts.last, DateTime(2026, 12, 10));
+      expect(s.values[32], 3);
+    });
+
+    test('a year is charted per month', () {
+      final s = ReportMetrics.revenueSeries(
+        [_sale('a', [_item('soap', 1, 3)], at: DateTime(2026, 12, 31, 23))],
+        r(DateTime(2026, 1, 1), DateTime(2027, 1, 1)),
+      );
+      expect(s.unit, RevenueBucket.month);
+      expect(s.starts.length, 12);
+      expect(s.values.last, 3);
+    });
+
+    test('ranges over several years keep every month in order', () {
+      final s = ReportMetrics.revenueSeries(
+        [
+          _sale('a', [_item('soap', 1, 3)], at: DateTime(2025, 11, 20)),
+          _sale('b', [_item('soap', 1, 5)], at: DateTime(2027, 2, 1)),
+        ],
+        r(DateTime(2025, 11, 15), DateTime(2027, 2, 10)),
+      );
+      expect(s.unit, RevenueBucket.month);
+      expect(s.starts.length, 16);
+      expect(s.starts.first, DateTime(2025, 11, 1));
+      expect(s.starts[2], DateTime(2026, 1, 1));
+      expect(s.starts.last, DateTime(2027, 2, 1));
+      expect(s.values.first, 3);
+      expect(s.values.last, 5);
+    });
+
+    test('a category filter charts only matching lines', () {
+      final s = ReportMetrics.revenueSeries(
+        [
+          _sale('a', [_item('soap', 1, 3), _item('milk', 1, 4)],
+              at: DateTime(2026, 12, 1, 9)),
+        ],
+        r(DateTime(2026, 12, 1), DateTime(2026, 12, 2)),
+        itemFilter: (i) => i.productId == 'milk',
+      );
+      expect(s.values[9], 4);
+    });
   });
 }

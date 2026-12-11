@@ -157,11 +157,11 @@ final inventoryLowStockItemsProvider =
   return lowStock;
 });
 
-/// Products with zero stock, sorted by name.
+/// Products with no stock (zero or negative), sorted by name.
 final inventoryOutOfStockItemsProvider =
     FutureProvider<List<Product>>((ref) async {
   final products = await ref.watch(productsProvider.future);
-  final outOfStock = products.where((p) => p.stock == 0).toList()
+  final outOfStock = products.where((p) => StockLevels.isOut(p.stock)).toList()
     ..sort((a, b) => a.name.compareTo(b.name));
   return outOfStock;
 });
