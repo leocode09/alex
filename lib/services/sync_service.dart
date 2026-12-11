@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../helpers/license_gate.dart';
+import '../models/license_policy.dart';
 import '../models/sale.dart';
 import '../models/sync_data.dart';
 import '../repositories/category_repository.dart';
@@ -15,7 +17,9 @@ import '../repositories/product_repository.dart';
 import '../repositories/sale_repository.dart';
 import '../repositories/store_repository.dart';
 import 'admin/install_id_service.dart';
+import 'cloud/firebase_init.dart';
 import 'database_helper.dart';
+import 'retention/local_retention_service.dart';
 import 'shop_app_settings_service.dart';
 import 'stock_baseline_store.dart';
 import 'stock_reconciler.dart';
@@ -214,6 +218,44 @@ class SyncService {
   /// Full snapshot of local data, every tombstone and the shop settings.
   Future<SyncData> exportAllData() => _export(null);
 
+  /// Full snapshot for LAN peers (sent on connect and every few minutes).
+  /// Like [exportAllData] except for sales, which are bounded the way a
+  /// cloud device's first download is: see [keepInPeerSnapshot]. A shop
+  /// without cloud backup would otherwise resend its whole sales history
+  /// every five minutes, forever. Peers already got older sales through
+  /// earlier deltas and snapshots, and imports never drop what is absent.
+  Future<SyncData> exportPeerSnapshot({DateTime? now}) async {
+    final cutoff = await LocalRetentionService.instance.localCutoff(now: now);
+    Set<String>? notBackedUp;
+    // Only when the shop can back sales up: then a peer may upload sales
+    // this phone could not (pending staff, or long offline). Without cloud
+    // every sale stays "not backed up", which would bound nothing.
+    if (FirebaseInit.available && LicenseGate.isAllowed(FeatureKey.cloudSync)) {
+      final pending = await _saleRepo.getSalesNotBackedUp(limit: 1 << 30);
+      // No backup bookkeeping (SQLite unavailable): send every sale.
+      if (pending == null) return _export(null);
+      notBackedUp = {for (final s in pending) s.id};
+    }
+    return _export(
+      null,
+      keepSale: (s) =>
+          keepInPeerSnapshot(s, cutoff: cutoff, notBackedUp: notBackedUp),
+    );
+  }
+
+  /// Whether a LAN full snapshot carries [sale]: created or edited on or
+  /// after [cutoff] (the local retention window), money still due, or not
+  /// confirmed in the cloud yet (ids in [notBackedUp], when known).
+  static bool keepInPeerSnapshot(
+    Sale sale, {
+    required DateTime cutoff,
+    Set<String>? notBackedUp,
+  }) {
+    return isChangedSince(cutoff, sale.updatedAt, sale.createdAt) ||
+        !sale.isPaidInFull ||
+        (notBackedUp?.contains(sale.id) ?? false);
+  }
+
   /// Records changed since [since] (plus all tombstones, which are tiny id
   /// lists). One sale puts a few KB on the wire, not the whole dataset.
   /// Set [includeSales] to false when the caller selects sales itself (the
@@ -235,7 +277,11 @@ class SyncService {
         (createdAt != null && !createdAt.isBefore(since));
   }
 
-  Future<SyncData> _export(DateTime? since, {bool includeSales = true}) async {
+  Future<SyncData> _export(
+    DateTime? since, {
+    bool includeSales = true,
+    bool Function(Sale sale)? keepSale,
+  }) async {
     try {
       final deviceId = await getDeviceId();
       bool keep(DateTime? updatedAt, [DateTime? createdAt]) =>
@@ -258,7 +304,9 @@ class SyncService {
           .toList();
       final sales = includeSales
           ? (await _saleRepo.getAllSales())
-              .where((s) => keep(s.updatedAt, s.createdAt))
+              .where((s) =>
+                  keep(s.updatedAt, s.createdAt) &&
+                  (keepSale == null || keepSale(s)))
               .toList()
           : const <Sale>[];
       final stores = (await _storeRepo.getAllStores())

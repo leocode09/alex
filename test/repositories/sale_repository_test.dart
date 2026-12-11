@@ -163,6 +163,37 @@ void main() {
     expect(await pending('b1'), isFalse);
   });
 
+  test('requeueUnpaidSalesOnce re-queues backed-up unpaid sales, once',
+      () async {
+    final repo = SaleRepository();
+    Future<Set<String>> pending() async => {
+          for (final s in (await repo.getSalesNotBackedUp(limit: 1 << 20))!)
+            s.id,
+        };
+
+    final now = DateTime.now();
+    final unpaidUp = _sale('unpaid-up', now, paid: 0);
+    final partialUp = _sale('partial-up', now, paid: 4);
+    final paidUp = _sale('paid-up', now);
+    final unpaidLocal = _sale('unpaid-local', now, paid: 0);
+    for (final s in [unpaidUp, partialUp, paidUp, unpaidLocal]) {
+      await repo.insertSale(s);
+    }
+    await repo.markSalesBackedUp({
+      for (final s in [unpaidUp, partialUp, paidUp]) s.id: s.updatedAt,
+    });
+    expect(await pending(), {'unpaid-local'});
+
+    // Only backed-up rows with money due count (and go back in the queue).
+    expect(await repo.requeueUnpaidSalesOnce(), 2);
+    expect(await pending(), {'unpaid-up', 'partial-up', 'unpaid-local'});
+
+    // The prefs flag makes it a one-time migration.
+    await repo.markSalesBackedUp({unpaidUp.id: unpaidUp.updatedAt});
+    expect(await repo.requeueUnpaidSalesOnce(), 0);
+    expect(await pending(), isNot(contains('unpaid-up')));
+  });
+
   test('clearAllLocalSales empties the ledger and its cache', () async {
     final repo = SaleRepository();
     await repo.insertSale(_sale('x', DateTime.now()));

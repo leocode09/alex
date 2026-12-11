@@ -80,8 +80,10 @@ typedef LanAccessResolver = Future<LanAccess> Function(AccountState? account);
 ///   frame drops the connection, and a device relaying the handshake
 ///   without the key only ever forwards ciphertext.
 /// * Data: deltas (`exportChangedSince`) for ordinary triggers, a full
-///   snapshot on connect and every [_fullSnapshotInterval]; large snapshots
-///   are split into several messages by [SyncFrameCodec].
+///   snapshot (`exportPeerSnapshot`: sales bounded to the retention window
+///   plus unpaid / not-yet-backed-up ones) on connect and every
+///   [_fullSnapshotInterval]; large snapshots are split into several
+///   messages by [SyncFrameCodec].
 ///
 /// Only `SyncCoordinator` calls [start] / [stop]. [triggerSync] never starts
 /// the service; it is a cheap no-op while stopped.
@@ -1697,7 +1699,7 @@ class LanSyncService extends ChangeNotifier {
           lastFull == null ||
           exportStartedAt.difference(lastFull) >= _fullSnapshotInterval;
       final exported = sendFull
-          ? await _syncService.exportAllData()
+          ? await _syncService.exportPeerSnapshot()
           : await _syncService.exportChangedSince(since);
       if (gen != _generation) return false;
       // Always stamp the LAN install id as the origin so peers never
