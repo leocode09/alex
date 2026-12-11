@@ -381,14 +381,11 @@ class SyncService {
       track(SyncCollections.stores, stores);
 
       final movementsBefore = await _movementRepo.getAllMovements();
-      // A full log drops its oldest entries, so an old movement arriving now
-      // may already have been applied and dropped: never re-apply those.
-      final pruneHorizon = movementsBefore.length >=
-              InventoryMovementRepository.maxEntries
-          ? movementsBefore
-              .map((m) => m.createdAt)
-              .reduce((a, b) => a.isBefore(b) ? a : b)
-          : null;
+      // A pruned log has dropped its oldest entries, so an old movement
+      // arriving now may already have been applied and dropped: never
+      // re-apply those.
+      final pruneHorizon =
+          InventoryMovementRepository.historyStart(movementsBefore);
       final movements =
           await _movementRepo.upsertFromSync(data.inventoryMovements);
       result.inventoryMovementsImported = movements.length;
