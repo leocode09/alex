@@ -484,7 +484,8 @@ class SettingsPage extends ConsumerWidget {
       // Upload what is pending first, so the dialog can say exactly what
       // would be lost.
       showDialog<void>(
-        context: navigator.context,
+        context: context,
+        useRootNavigator: true,
         barrierDismissible: false,
         builder: (_) => const _BusyDialog(message: 'Checking the backup…'),
       );
