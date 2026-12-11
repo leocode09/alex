@@ -421,7 +421,7 @@ class _SaleRow extends StatelessWidget {
                 style: TextStyle(
                   color: extras.danger,
                   fontSize: 10,
-                  fontWeight: FontWeight.w800,
+                  fontWeight: FontWeight.w700,
                 ),
               ),
             ),
@@ -469,7 +469,7 @@ class _AmountDuePanel extends StatelessWidget {
               Text(
                 formatMoney(amountDue),
                 style: TextStyle(
-                  fontWeight: FontWeight.w800,
+                  fontWeight: FontWeight.w700,
                   color: hasDue ? extras.danger : null,
                   fontSize: 18,
                 ),
@@ -561,9 +561,13 @@ class _CreditRow extends StatelessWidget {
       CustomerCreditEntryType.redeem => Icons.shopping_bag_outlined,
       CustomerCreditEntryType.manualAdjustment => Icons.tune,
     };
+    // Receipt edits and deletes write positive redeem lines (credit given
+    // back) and negative bonus lines (bonus taken back).
     final label = switch (entry.type) {
-      CustomerCreditEntryType.bonus => 'Bonus earned',
-      CustomerCreditEntryType.redeem => 'Credit redeemed',
+      CustomerCreditEntryType.bonus =>
+        isCredit ? 'Bonus earned' : 'Bonus taken back',
+      CustomerCreditEntryType.redeem =>
+        isCredit ? 'Credit returned' : 'Credit redeemed',
       CustomerCreditEntryType.manualAdjustment => 'Manual adjustment',
     };
     final d = entry.createdAt;

@@ -13,19 +13,18 @@ import '../../../providers/inventory_movement_provider.dart';
 import '../../../models/customer.dart';
 import '../../../models/product.dart';
 import '../../../models/sale.dart';
-import '../../../models/sync_data.dart';
-import '../../../providers/customer_provider.dart';
 import '../../../providers/printer_provider.dart';
 import '../../../providers/receipt_provider.dart';
 import '../../../helpers/license_gate.dart';
 import '../../../helpers/pin_protection.dart';
 import '../../../models/license_policy.dart';
-import '../../../services/bonus_engine.dart';
-import '../../../services/pin_service.dart';
-import '../../../services/data_sync_triggers.dart';
 import '../../../services/identity_label.dart';
+import '../../../services/pin_service.dart';
 import '../../../services/receipt_print_service.dart';
-import '../../../services/sync_event_bus.dart';
+import '../../../services/sale_ledger_service.dart';
+import '../../../utils/money_format.dart';
+import '../../design_system/app_theme_extensions.dart';
+import '../../design_system/app_tokens.dart';
 import 'receipts_page.dart';
 import 'widgets/customer_picker_sheet.dart';
 
@@ -42,14 +41,12 @@ class _SalesPageState extends ConsumerState<SalesPage>
   final _searchController = TextEditingController();
   String _selectedCategory = 'All';
   String _paymentMethod = 'Cash';
-  final TextEditingController _customerController = TextEditingController();
   Customer? _selectedCustomer;
   double _creditApplied = 0.0;
   final TextEditingController _cashReceivedController = TextEditingController();
   final TextEditingController _creditAppliedController = TextEditingController();
   late TabController _tabController;
   SharedPreferences? _prefs;
-  bool _hasLoadedEditingReceipt = false;
   int _previousTabIndex = 0;
   bool _receiptsPinInFlight = false;
 
@@ -81,73 +78,9 @@ class _SalesPageState extends ConsumerState<SalesPage>
     _tabController.removeListener(_handleTabControllerChange);
     _tabController.dispose();
     _searchController.dispose();
-    _customerController.dispose();
     _cashReceivedController.dispose();
     _creditAppliedController.dispose();
     super.dispose();
-  }
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    // Check if we're editing a receipt and load it into the cart
-    _loadEditingReceipt();
-  }
-
-  Future<void> _loadEditingReceipt() async {
-    final editingReceipt = ref.watch(editingReceiptProvider);
-    if (editingReceipt != null && !_hasLoadedEditingReceipt) {
-      _hasLoadedEditingReceipt = true;
-      // Load the receipt items into the cart
-      setState(() {
-        _cart.clear();
-        for (var item in editingReceipt.items) {
-          _cart.add({
-            'id': item.productId,
-            'name': item.productName,
-            'price': item.price,
-            'quantity': item.quantity,
-            'packageId': item.packageId,
-            'packageName': item.packageName,
-            'unitsPerPackage': item.unitsPerPackage,
-            'costPrice': item.costPrice,
-            'stock': null,
-          });
-        }
-        _paymentMethod = editingReceipt.paymentMethod;
-        _creditApplied = editingReceipt.creditApplied;
-        if (_effectiveCredit > 0) {
-          _creditAppliedController.text =
-              _effectiveCredit.toStringAsFixed(2);
-        }
-      });
-      _saveCart();
-      if (editingReceipt.customerId != null) {
-        final repo = ref.read(customerRepositoryProvider);
-        final resolved =
-            await repo.getCustomerById(editingReceipt.customerId!);
-        if (!mounted) return;
-        setState(() {
-          if (resolved != null) {
-            _selectedCustomer = resolved;
-            _customerController.text = resolved.name;
-          } else {
-            _customerController.text =
-                editingReceipt.customerNameSnapshot ??
-                    editingReceipt.customerId!;
-          }
-        });
-      }
-      // Switch to products tab so user can add items
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) {
-          _tabController.index = 0;
-        }
-      });
-    } else if (editingReceipt == null && _hasLoadedEditingReceipt) {
-      // Reset the flag when editing is cancelled
-      _hasLoadedEditingReceipt = false;
-    }
   }
 
   Future<void> _initPrefs() async {
@@ -241,7 +174,6 @@ class _SalesPageState extends ConsumerState<SalesPage>
     if (picked != null) {
       setState(() {
         _selectedCustomer = picked;
-        _customerController.text = picked.name;
         _creditApplied = 0.0;
         _creditAppliedController.clear();
       });
@@ -251,7 +183,6 @@ class _SalesPageState extends ConsumerState<SalesPage>
   void _clearCustomer() {
     setState(() {
       _selectedCustomer = null;
-      _customerController.clear();
       _creditApplied = 0.0;
       _creditAppliedController.clear();
     });
@@ -528,9 +459,9 @@ class _SalesPageState extends ConsumerState<SalesPage>
           autofocus: true,
           decoration: InputDecoration(
             labelText: 'Price',
-            prefixText: '\$',
+            prefixText: MoneyFormat.current.symbol,
             border: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(8),
+              borderRadius: BorderRadius.circular(AppTokens.radiusS),
             ),
           ),
         ),
@@ -550,9 +481,9 @@ class _SalesPageState extends ConsumerState<SalesPage>
                 Navigator.pop(context);
               } else {
                 ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(
-                    content: Text('Please enter a valid price'),
-                    backgroundColor: Colors.red,
+                  SnackBar(
+                    content: const Text('Please enter a valid price'),
+                    backgroundColor: Theme.of(context).colorScheme.error,
                   ),
                 );
               }
@@ -562,51 +493,6 @@ class _SalesPageState extends ConsumerState<SalesPage>
         ],
       ),
     );
-  }
-
-  Map<String, int> _buildCartQuantities() {
-    final quantities = <String, int>{};
-    for (final item in _cart) {
-      final productId = item['id'] as String?;
-      final quantity = item['quantity'] as int?;
-      final unitsPerPackage = item['unitsPerPackage'] as int?;
-      if (productId == null || quantity == null) continue;
-      final baseUnits = unitsPerPackage != null ? quantity * unitsPerPackage : quantity;
-      quantities[productId] = (quantities[productId] ?? 0) + baseUnits;
-    }
-    return quantities;
-  }
-
-  Map<String, int> _buildSaleQuantities(List<SaleItem> items) {
-    final quantities = <String, int>{};
-    for (final item in items) {
-      quantities[item.productId] =
-          (quantities[item.productId] ?? 0) + item.baseUnitsSold;
-    }
-    return quantities;
-  }
-
-  Map<String, int> _buildStockDeltas({
-    required Map<String, int> oldQuantities,
-    required Map<String, int> newQuantities,
-  }) {
-    final stockDeltas = <String, int>{};
-    final productIds = <String>{...oldQuantities.keys, ...newQuantities.keys};
-    for (final productId in productIds) {
-      final oldQuantity = oldQuantities[productId] ?? 0;
-      final newQuantity = newQuantities[productId] ?? 0;
-      final delta = oldQuantity - newQuantity;
-      if (delta != 0) {
-        stockDeltas[productId] = delta;
-      }
-    }
-    return stockDeltas;
-  }
-
-  Map<String, int> _invertStockDeltas(Map<String, int> deltas) {
-    return {
-      for (final entry in deltas.entries) entry.key: -entry.value,
-    };
   }
 
   /// Print the receipt off the checkout spinner path. BLE chunked writes
@@ -638,11 +524,11 @@ class _SalesPageState extends ConsumerState<SalesPage>
       debugPrint('Auto-print failed: $e');
       if (!mounted) return;
       scaffoldMessenger.showSnackBar(
-        const SnackBar(
-          content: Text('Print failed: Check printer connection'),
-          backgroundColor: Colors.red,
+        SnackBar(
+          content: const Text('Print failed: Check printer connection'),
+          backgroundColor: Theme.of(context).colorScheme.error,
           behavior: SnackBarBehavior.floating,
-          duration: Duration(seconds: 3),
+          duration: const Duration(seconds: 3),
         ),
       );
     }
@@ -666,12 +552,11 @@ class _SalesPageState extends ConsumerState<SalesPage>
     if (_cart.isEmpty) return;
 
     final totalAmount = _total;
-    final editingReceipt = ref.read(editingReceiptProvider);
-    final isEditingMode = editingReceipt != null;
 
     if (!await LicenseGate.ensure(context, FeatureKey.sales)) {
       return;
     }
+    if (!mounted) return;
 
     if (_effectiveCredit > 0) {
       final allowed = await PinProtection.requirePinIfNeeded(
@@ -680,36 +565,16 @@ class _SalesPageState extends ConsumerState<SalesPage>
         title: 'Apply Credit',
         subtitle: 'Enter PIN to apply customer credit',
       );
-      if (!allowed) {
-        return;
-      }
+      if (!allowed || !mounted) return;
     }
 
-    if (isEditingMode) {
-      final allowed = await PinProtection.requirePinIfNeeded(
-        context,
-        isRequired: () => PinService().isPinRequired(PinKeys.editReceipt),
-        title: 'Edit Receipt',
-        subtitle: 'Enter PIN to update receipt',
-      );
-      if (!allowed) {
-        return;
-      }
-    } else {
-      final allowed = await PinProtection.requirePinIfNeeded(
-        context,
-        isRequired: () => PinService().isPinRequired(PinKeys.createSale),
-        title: 'Create Sale',
-        subtitle: 'Enter PIN to create a sale',
-      );
-      if (!allowed) {
-        return;
-      }
-    }
-
-    if (!mounted) {
-      return;
-    }
+    final allowed = await PinProtection.requirePinIfNeeded(
+      context,
+      isRequired: () => PinService().isPinRequired(PinKeys.createSale),
+      title: 'Create Sale',
+      subtitle: 'Enter PIN to create a sale',
+    );
+    if (!allowed || !mounted) return;
 
     // Determine the amount actually paid up-front. Anything less than the
     // total leaves an "amount due" tied to the selected customer.
@@ -732,8 +597,8 @@ class _SalesPageState extends ConsumerState<SalesPage>
     // showModalBottomSheet uses local navigator (Shell) by default
     final localNavigator = Navigator.of(context);
     final scaffoldMessenger = ScaffoldMessenger.of(context);
+    final colors = Theme.of(context).colorScheme;
 
-    // Show loading dialog
     showDialog(
       context: context,
       barrierDismissible: false,
@@ -742,230 +607,72 @@ class _SalesPageState extends ConsumerState<SalesPage>
     );
 
     try {
-      final productRepo = ref.read(productRepositoryProvider);
-      final saleRepo = ref.read(saleRepositoryProvider);
-      final saleItems = _cart.map((item) {
-        return SaleItem(
-          productId: item['id'],
-          productName: item['name'],
-          quantity: item['quantity'],
-          price: item['price'],
-          packageId: item['packageId'],
-          packageName: item['packageName'],
-          unitsPerPackage: item['unitsPerPackage'],
-          costPrice: item['costPrice'] != null
-              ? (item['costPrice'] as num).toDouble()
-              : null,
-        );
-      }).toList();
+      final saleItems = [
+        for (final item in _cart)
+          SaleItem(
+            productId: item['id'],
+            productName: item['name'],
+            quantity: item['quantity'],
+            price: (item['price'] as num).toDouble(),
+            packageId: item['packageId'],
+            packageName: item['packageName'],
+            unitsPerPackage: item['unitsPerPackage'],
+            costPrice: item['costPrice'] != null
+                ? (item['costPrice'] as num).toDouble()
+                : null,
+          ),
+      ];
 
-      final oldQuantities = isEditingMode
-          ? _buildSaleQuantities(editingReceipt.items)
-          : <String, int>{};
-      final newQuantities = _buildCartQuantities();
-      final stockDeltas = _buildStockDeltas(
-        oldQuantities: oldQuantities,
-        newQuantities: newQuantities,
+      double? cashReceived;
+      double? change;
+      if (method == 'Cash') {
+        final cash = double.tryParse(_cashReceivedController.text);
+        if (cash != null && cash > 0) {
+          cashReceived = cash;
+          if (cash >= totalAmount) change = cash - totalAmount;
+        }
+      }
+
+      // Sales are attributed to the one signed-in person identity.
+      await IdentityLabel.initialize();
+      final customer = _selectedCustomer;
+      final sale = Sale(
+        id: const Uuid().v4(),
+        items: saleItems,
+        total: totalAmount,
+        paymentMethod: method,
+        employeeId: IdentityLabel.current,
+        // Only a picked customer: typed text is never a customer id.
+        customerId: customer?.id,
+        customerNameSnapshot: customer?.name,
+        cashReceived: cashReceived,
+        change: change,
+        creditApplied: _effectiveCredit,
+        amountPaid: amountPaid,
+        createdAt: DateTime.now(),
       );
-      final saleId = isEditingMode ? editingReceipt.id : const Uuid().v4();
-      bool stockApplied = false;
-      bool bucketsReconciled = false;
 
-      if (stockDeltas.isNotEmpty) {
-        await productRepo.applyStockChanges(
-          stockDeltas,
-          reason: isEditingMode ? 'sale_receipt_edit' : 'sale',
-          referenceId: saleId,
-          note: isEditingMode
-              ? 'Stock adjusted from receipt update'
-              : 'Stock deducted from sale',
-          absorbInventoryDrift: false,
-        );
-        stockApplied = true;
-        await productRepo.reconcilePackageBucketsAfterSale(
-          deduct: saleItems,
-          reverseFirst:
-              isEditingMode ? editingReceipt.items : const <SaleItem>[],
-        );
-        bucketsReconciled = true;
+      // Stock, the sale row, rollback, the customer's ledger and the sync
+      // trigger all live in the ledger service.
+      final result = await SaleLedgerService(
+        productRepository: ref.read(productRepositoryProvider),
+        saleRepository: ref.read(saleRepositoryProvider),
+      ).commitSale(sale);
+
+      // Receipt printing happens off the spinner path: BLE chunked writes
+      // can take several seconds, and the sale is already committed.
+      if (LicenseGate.isAllowed(FeatureKey.printing)) {
+        unawaited(_printReceiptInBackground(result.sale, scaffoldMessenger));
       }
 
-      try {
-        // Calculate cash received and change for Cash payments
-        double? cashReceived;
-        double? change;
-        if (method == 'Cash') {
-          final cashReceivedValue =
-              double.tryParse(_cashReceivedController.text);
-          if (cashReceivedValue != null && cashReceivedValue > 0) {
-            cashReceived = cashReceivedValue;
-            final difference = cashReceivedValue - totalAmount;
-            if (difference >= 0) {
-              change = difference;
-            }
-          }
-        }
-        final paidNow = amountPaid;
-
-        if (isEditingMode) {
-          // Only a picked customer: a typed name is never a customer id.
-          final effectiveCustomerId = _selectedCustomer?.id;
-          // Preserve any prior repayments: the new amount paid is the
-          // larger of the editing-time amount and what's actually been
-          // paid against the receipt so far.
-          final preservedPaid =
-              editingReceipt.amountPaid > paidNow ? editingReceipt.amountPaid : paidNow;
-          final updatedSale = Sale(
-            id: saleId,
-            items: saleItems,
-            total: totalAmount,
-            paymentMethod: method,
-            employeeId: editingReceipt.employeeId,
-            customerId: effectiveCustomerId,
-            customerNameSnapshot:
-                _selectedCustomer?.name ?? editingReceipt.customerNameSnapshot,
-            cashReceived: cashReceived,
-            change: change,
-            creditApplied: _effectiveCredit,
-            bonusEarned: editingReceipt.bonusEarned,
-            customerTotalSpentAfter: editingReceipt.customerTotalSpentAfter,
-            customerCreditBalanceAfter:
-                editingReceipt.customerCreditBalanceAfter,
-            amountPaid: preservedPaid > totalAmount ? totalAmount : preservedPaid,
-            createdAt: editingReceipt.createdAt,
-          );
-
-          final updated = await saleRepo.updateSale(updatedSale);
-          if (!updated) {
-            throw Exception('Failed to update receipt.');
-          }
-          // Fan-out to LAN/Cloud sync runs in the background so
-          // network round-trips never block the checkout spinner.
-          DataSyncTriggers.trigger(reason: 'receipt_updated');
-
-          // Clear editing state
-          ref.read(editingReceiptProvider.notifier).state = null;
-        } else {
-          // Sales are attributed to the one signed-in person identity.
-          await IdentityLabel.initialize();
-          final employeeId = IdentityLabel.current;
-
-          final effectiveCustomerId = _selectedCustomer?.id ??
-              (_customerController.text.isNotEmpty
-                  ? _customerController.text
-                  : null);
-          var sale = Sale(
-            id: saleId,
-            items: saleItems,
-            total: totalAmount,
-            paymentMethod: method,
-            employeeId: employeeId,
-            customerId: effectiveCustomerId,
-            customerNameSnapshot: _selectedCustomer?.name,
-            cashReceived: cashReceived,
-            change: change,
-            creditApplied: _effectiveCredit,
-            amountPaid: paidNow,
-            createdAt: DateTime.now(),
-          );
-
-          final inserted = await saleRepo.insertSale(sale);
-          if (!inserted) {
-            throw Exception('Failed to save sale.');
-          }
-
-          // Apply bonus rule + running totals + credit ledger for the
-          // selected customer, then stamp snapshots back on the sale row.
-          if (_selectedCustomer != null) {
-            try {
-              // Re-read: the picked copy may be stale (a repayment or a
-              // synced change since it was chosen).
-              var customer = await ref
-                      .read(customerRepositoryProvider)
-                      .getCustomerById(_selectedCustomer!.id) ??
-                  _selectedCustomer!;
-              if (_effectiveCredit > 0) {
-                customer = customer.copyWith(
-                  creditBalance: customer.creditBalance - _effectiveCredit,
-                  totalCreditRedeemed:
-                      customer.totalCreditRedeemed + _effectiveCredit,
-                  updatedAt: DateTime.now(),
-                );
-                await ref
-                    .read(customerRepositoryProvider)
-                    .updateCustomer(customer);
-              }
-              final result = await BonusEngine().applyForNewSale(
-                sale: sale,
-                customer: customer,
-              );
-              if (result != null) {
-                sale = sale.copyWith(
-                  bonusEarned: result.bonusEarned,
-                  customerTotalSpentAfter: result.totalSpentAfter,
-                  customerCreditBalanceAfter: result.creditBalanceAfter,
-                );
-                await saleRepo.updateSale(sale);
-              }
-              // Only the customer views need a reload (sales are refreshed
-              // below), so the ledger is not reloaded twice per checkout.
-              SyncEventBus.instance.emit(
-                reason: 'customer_updated',
-                collections: const {
-                  SyncCollections.customers,
-                  SyncCollections.customerCreditEntries,
-                },
-              );
-            } catch (e) {
-              debugPrint('BonusEngine.applyForNewSale failed: $e');
-            }
-          }
-          // Fan-out to LAN/Cloud sync runs in the background so
-          // network round-trips never block the checkout spinner.
-          DataSyncTriggers.trigger(reason: 'sale_created');
-
-          // Receipt printing happens off the spinner path: BLE chunked
-          // writes can take several seconds, and the sale is already
-          // committed — we surface failures via a separate snackbar below.
-          if (LicenseGate.isAllowed(FeatureKey.printing)) {
-            unawaited(_printReceiptInBackground(sale, scaffoldMessenger));
-          }
-        }
-      } catch (e) {
-        if (stockApplied) {
-          try {
-            await productRepo.applyStockChanges(
-              _invertStockDeltas(stockDeltas),
-              reason: 'rollback',
-              referenceId: saleId,
-              note: 'Rollback failed sale stock update',
-              recordMovement: false,
-              absorbInventoryDrift: false,
-            );
-            if (bucketsReconciled) {
-              await productRepo.reconcilePackageBucketsAfterSale(
-                reverseFirst: saleItems,
-                deduct: isEditingMode
-                    ? editingReceipt.items
-                    : const <SaleItem>[],
-              );
-            }
-          } catch (rollbackError) {
-            throw Exception('$e Stock rollback failed: $rollbackError');
-          }
-        }
-        rethrow;
-      }
-
-      // 4. Update UI State (derived providers follow their source)
+      // Refresh the sources; derived providers follow them.
       ref.invalidate(productsProvider);
       ref.invalidate(salesProvider);
       ref.invalidate(inventoryMovementsProvider);
 
-      // 5. Clear Local State
+      if (!mounted) return;
       setState(() {
         _cart.clear();
-        _customerController.clear();
         _selectedCustomer = null;
         _creditApplied = 0.0;
         _creditAppliedController.clear();
@@ -974,42 +681,44 @@ class _SalesPageState extends ConsumerState<SalesPage>
       });
       _saveCart();
 
-      // 6. Navigation & Feedback
-      if (mounted) {
-        rootNavigator.pop(); // Close loading (Dialog)
-        localNavigator.pop(); // Close checkout sheet (BottomSheet)
-        _tabController.animateTo(0); // Go to products tab
+      rootNavigator.pop(); // Close loading (Dialog)
+      localNavigator.pop(); // Close checkout sheet (BottomSheet)
+      _tabController.animateTo(0); // Go to products tab
 
-        scaffoldMessenger.showSnackBar(
-          SnackBar(
-            content: Row(
-              children: [
-                const Icon(Icons.check_circle, color: Colors.white),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    isEditingMode
-                        ? 'Receipt updated successfully! \$${totalAmount.toStringAsFixed(2)}'
-                        : 'Payment successful! \$${totalAmount.toStringAsFixed(2)}',
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                  ),
+      final warning = result.customerWarning;
+      scaffoldMessenger.showSnackBar(
+        SnackBar(
+          content: Row(
+            children: [
+              Icon(
+                warning == null ? Icons.check_circle : Icons.warning_amber,
+                color: warning == null ? null : colors.onError,
+              ),
+              const SizedBox(width: AppTokens.space2),
+              Expanded(
+                child: Text(
+                  warning ?? 'Payment successful! ${formatMoney(totalAmount)}',
+                  maxLines: 3,
+                  overflow: TextOverflow.ellipsis,
+                  style: warning == null
+                      ? null
+                      : TextStyle(color: colors.onError),
                 ),
-              ],
-            ),
-            backgroundColor: Colors.green,
-            behavior: SnackBarBehavior.floating,
-            duration: const Duration(seconds: 3),
+              ),
+            ],
           ),
-        );
-      }
+          backgroundColor: warning == null ? null : colors.error,
+          behavior: SnackBarBehavior.floating,
+          duration: Duration(seconds: warning == null ? 3 : 6),
+        ),
+      );
     } catch (e) {
       if (mounted) {
         rootNavigator.pop(); // Close loading
         scaffoldMessenger.showSnackBar(
           SnackBar(
-            content: Text('Error: $e'),
-            backgroundColor: Colors.red,
+            content: Text('Error: $e', style: TextStyle(color: colors.onError)),
+            backgroundColor: colors.error,
             behavior: SnackBarBehavior.floating,
           ),
         );
@@ -1028,9 +737,8 @@ class _SalesPageState extends ConsumerState<SalesPage>
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
-      backgroundColor: Colors.white,
       shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+        borderRadius: BorderRadius.vertical(top: Radius.circular(AppTokens.radiusL)),
       ),
       builder: (context) => StatefulBuilder(
         builder: (context, setModalState) => Padding(
@@ -1061,9 +769,9 @@ class _SalesPageState extends ConsumerState<SalesPage>
               Container(
                 padding: const EdgeInsets.all(16),
                 decoration: BoxDecoration(
-                  color: Colors.grey[50],
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(color: Colors.grey[200]!),
+                  color: context.appExtras.panelAlt,
+                  borderRadius: BorderRadius.circular(AppTokens.radiusS),
+                  border: Border.all(color: context.appExtras.border),
                 ),
                 child: Column(
                   children: [
@@ -1079,9 +787,10 @@ class _SalesPageState extends ConsumerState<SalesPage>
                         const Text('Total',
                             style: TextStyle(fontWeight: FontWeight.bold)),
                         Text(
-                          '\$${_total.toStringAsFixed(2)}',
-                          style: const TextStyle(
-                              fontWeight: FontWeight.bold, color: Colors.green),
+                          formatMoney(_total),
+                          style: TextStyle(
+                              fontWeight: FontWeight.bold,
+                              color: context.appExtras.success),
                         ),
                       ],
                     ),
@@ -1094,17 +803,17 @@ class _SalesPageState extends ConsumerState<SalesPage>
                 Container(
                   padding: const EdgeInsets.all(12),
                   decoration: BoxDecoration(
-                    color: Colors.green[50],
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(color: Colors.green[200]!),
+                    color: context.appExtras.success.withValues(alpha: 0.08),
+                    borderRadius: BorderRadius.circular(AppTokens.radiusS),
+                    border: Border.all(color: context.appExtras.success.withValues(alpha: 0.4)),
                   ),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        'Available credit: \$${_selectedCustomer!.creditBalance.toStringAsFixed(2)}',
+                        'Available credit: ${formatMoney(_selectedCustomer!.creditBalance)}',
                         style: TextStyle(
-                            color: Colors.green[900],
+                            color: context.appExtras.success,
                             fontWeight: FontWeight.w600),
                       ),
                       const SizedBox(height: 8),
@@ -1114,16 +823,17 @@ class _SalesPageState extends ConsumerState<SalesPage>
                             decimal: true),
                         decoration: InputDecoration(
                           labelText: 'Apply credit',
-                          prefixText: '\$',
+                          prefixText: MoneyFormat.current.symbol,
                           isDense: true,
                           border: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(8)),
+                              borderRadius: BorderRadius.circular(AppTokens.radiusS)),
                           suffixIcon: TextButton(
                             onPressed: () {
                               setModalState(() {
                                 _creditApplied = _maxApplicableCredit;
                                 _creditAppliedController.text =
-                                    _effectiveCredit.toStringAsFixed(2);
+                                    _effectiveCredit.toStringAsFixed(
+                                        MoneyFormat.current.decimalDigits);
                               });
                             },
                             child: const Text('Max'),
@@ -1177,7 +887,7 @@ class _SalesPageState extends ConsumerState<SalesPage>
                       padding: const EdgeInsets.all(12),
                       decoration: BoxDecoration(
                         color: extras.errorContainer,
-                        borderRadius: BorderRadius.circular(8),
+                        borderRadius: BorderRadius.circular(AppTokens.radiusS),
                         border: Border.all(color: extras.error.withValues(alpha: 0.4)),
                       ),
                       child: Row(
@@ -1187,8 +897,8 @@ class _SalesPageState extends ConsumerState<SalesPage>
                           Expanded(
                             child: Text(
                               _selectedCustomer == null
-                                  ? 'Select a customer first \u2014 Pay Later books the full \$${_total.toStringAsFixed(2)} as amount due.'
-                                  : 'Booking \$${_total.toStringAsFixed(2)} as amount due for ${_selectedCustomer!.name}.',
+                                  ? 'Select a customer first \u2014 Pay Later books the full ${formatMoney(_total)} as amount due.'
+                                  : 'Booking ${formatMoney(_total)} as amount due for ${_selectedCustomer!.name}.',
                               style: TextStyle(color: extras.onErrorContainer),
                             ),
                           ),
@@ -1205,9 +915,9 @@ class _SalesPageState extends ConsumerState<SalesPage>
                   keyboardType: TextInputType.number,
                   decoration: InputDecoration(
                     labelText: 'Cash Received',
-                    prefixText: '\$',
+                    prefixText: MoneyFormat.current.symbol,
                     border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(8),
+                      borderRadius: BorderRadius.circular(AppTokens.radiusS),
                     ),
                     contentPadding: const EdgeInsets.symmetric(
                         horizontal: 16, vertical: 16),
@@ -1226,9 +936,9 @@ class _SalesPageState extends ConsumerState<SalesPage>
                           child: Container(
                             padding: const EdgeInsets.all(12),
                             decoration: BoxDecoration(
-                              color: Colors.green[50],
-                              borderRadius: BorderRadius.circular(8),
-                              border: Border.all(color: Colors.green[200]!),
+                              color: context.appExtras.success.withValues(alpha: 0.08),
+                              borderRadius: BorderRadius.circular(AppTokens.radiusS),
+                              border: Border.all(color: context.appExtras.success.withValues(alpha: 0.4)),
                             ),
                             child: Row(
                               mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -1236,14 +946,14 @@ class _SalesPageState extends ConsumerState<SalesPage>
                                 Text(
                                   'Change Due',
                                   style: TextStyle(
-                                    color: Colors.green[900],
+                                    color: context.appExtras.success,
                                     fontWeight: FontWeight.w600,
                                   ),
                                 ),
                                 Text(
-                                  '\$${difference.toStringAsFixed(2)}',
+                                  formatMoney(difference),
                                   style: TextStyle(
-                                    color: Colors.green[900],
+                                    color: context.appExtras.success,
                                     fontSize: 18,
                                     fontWeight: FontWeight.bold,
                                   ),
@@ -1258,9 +968,9 @@ class _SalesPageState extends ConsumerState<SalesPage>
                           child: Container(
                             padding: const EdgeInsets.all(12),
                             decoration: BoxDecoration(
-                              color: Colors.orange[50],
-                              borderRadius: BorderRadius.circular(8),
-                              border: Border.all(color: Colors.orange[200]!),
+                              color: context.appExtras.warning.withValues(alpha: 0.08),
+                              borderRadius: BorderRadius.circular(AppTokens.radiusS),
+                              border: Border.all(color: context.appExtras.warning.withValues(alpha: 0.4)),
                             ),
                             child: Row(
                               mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -1268,14 +978,14 @@ class _SalesPageState extends ConsumerState<SalesPage>
                                 Text(
                                   'Amount Due',
                                   style: TextStyle(
-                                    color: Colors.orange[900],
+                                    color: context.appExtras.warning,
                                     fontWeight: FontWeight.w600,
                                   ),
                                 ),
                                 Text(
-                                  '\$${(-difference).toStringAsFixed(2)}',
+                                  formatMoney((-difference)),
                                   style: TextStyle(
-                                    color: Colors.orange[900],
+                                    color: context.appExtras.warning,
                                     fontSize: 18,
                                     fontWeight: FontWeight.bold,
                                   ),
@@ -1295,10 +1005,10 @@ class _SalesPageState extends ConsumerState<SalesPage>
                 onPressed: () => _processPayment(_paymentMethod),
                 style: ElevatedButton.styleFrom(
                   backgroundColor: Theme.of(context).colorScheme.primary,
-                  foregroundColor: Colors.white,
+                  foregroundColor: Theme.of(context).colorScheme.onPrimary,
                   padding: const EdgeInsets.symmetric(vertical: 16),
                   shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(8)),
+                      borderRadius: BorderRadius.circular(AppTokens.radiusS)),
                 ),
                 child: Builder(
                   builder: (context) {
@@ -1306,9 +1016,9 @@ class _SalesPageState extends ConsumerState<SalesPage>
                     final due = _total - paid;
                     if (due > 0.000001) {
                       return Text(
-                          'Charge \$${paid.toStringAsFixed(2)} now \u00B7 \$${due.toStringAsFixed(2)} due');
+                          'Charge ${formatMoney(paid)} now \u00B7 ${formatMoney(due)} due');
                     }
-                    return Text('Pay \$${_total.toStringAsFixed(2)}');
+                    return Text('Pay ${formatMoney(_total)}');
                   },
                 ),
               ),
@@ -1325,27 +1035,27 @@ class _SalesPageState extends ConsumerState<SalesPage>
     final isSelected = _paymentMethod == method;
     return InkWell(
       onTap: () => setModalState(() => _paymentMethod = method),
-      borderRadius: BorderRadius.circular(8),
+      borderRadius: BorderRadius.circular(AppTokens.radiusS),
       child: Container(
         padding: const EdgeInsets.symmetric(vertical: 12),
         decoration: BoxDecoration(
           color:
-              isSelected ? Theme.of(context).colorScheme.primary : Colors.white,
+              isSelected ? Theme.of(context).colorScheme.primary : context.appExtras.panel,
           border: Border.all(
               color: isSelected
                   ? Theme.of(context).colorScheme.primary
-                  : Colors.grey[300]!),
-          borderRadius: BorderRadius.circular(8),
+                  : context.appExtras.border),
+          borderRadius: BorderRadius.circular(AppTokens.radiusS),
         ),
         child: Column(
           children: [
             Icon(icon,
-                color: isSelected ? Colors.white : Colors.grey[600], size: 20),
+                color: isSelected ? Theme.of(context).colorScheme.onPrimary : context.appExtras.muted, size: 20),
             const SizedBox(height: 4),
             Text(
               method,
               style: TextStyle(
-                color: isSelected ? Colors.white : Colors.grey[600],
+                color: isSelected ? Theme.of(context).colorScheme.onPrimary : context.appExtras.muted,
                 fontSize: 10,
                 fontWeight: FontWeight.w500,
               ),
@@ -1362,23 +1072,23 @@ class _SalesPageState extends ConsumerState<SalesPage>
     if (customer == null) {
       return InkWell(
         onTap: _pickCustomer,
-        borderRadius: BorderRadius.circular(6),
+        borderRadius: BorderRadius.circular(AppTokens.radiusS),
         child: Container(
           padding:
               const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
           decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(6),
-            border: Border.all(color: Colors.grey[400]!),
+            borderRadius: BorderRadius.circular(AppTokens.radiusS),
+            border: Border.all(color: context.appExtras.borderStrong),
           ),
           child: Row(
             children: [
               Icon(Icons.person_add_alt_1,
-                  size: 18, color: Colors.grey[700]),
+                  size: 18, color: context.appExtras.muted),
               const SizedBox(width: 8),
               Text(
                 'Select customer (optional)',
                 style: TextStyle(
-                    color: Colors.grey[700], fontSize: 13),
+                    color: context.appExtras.muted, fontSize: 13),
               ),
             ],
           ),
@@ -1387,17 +1097,17 @@ class _SalesPageState extends ConsumerState<SalesPage>
     }
     return InkWell(
       onTap: _pickCustomer,
-      borderRadius: BorderRadius.circular(6),
+      borderRadius: BorderRadius.circular(AppTokens.radiusS),
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
         decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(6),
-          border: Border.all(color: Colors.grey[400]!),
+          borderRadius: BorderRadius.circular(AppTokens.radiusS),
+          border: Border.all(color: context.appExtras.borderStrong),
         ),
         child: Row(
           children: [
             Icon(Icons.person_outline,
-                size: 18, color: Colors.grey[800]),
+                size: 18, color: context.appExtras.muted),
             const SizedBox(width: 8),
             Expanded(
               child: Column(
@@ -1409,9 +1119,9 @@ class _SalesPageState extends ConsumerState<SalesPage>
                           fontSize: 13, fontWeight: FontWeight.w600)),
                   if (customer.creditBalance > 0)
                     Text(
-                      'Credit: \$${customer.creditBalance.toStringAsFixed(2)}',
+                      'Credit: ${formatMoney(customer.creditBalance)}',
                       style: TextStyle(
-                          color: Colors.green[700], fontSize: 11),
+                          color: context.appExtras.success, fontSize: 11),
                     ),
                 ],
               ),
@@ -1433,9 +1143,9 @@ class _SalesPageState extends ConsumerState<SalesPage>
     return Row(
       mainAxisAlignment: MainAxisAlignment.spaceBetween,
       children: [
-        Text(label, style: TextStyle(color: Colors.grey[600], fontSize: 13)),
+        Text(label, style: TextStyle(color: context.appExtras.muted, fontSize: 13)),
         Text(
-          '\$${value.toStringAsFixed(2)}',
+          formatMoney(value),
           style: const TextStyle(fontWeight: FontWeight.w500, fontSize: 13),
         ),
       ],
@@ -1449,19 +1159,19 @@ class _SalesPageState extends ConsumerState<SalesPage>
         Text(
           label,
           style: TextStyle(
-            color: isBold ? Colors.black : Colors.grey[600],
+            color: isBold ? Theme.of(context).colorScheme.onSurface : context.appExtras.muted,
             fontSize: isBold ? 14 : 12,
             fontWeight: isBold ? FontWeight.bold : FontWeight.normal,
           ),
         ),
         Text(
-          '\$${value.toStringAsFixed(2)}',
+          formatMoney(value),
           style: TextStyle(
             fontWeight: isBold ? FontWeight.bold : FontWeight.w500,
             fontSize: isBold ? 16 : 12,
             color: value < 0
-                ? Colors.green[700]
-                : (isBold ? Colors.black : Colors.grey[800]),
+                ? context.appExtras.success
+                : (isBold ? Theme.of(context).colorScheme.onSurface : context.appExtras.muted),
           ),
         ),
       ],
@@ -1471,44 +1181,23 @@ class _SalesPageState extends ConsumerState<SalesPage>
   @override
   Widget build(BuildContext context) {
     final productsAsync = ref.watch(productsProvider);
-    final editingReceipt = ref.watch(editingReceiptProvider);
-    final isEditingMode = editingReceipt != null;
+    // Rebuild money labels when the shop currency changes.
+    ref.watch(moneyFormatProvider);
+    final colors = Theme.of(context).colorScheme;
+    final extras = context.appExtras;
 
     return Scaffold(
       appBar: AppBar(
-        title: Text(
-          isEditingMode ? 'Edit Receipt' : 'Sales',
-          style: const TextStyle(fontWeight: FontWeight.w600),
+        title: const Text(
+          'Sales',
+          style: TextStyle(fontWeight: FontWeight.w600),
         ),
         centerTitle: false,
-        leading: isEditingMode
-            ? IconButton(
-                icon: const Icon(Icons.close),
-                onPressed: () {
-                  // Cancel editing and clear cart
-                  ref.read(editingReceiptProvider.notifier).state = null;
-                  setState(() {
-                    _cart.clear();
-                    _customerController.clear();
-                    _selectedCustomer = null;
-                    _creditApplied = 0.0;
-                    _creditAppliedController.clear();
-                    _paymentMethod = 'Cash';
-                  });
-                  _saveCart();
-                },
-              )
-            : null,
-        backgroundColor: isEditingMode ? Colors.orange[700] : null,
         bottom: TabBar(
           controller: _tabController,
-          labelColor: isEditingMode
-              ? Colors.white
-              : Theme.of(context).colorScheme.primary,
-          unselectedLabelColor: isEditingMode ? Colors.white70 : Colors.grey,
-          indicatorColor: isEditingMode
-              ? Colors.white
-              : Theme.of(context).colorScheme.primary,
+          labelColor: colors.primary,
+          unselectedLabelColor: extras.muted,
+          indicatorColor: colors.primary,
           indicatorSize: TabBarIndicatorSize.label,
           tabs: [
             const Tab(text: 'Products'),
@@ -1534,15 +1223,15 @@ class _SalesPageState extends ConsumerState<SalesPage>
                     contentPadding:
                         const EdgeInsets.symmetric(vertical: 0, horizontal: 16),
                     border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(8),
-                      borderSide: BorderSide(color: Colors.grey[300]!),
+                      borderRadius: BorderRadius.circular(AppTokens.radiusS),
+                      borderSide: BorderSide(color: context.appExtras.border),
                     ),
                     enabledBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(8),
-                      borderSide: BorderSide(color: Colors.grey[300]!),
+                      borderRadius: BorderRadius.circular(AppTokens.radiusS),
+                      borderSide: BorderSide(color: context.appExtras.border),
                     ),
                     filled: true,
-                    fillColor: Colors.grey[50],
+                    fillColor: context.appExtras.panelAlt,
                   ),
                   onChanged: _onSearchChanged,
                 ),
@@ -1564,18 +1253,18 @@ class _SalesPageState extends ConsumerState<SalesPage>
                             setState(() => _selectedCategory = category);
                           }
                         },
-                        backgroundColor: Colors.white,
+                        backgroundColor: context.appExtras.panel,
                         selectedColor: Theme.of(context).colorScheme.primary,
                         labelStyle: TextStyle(
-                          color: isSelected ? Colors.white : Colors.black,
+                          color: isSelected ? Theme.of(context).colorScheme.onPrimary : Theme.of(context).colorScheme.onSurface,
                           fontSize: 12,
                         ),
                         shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(20),
+                          borderRadius: BorderRadius.circular(AppTokens.radiusL),
                           side: BorderSide(
                               color: isSelected
                                   ? Colors.transparent
-                                  : Colors.grey[300]!),
+                                  : context.appExtras.border),
                         ),
                       ),
                     );
@@ -1595,10 +1284,10 @@ class _SalesPageState extends ConsumerState<SalesPage>
                           mainAxisAlignment: MainAxisAlignment.center,
                           children: [
                             Icon(Icons.inventory_2_outlined,
-                                size: 48, color: Colors.grey[300]),
+                                size: 48, color: context.appExtras.border),
                             const SizedBox(height: 16),
-                            const Text('No products found',
-                                style: TextStyle(color: Colors.grey)),
+                            Text('No products found',
+                                style: TextStyle(color: context.appExtras.muted)),
                             const SizedBox(height: 24),
                             ElevatedButton.icon(
                               onPressed: () async {
@@ -1672,16 +1361,16 @@ class _SalesPageState extends ConsumerState<SalesPage>
                               _addToCart(product, package: pkg),
                           onLongPress: () =>
                               _removeEntryFromCart(entry),
-                          borderRadius: BorderRadius.circular(8),
+                          borderRadius: BorderRadius.circular(AppTokens.radiusS),
                           child: Container(
                             decoration: BoxDecoration(
                               border: Border.all(
                                 color: isInCart
                                     ? Theme.of(context).colorScheme.primary
-                                    : Colors.grey[200]!,
+                                    : context.appExtras.border,
                                 width: isInCart ? 2 : 1,
                               ),
-                              borderRadius: BorderRadius.circular(8),
+                              borderRadius: BorderRadius.circular(AppTokens.radiusS),
                             ),
                             child: Stack(
                               children: [
@@ -1695,11 +1384,11 @@ class _SalesPageState extends ConsumerState<SalesPage>
                                               ? Theme.of(context)
                                                   .colorScheme
                                                   .primary
-                                                  .withOpacity(0.05)
-                                              : Colors.grey[100],
+                                                  .withValues(alpha: 0.05)
+                                              : context.appExtras.panelAlt,
                                           borderRadius:
                                               const BorderRadius.vertical(
-                                                  top: Radius.circular(8)),
+                                                  top: Radius.circular(AppTokens.radiusS)),
                                         ),
                                         child: Center(
                                           child: Column(
@@ -1711,7 +1400,7 @@ class _SalesPageState extends ConsumerState<SalesPage>
                                                     ? Theme.of(context)
                                                         .colorScheme
                                                         .primary
-                                                    : Colors.grey[400],
+                                                    : context.appExtras.borderStrong,
                                                 size: 32,
                                               ),
                                               if (isPackageEntry)
@@ -1753,13 +1442,13 @@ class _SalesPageState extends ConsumerState<SalesPage>
                                                       vertical: 1),
                                               decoration: BoxDecoration(
                                                 color: isSingleEntry
-                                                    ? Colors.grey[200]
+                                                    ? context.appExtras.border
                                                     : Theme.of(context)
                                                         .colorScheme
                                                         .primary
-                                                        .withOpacity(0.1),
+                                                        .withValues(alpha: 0.1),
                                                 borderRadius:
-                                                    BorderRadius.circular(4),
+                                                    BorderRadius.circular(AppTokens.radiusS),
                                               ),
                                               child: Text(
                                                 pkg.name,
@@ -1770,7 +1459,7 @@ class _SalesPageState extends ConsumerState<SalesPage>
                                                   fontSize: 9,
                                                   fontWeight: FontWeight.w600,
                                                   color: isSingleEntry
-                                                      ? Colors.grey[700]
+                                                      ? context.appExtras.muted
                                                       : Theme.of(context)
                                                           .colorScheme
                                                           .primary,
@@ -1780,7 +1469,7 @@ class _SalesPageState extends ConsumerState<SalesPage>
                                           ],
                                           const SizedBox(height: 2),
                                           Text(
-                                            '\$${displayPrice.toStringAsFixed(2)}',
+                                            formatMoney(displayPrice),
                                             style: const TextStyle(
                                                 fontWeight: FontWeight.bold,
                                                 fontSize: 11),
@@ -1790,7 +1479,7 @@ class _SalesPageState extends ConsumerState<SalesPage>
                                                 ? 'Stock: $stockCount pks'
                                                 : 'Stock: $stockCount',
                                             style: TextStyle(
-                                                color: Colors.grey[500],
+                                                color: context.appExtras.muted,
                                                 fontSize: 10),
                                           ),
                                         ],
@@ -1812,8 +1501,8 @@ class _SalesPageState extends ConsumerState<SalesPage>
                                       ),
                                       child: Text(
                                         '$cartQuantity',
-                                        style: const TextStyle(
-                                          color: Colors.white,
+                                        style: TextStyle(
+                                          color: Theme.of(context).colorScheme.onPrimary,
                                           fontWeight: FontWeight.bold,
                                           fontSize: 12,
                                         ),
@@ -1888,14 +1577,14 @@ class _SalesPageState extends ConsumerState<SalesPage>
                                           padding: const EdgeInsets.symmetric(
                                               horizontal: 6, vertical: 2),
                                           decoration: BoxDecoration(
-                                            color: Colors.blue[50],
+                                            color: context.appExtras.accentSoft,
                                             borderRadius:
-                                                BorderRadius.circular(4),
+                                                BorderRadius.circular(AppTokens.radiusS),
                                           ),
                                           child: Text(
                                             '$pkgName · ${unitsPerPkg ?? 1}u per pack',
                                             style: TextStyle(
-                                                color: Colors.blue[800],
+                                                color: Theme.of(context).colorScheme.primary,
                                                 fontSize: 11,
                                                 fontWeight: FontWeight.w500),
                                           ),
@@ -1908,15 +1597,15 @@ class _SalesPageState extends ConsumerState<SalesPage>
                                         child: Row(
                                           children: [
                                             Text(
-                                              '\$${(item['price'] as num).toStringAsFixed(2)}${pkgName != null ? ' / pack' : ' / unit'}',
+                                              '${formatMoney((item['price'] as num))}${pkgName != null ? ' / pack' : ' / unit'}',
                                               style: TextStyle(
-                                                  color: Colors.grey[600],
+                                                  color: context.appExtras.muted,
                                                   fontSize: 12),
                                             ),
                                             const SizedBox(width: 4),
                                             Icon(Icons.edit,
                                                 size: 12,
-                                                color: Colors.blue[700]),
+                                                color: Theme.of(context).colorScheme.primary),
                                           ],
                                         ),
                                       ),
@@ -1932,7 +1621,7 @@ class _SalesPageState extends ConsumerState<SalesPage>
                                         InkWell(
                                           onTap: () => _removeFromCart(index),
                                           borderRadius:
-                                              BorderRadius.circular(14),
+                                              BorderRadius.circular(AppTokens.radiusM),
                                           child: const Icon(
                                               Icons.remove_circle_outline,
                                               size: 26),
@@ -1949,7 +1638,7 @@ class _SalesPageState extends ConsumerState<SalesPage>
                                           onTap: () =>
                                               _onCartItemIncrement(index),
                                           borderRadius:
-                                              BorderRadius.circular(14),
+                                              BorderRadius.circular(AppTokens.radiusM),
                                           child: const Icon(
                                               Icons.add_circle_outline,
                                               size: 26),
@@ -1958,7 +1647,7 @@ class _SalesPageState extends ConsumerState<SalesPage>
                                     ),
                                     const SizedBox(height: 4),
                                     Text(
-                                      '\$${lineTotal.toStringAsFixed(2)}',
+                                      formatMoney(lineTotal),
                                       style: const TextStyle(
                                           fontWeight: FontWeight.bold,
                                           fontSize: 13),
@@ -1969,7 +1658,7 @@ class _SalesPageState extends ConsumerState<SalesPage>
                                       Text(
                                         '${qty * unitsPerPkg} units total',
                                         style: TextStyle(
-                                            color: Colors.grey[500],
+                                            color: context.appExtras.muted,
                                             fontSize: 11),
                                       ),
                                   ],
@@ -1983,8 +1672,8 @@ class _SalesPageState extends ConsumerState<SalesPage>
               Container(
                 padding: const EdgeInsets.all(16),
                 decoration: BoxDecoration(
-                  color: Colors.white,
-                  border: Border(top: BorderSide(color: Colors.grey[200]!)),
+                  color: context.appExtras.panel,
+                  border: Border(top: BorderSide(color: context.appExtras.border)),
                 ),
                 child: SafeArea(
                   child: Column(
@@ -1994,9 +1683,9 @@ class _SalesPageState extends ConsumerState<SalesPage>
                       Container(
                         padding: const EdgeInsets.all(10),
                         decoration: BoxDecoration(
-                          color: Colors.grey[50],
-                          borderRadius: BorderRadius.circular(6),
-                          border: Border.all(color: Colors.grey[200]!),
+                          color: context.appExtras.panelAlt,
+                          borderRadius: BorderRadius.circular(AppTokens.radiusS),
+                          border: Border.all(color: context.appExtras.border),
                         ),
                         child: Column(
                           children: [
@@ -2019,13 +1708,12 @@ class _SalesPageState extends ConsumerState<SalesPage>
                           style: ElevatedButton.styleFrom(
                             padding: const EdgeInsets.symmetric(vertical: 14),
                             shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(6)),
-                            backgroundColor:
-                                isEditingMode ? Colors.orange[700] : null,
+                                borderRadius:
+                                    BorderRadius.circular(AppTokens.radiusS)),
                           ),
-                          child: Text(
-                            isEditingMode ? 'Update Receipt' : 'Checkout',
-                            style: const TextStyle(
+                          child: const Text(
+                            'Checkout',
+                            style: TextStyle(
                                 fontSize: 14, fontWeight: FontWeight.w600),
                           ),
                         ),
@@ -2044,10 +1732,8 @@ class _SalesPageState extends ConsumerState<SalesPage>
       floatingActionButton: FloatingActionButton.small(
         onPressed: _cycleToNextTab,
         tooltip: 'Next tab',
-        backgroundColor: isEditingMode
-            ? Colors.orange[700]
-            : Theme.of(context).colorScheme.primary,
-        foregroundColor: Colors.white,
+        backgroundColor: colors.primary,
+        foregroundColor: colors.onPrimary,
         elevation: 2,
         child: const Icon(Icons.chevron_right),
       ),

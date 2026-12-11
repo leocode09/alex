@@ -21,7 +21,9 @@ import '../../../services/pin_service.dart';
 import '../../../services/receipt_print_service.dart';
 import '../../../services/data_sync_triggers.dart';
 import '../../../utils/money_format.dart';
-import '../../../services/bonus_engine.dart';
+import '../../../services/sale_ledger_service.dart';
+import '../../design_system/app_theme_extensions.dart';
+import '../../design_system/app_tokens.dart';
 import '../../widgets/printer_picker_dialog.dart';
 import 'widgets/customer_picker_sheet.dart';
 
@@ -64,7 +66,8 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
         actions: [
           if (!widget.readOnly) ...[
             IconButton(
-              icon: const Icon(Icons.delete_outline, color: Colors.red),
+              icon: Icon(Icons.delete_outline,
+                  color: Theme.of(context).colorScheme.error),
               tooltip: 'Delete Receipt',
               onPressed: () => _deleteReceipt(context),
             ),
@@ -92,8 +95,8 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
                   width: 320,
                   padding: const EdgeInsets.fromLTRB(20, 22, 20, 22),
                   decoration: BoxDecoration(
-                    // White on purpose: it previews thermal paper.
-                    color: Colors.white,
+                    // Paper on purpose: it previews thermal paper.
+                    color: AppTokens.paper,
                     border: Border.all(
                       color: Theme.of(context).colorScheme.outlineVariant,
                     ),
@@ -103,7 +106,7 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
                       fontFamily: 'IBMPlexMono',
                       fontSize: 12,
                       height: 1.35,
-                      color: Colors.black,
+                      color: AppTokens.ink,
                     ),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -116,7 +119,7 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
                             fontSize: 16,
                             fontWeight: FontWeight.w700,
                             letterSpacing: 1.2,
-                            color: Colors.black,
+                            color: AppTokens.ink,
                           ),
                           textAlign: TextAlign.center,
                         ),
@@ -154,7 +157,7 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
                               style: const TextStyle(
                                 fontFamily: 'IBMPlexMono',
                                 fontWeight: FontWeight.w600,
-                                color: Colors.black,
+                                color: AppTokens.ink,
                               ),
                             ),
                           ],
@@ -186,9 +189,9 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
                             icon: const Icon(Icons.add, size: 16),
                             label: const Text('Add Item'),
                             style: OutlinedButton.styleFrom(
-                              foregroundColor: Colors.black,
+                              foregroundColor: AppTokens.ink,
                               side: const BorderSide(
-                                color: Colors.black26,
+                                color: AppTokens.line,
                               ),
                               padding: const EdgeInsets.symmetric(vertical: 4),
                               minimumSize: const Size(double.infinity, 32),
@@ -198,7 +201,7 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
                                 fontWeight: FontWeight.w600,
                               ),
                               shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(2),
+                                borderRadius: BorderRadius.circular(AppTokens.radiusS),
                               ),
                             ),
                           ),
@@ -209,11 +212,11 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
                         if (_sale.creditApplied > 0) ...[
                           _buildLineRow(
                             'Subtotal',
-                            '\$${(_sale.total + _sale.creditApplied).toStringAsFixed(2)}',
+                            formatMoney(_sale.total + _sale.creditApplied),
                           ),
                           _buildLineRow(
                             'Credit applied',
-                            '-\$${_sale.creditApplied.toStringAsFixed(2)}',
+                            '-${formatMoney(_sale.creditApplied)}',
                           ),
                           const SizedBox(height: 2),
                         ],
@@ -227,16 +230,16 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
                                 fontSize: 18,
                                 fontWeight: FontWeight.w700,
                                 letterSpacing: 0.8,
-                                color: Colors.black,
+                                color: AppTokens.ink,
                               ),
                             ),
                             Text(
-                              '\$${_sale.total.toStringAsFixed(2)}',
+                              formatMoney(_sale.total),
                               style: const TextStyle(
                                 fontFamily: 'IBMPlexMono',
                                 fontSize: 18,
                                 fontWeight: FontWeight.w700,
-                                color: Colors.black,
+                                color: AppTokens.ink,
                               ),
                             ),
                           ],
@@ -254,18 +257,18 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
                                   style: TextStyle(
                                     fontFamily: 'IBMPlexMono',
                                     fontSize: 11,
-                                    color: Colors.black54,
+                                    color: AppTokens.mutedText,
                                   ),
                                 ),
                                 Text(
-                                  '\$${profit.toStringAsFixed(2)}',
+                                  formatMoney(profit),
                                   style: TextStyle(
                                     fontFamily: 'IBMPlexMono',
                                     fontSize: 11,
                                     fontWeight: FontWeight.w600,
                                     color: profit >= 0
-                                        ? Colors.green[800]
-                                        : Colors.red[800],
+                                        ? AppTokens.success
+                                        : AppTokens.danger,
                                   ),
                                 ),
                               ],
@@ -279,18 +282,18 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
                             _sale.cashReceived != null) ...[
                           _buildLineRow(
                             'Cash Received',
-                            '\$${_sale.cashReceived!.toStringAsFixed(2)}',
+                            formatMoney(_sale.cashReceived!),
                           ),
                           if (_sale.change != null && _sale.change! > 0)
                             _buildLineRow(
                               'Change Due',
-                              '\$${_sale.change!.toStringAsFixed(2)}',
+                              formatMoney(_sale.change!),
                               bold: true,
                             ),
                         ] else
                           _buildLineRow(
                             _sale.paymentMethod,
-                            '\$${_sale.amountPaid.toStringAsFixed(2)}',
+                            formatMoney(_sale.amountPaid),
                           ),
 
                         // Pay-later / partial: only show Paid + Amount Due
@@ -300,7 +303,7 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
                               _sale.cashReceived != null))
                             _buildLineRow(
                               'Paid',
-                              '\$${_sale.amountPaid.toStringAsFixed(2)}',
+                              formatMoney(_sale.amountPaid),
                             ),
                           Row(
                             mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -315,7 +318,7 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
                                 ),
                               ),
                               Text(
-                                '\$${_sale.amountDue.toStringAsFixed(2)}',
+                                formatMoney(_sale.amountDue),
                                 style: const TextStyle(
                                   fontFamily: 'IBMPlexMono',
                                   fontSize: 13,
@@ -341,14 +344,14 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
                               fontFamily: 'IBMPlexMono',
                               fontWeight: FontWeight.w700,
                               letterSpacing: 1,
-                              color: Colors.black,
+                              color: AppTokens.ink,
                             ),
                           ),
                           const SizedBox(height: 2),
                           if (_sale.bonusEarned > 0)
                             _buildLineRow(
                               'Bonus earned',
-                              '+\$${_sale.bonusEarned.toStringAsFixed(2)}',
+                              '+${formatMoney(_sale.bonusEarned)}',
                               bold: true,
                             ),
                           if (_sale.customerCreditBalanceAfter > 0 ||
@@ -356,12 +359,12 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
                               _sale.creditApplied > 0)
                             _buildLineRow(
                               'Credit balance',
-                              '\$${_sale.customerCreditBalanceAfter.toStringAsFixed(2)}',
+                              formatMoney(_sale.customerCreditBalanceAfter),
                             ),
                           if (_sale.customerTotalSpentAfter > 0)
                             _buildLineRow(
                               'Lifetime spent',
-                              '\$${_sale.customerTotalSpentAfter.toStringAsFixed(2)}',
+                              formatMoney(_sale.customerTotalSpentAfter),
                             ),
                         ],
 
@@ -375,7 +378,7 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
                             fontSize: 13,
                             fontWeight: FontWeight.w700,
                             letterSpacing: 0.6,
-                            color: Colors.black,
+                            color: AppTokens.ink,
                           ),
                         ),
                       ],
@@ -414,7 +417,7 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
       fontFamily: 'IBMPlexMono',
       fontSize: 12,
       fontWeight: bold ? FontWeight.w700 : FontWeight.w400,
-      color: Colors.black,
+      color: AppTokens.ink,
     );
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 1),
@@ -455,16 +458,16 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
                             style: const TextStyle(
                               fontFamily: 'IBMPlexMono',
                               fontWeight: FontWeight.w600,
-                              color: Colors.black,
+                              color: AppTokens.ink,
                             ),
                           ),
                         ),
                         Text(
-                          '\$${item.subtotal.toStringAsFixed(2)}',
+                          formatMoney(item.subtotal),
                           style: const TextStyle(
                             fontFamily: 'IBMPlexMono',
                             fontWeight: FontWeight.w700,
-                            color: Colors.black,
+                            color: AppTokens.ink,
                           ),
                         ),
                       ],
@@ -475,7 +478,7 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
                       style: const TextStyle(
                         fontFamily: 'IBMPlexMono',
                         fontWeight: FontWeight.w600,
-                        color: Colors.black,
+                        color: AppTokens.ink,
                       ),
                     ),
                     Padding(
@@ -484,18 +487,18 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
                           Text(
-                            '${item.quantity} x \$${item.price.toStringAsFixed(2)}',
+                            '${item.quantity} x ${formatMoney(item.price)}',
                             style: const TextStyle(
                               fontFamily: 'IBMPlexMono',
-                              color: Colors.black87,
+                              color: AppTokens.mutedText,
                             ),
                           ),
                           Text(
-                            '\$${item.subtotal.toStringAsFixed(2)}',
+                            formatMoney(item.subtotal),
                             style: const TextStyle(
                               fontFamily: 'IBMPlexMono',
                               fontWeight: FontWeight.w700,
-                              color: Colors.black,
+                              color: AppTokens.ink,
                             ),
                           ),
                         ],
@@ -506,13 +509,13 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
                     Padding(
                       padding: const EdgeInsets.only(left: 12, top: 1),
                       child: Text(
-                        'Profit: \$${item.profit!.toStringAsFixed(2)}',
+                        'Profit: ${formatMoney(item.profit!)}',
                         style: TextStyle(
                           fontFamily: 'IBMPlexMono',
                           fontSize: 10,
                           color: item.profit! >= 0
-                              ? Colors.green[800]
-                              : Colors.red[800],
+                              ? AppTokens.success
+                              : AppTokens.danger,
                         ),
                       ),
                     ),
@@ -523,7 +526,7 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
             SizedBox(
               width: 24,
               child: IconButton(
-                icon: const Icon(Icons.close, size: 14, color: Colors.black54),
+                icon: const Icon(Icons.close, size: 14, color: AppTokens.mutedText),
                 padding: EdgeInsets.zero,
                 constraints: const BoxConstraints(),
                 visualDensity: VisualDensity.compact,
@@ -543,12 +546,12 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
     const nameStyle = TextStyle(
       fontFamily: 'IBMPlexMono',
       fontSize: 12,
-      color: Colors.black,
+      color: AppTokens.ink,
     );
     const subStyle = TextStyle(
       fontFamily: 'IBMPlexMono',
       fontSize: 11,
-      color: Colors.black87,
+      color: AppTokens.mutedText,
     );
     if (!looksLikeId) {
       return Text('Customer: $rawId', style: nameStyle);
@@ -613,38 +616,6 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
     return hasCost ? totalProfit : null;
   }
 
-  Map<String, int> _buildItemQuantities(List<SaleItem> items) {
-    final quantities = <String, int>{};
-    for (final item in items) {
-      quantities[item.productId] =
-          (quantities[item.productId] ?? 0) + item.baseUnitsSold;
-    }
-    return quantities;
-  }
-
-  Map<String, int> _buildStockDeltas({
-    required Map<String, int> oldQuantities,
-    required Map<String, int> newQuantities,
-  }) {
-    final stockDeltas = <String, int>{};
-    final productIds = <String>{...oldQuantities.keys, ...newQuantities.keys};
-    for (final productId in productIds) {
-      final oldQuantity = oldQuantities[productId] ?? 0;
-      final newQuantity = newQuantities[productId] ?? 0;
-      final delta = oldQuantity - newQuantity;
-      if (delta != 0) {
-        stockDeltas[productId] = delta;
-      }
-    }
-    return stockDeltas;
-  }
-
-  Map<String, int> _invertStockDeltas(Map<String, int> deltas) {
-    return {
-      for (final entry in deltas.entries) entry.key: -entry.value,
-    };
-  }
-
   Future<void> _editItem(BuildContext context, int index, SaleItem item) async {
     final allowed = await PinProtection.requirePinIfNeeded(
       context,
@@ -662,7 +633,8 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
     final quantityController =
         TextEditingController(text: item.quantity.toString());
     final priceController =
-        TextEditingController(text: item.price.toStringAsFixed(2));
+        TextEditingController(
+        text: item.price.toStringAsFixed(MoneyFormat.current.decimalDigits));
     final nameController = TextEditingController(text: item.productName);
 
     showDialog(
@@ -775,7 +747,7 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
               await _updateSaleItems(updatedItems);
               if (mounted) Navigator.pop(context);
             },
-            style: TextButton.styleFrom(foregroundColor: Colors.red),
+            style: TextButton.styleFrom(foregroundColor: Theme.of(context).colorScheme.error),
             child: const Text('Remove'),
           ),
         ],
@@ -834,81 +806,21 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
     );
   }
 
+  SaleLedgerService _ledger() => SaleLedgerService(
+        productRepository: ref.read(productRepositoryProvider),
+        saleRepository: ref.read(saleRepositoryProvider),
+      );
+
   Future<void> _updateSaleItems(List<SaleItem> updatedItems) async {
-    final updatedSale = _sale.withEditedItems(updatedItems);
-    final creditReturned = _sale.creditApplied - updatedSale.creditApplied;
-
-    final productRepo = ref.read(productRepositoryProvider);
-    final saleRepo = ref.read(saleRepositoryProvider);
-    final oldQuantities = _buildItemQuantities(_sale.items);
-    final newQuantities = _buildItemQuantities(updatedItems);
-    final stockDeltas = _buildStockDeltas(
-      oldQuantities: oldQuantities,
-      newQuantities: newQuantities,
-    );
-    bool stockApplied = false;
-    bool bucketsReconciled = false;
-
+    final SaleWriteResult result;
     try {
-      if (stockDeltas.isNotEmpty) {
-        await productRepo.applyStockChanges(
-          stockDeltas,
-          reason: 'sale_receipt_edit',
-          referenceId: _sale.id,
-          note: 'Stock adjusted from receipt item update',
-          absorbInventoryDrift: false,
-        );
-        stockApplied = true;
-        await productRepo.reconcilePackageBucketsAfterSale(
-          deduct: updatedItems,
-          reverseFirst: _sale.items,
-        );
-        bucketsReconciled = true;
-      }
-
-      final updated = await saleRepo.updateSale(updatedSale);
-      if (!updated) {
-        throw Exception('Failed to update receipt.');
-      }
-
-      // Credit the smaller receipt no longer uses goes back to the
-      // customer's balance.
-      final customerId = _sale.customerId;
-      if (creditReturned > 0.000001 && customerId != null) {
-        await BonusEngine().recordManualAdjustment(
-          customerId: customerId,
-          amount: creditReturned,
-          reason: 'Credit returned: receipt edited',
-        );
-      }
-
-      DataSyncTriggers.trigger(reason: 'receipt_items_updated');
+      // Stock, the sale row, rollback, the customer's credit / bonus and
+      // the sync trigger all live in the ledger service.
+      result = await _ledger().updateSaleItems(_sale, updatedItems);
     } catch (e) {
-      Object error = e;
-      if (stockApplied) {
-        try {
-          await productRepo.applyStockChanges(
-            _invertStockDeltas(stockDeltas),
-            reason: 'rollback',
-            referenceId: _sale.id,
-            note: 'Rollback failed receipt stock update',
-            recordMovement: false,
-            absorbInventoryDrift: false,
-          );
-          if (bucketsReconciled) {
-            await productRepo.reconcilePackageBucketsAfterSale(
-              reverseFirst: updatedItems,
-              deduct: _sale.items,
-            );
-          }
-        } catch (rollbackError) {
-          error = Exception('$e Stock rollback failed: $rollbackError');
-        }
-      }
-
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Error: $error')),
+          SnackBar(content: Text('Error: $e')),
         );
       }
       return;
@@ -921,10 +833,13 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
 
     if (mounted) {
       setState(() {
-        _sale = updatedSale;
+        _sale = result.sale;
       });
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Items updated successfully')),
+        SnackBar(
+          content:
+              Text(result.customerWarning ?? 'Items updated successfully'),
+        ),
       );
     }
   }
@@ -960,14 +875,16 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
       return;
     }
 
+    final hasCustomer = _sale.customerId != null;
     final shouldDelete = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
         title: const Text('Delete Receipt'),
-        content: const Text(
-          'Delete this receipt? Its items go back into stock and any '
-          'store credit it used goes back to the customer. This cannot be '
-          'undone.',
+        content: Text(
+          'Delete this receipt? Its items go back into stock'
+          '${hasCustomer ? ', any store credit it used goes back to the '
+              'customer, and any bonus it earned is taken back' : ''}. '
+          'This cannot be undone.',
         ),
         actions: [
           TextButton(
@@ -976,7 +893,9 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
           ),
           TextButton(
             onPressed: () => Navigator.pop(dialogContext, true),
-            style: TextButton.styleFrom(foregroundColor: Colors.red),
+            style: TextButton.styleFrom(
+              foregroundColor: Theme.of(dialogContext).colorScheme.error,
+            ),
             child: const Text('Delete'),
           ),
         ],
@@ -989,97 +908,41 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
 
     final scaffoldMessenger = ScaffoldMessenger.of(context);
     final navigator = Navigator.of(context);
-    final productRepo = ref.read(productRepositoryProvider);
-    final saleRepo = ref.read(saleRepositoryProvider);
-    final quantitiesToRestore = _buildItemQuantities(_sale.items);
-    final restockChanges = <String, int>{};
-    int missingProducts = 0;
-    bool stockApplied = false;
-
+    final SaleDeleteResult result;
     try {
-      final products = await productRepo.getAllProducts();
-      final existingProductIds = products.map((p) => p.id).toSet();
-
-      for (final entry in quantitiesToRestore.entries) {
-        if (existingProductIds.contains(entry.key)) {
-          restockChanges[entry.key] = entry.value;
-        } else {
-          missingProducts += 1;
-        }
-      }
-
-      if (restockChanges.isNotEmpty) {
-        await productRepo.applyStockChanges(
-          restockChanges,
-          reason: 'sale_delete',
-          referenceId: _sale.id,
-          note: 'Stock restored from deleted receipt',
-          absorbInventoryDrift: false,
-        );
-        await productRepo.reconcilePackageBucketsAfterSale(
-          reverseFirst: _sale.items,
-          deduct: const [],
-        );
-        stockApplied = true;
-      }
-
-      final deleted = await saleRepo.deleteSale(_sale.id);
-      if (!deleted) {
-        throw Exception('Failed to delete receipt.');
-      }
-      // Give back the credit it used, take back its bonus, and lower the
-      // customer's totals.
-      try {
-        await BonusEngine().reverseForSale(_sale);
-      } catch (e) {
-        debugPrint('Customer reversal after receipt delete failed: $e');
-      }
-
-      DataSyncTriggers.trigger(reason: 'receipt_deleted');
-
-      // Refresh the sources; derived providers follow them.
-      ref.invalidate(productsProvider);
-      ref.invalidate(salesProvider);
-      ref.invalidate(inventoryMovementsProvider);
-
-      if (!mounted) {
-        return;
-      }
-
-      navigator.pop();
-      scaffoldMessenger.showSnackBar(
-        SnackBar(
-          content: Text(
-            missingProducts > 0
-                ? 'Receipt deleted. $missingProducts removed product(s) were not restocked.'
-                : 'Receipt deleted successfully.',
-          ),
-        ),
-      );
+      // Restock, the delete + tombstone, rollback, the customer reversal
+      // and the sync trigger all live in the ledger service.
+      result = await _ledger().deleteSale(_sale);
     } catch (e) {
-      if (stockApplied && restockChanges.isNotEmpty) {
-        try {
-          await productRepo.applyStockChanges(
-            _invertStockDeltas(restockChanges),
-            reason: 'rollback',
-            referenceId: _sale.id,
-            note: 'Rollback failed receipt delete stock restore',
-            recordMovement: false,
-            absorbInventoryDrift: false,
-          );
-          await productRepo.reconcilePackageBucketsAfterSale(
-            deduct: _sale.items,
-            reverseFirst: const [],
-          );
-        } catch (_) {}
-      }
-
       if (mounted) {
         scaffoldMessenger.showSnackBar(
           SnackBar(content: Text('Error deleting receipt: $e')),
         );
       }
+      return;
     }
+
+    // Refresh the sources; derived providers follow them.
+    ref.invalidate(productsProvider);
+    ref.invalidate(salesProvider);
+    ref.invalidate(inventoryMovementsProvider);
+
+    if (!mounted) {
+      return;
+    }
+
+    navigator.pop();
+    final missing = result.missingProducts;
+    scaffoldMessenger.showSnackBar(
+      SnackBar(
+        content: Text(
+          result.customerWarning ??
+              (missing > 0
+                  ? 'Receipt deleted. $missing removed product(s) were not restocked.'
+                  : 'Receipt deleted successfully.'),
+        ),
+      ),
+    );
   }
 
   Future<void> _showEditSaleDialog(BuildContext context) async {
@@ -1407,7 +1270,7 @@ class _AddItemDialogState extends ConsumerState<_AddItemDialog> {
                 hintText: 'Search products...',
                 prefixIcon: const Icon(Icons.search),
                 border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(8),
+                  borderRadius: BorderRadius.circular(AppTokens.radiusS),
                 ),
                 suffixIcon: _searchController.text.isNotEmpty
                     ? IconButton(
@@ -1453,13 +1316,13 @@ class _AddItemDialogState extends ConsumerState<_AddItemDialog> {
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: [
                           Icon(Icons.search_off,
-                              size: 64, color: Colors.grey[400]),
+                              size: 64, color: context.appExtras.borderStrong),
                           const SizedBox(height: 16),
                           Text(
                             _searchQuery.isEmpty
                                 ? 'No products available'
                                 : 'No products found for "$_searchQuery"',
-                            style: TextStyle(color: Colors.grey[600]),
+                            style: TextStyle(color: context.appExtras.muted),
                           ),
                           if (_searchQuery.isNotEmpty) ...[
                             const SizedBox(height: 24),
@@ -1527,17 +1390,17 @@ class _AddItemDialogState extends ConsumerState<_AddItemDialog> {
                         selectedTileColor: Theme.of(context)
                             .colorScheme
                             .primary
-                            .withOpacity(0.1),
+                            .withValues(alpha: 0.1),
                         leading: Container(
                           width: 48,
                           height: 48,
                           decoration: BoxDecoration(
-                            color: Colors.grey[200],
-                            borderRadius: BorderRadius.circular(8),
+                            color: context.appExtras.border,
+                            borderRadius: BorderRadius.circular(AppTokens.radiusS),
                           ),
                           child: Icon(
                             Icons.inventory_2_outlined,
-                            color: Colors.grey[600],
+                            color: context.appExtras.muted,
                           ),
                         ),
                         title: Text(
@@ -1547,13 +1410,13 @@ class _AddItemDialogState extends ConsumerState<_AddItemDialog> {
                         subtitle: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Text('\$${displayPrice.toStringAsFixed(2)}'),
+                            Text(formatMoney(displayPrice)),
                             Text(
                               'Stock: $stockCount',
                               style: TextStyle(
                                 color: stockCount < 10
-                                    ? Colors.red[700]
-                                    : Colors.grey[600],
+                                    ? context.appExtras.danger
+                                    : context.appExtras.muted,
                                 fontSize: 12,
                               ),
                             ),
@@ -1657,7 +1520,7 @@ class _AddItemDialogState extends ConsumerState<_AddItemDialog> {
                         },
                         icon: const Icon(Icons.add),
                         label: Text(
-                          'Add to Receipt (\$${(unitPrice * qty).toStringAsFixed(2)})',
+                          'Add to Receipt (${formatMoney((unitPrice * qty))})',
                         ),
                         style: ElevatedButton.styleFrom(
                           padding: const EdgeInsets.symmetric(vertical: 16),
@@ -1699,7 +1562,7 @@ class _DashedDivider extends StatelessWidget {
                 width: dashWidth,
                 height: 1,
                 child: DecoratedBox(
-                  decoration: BoxDecoration(color: Colors.black54),
+                  decoration: BoxDecoration(color: AppTokens.mutedText),
                 ),
               ),
             ),

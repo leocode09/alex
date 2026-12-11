@@ -11,10 +11,8 @@ import '../../../../providers/printer_provider.dart';
 import '../../../../providers/receipt_provider.dart';
 import '../../../../providers/sale_provider.dart';
 import '../../../../repositories/sale_repository.dart';
-import '../../../../services/bonus_engine.dart';
-import '../../../../services/data_sync_triggers.dart';
 import '../../../../services/receipt_print_service.dart';
-import '../../../../services/sync_event_bus.dart';
+import '../../../../services/sale_ledger_service.dart';
 import '../../../../utils/money_format.dart';
 import '../../../design_system/app_theme_extensions.dart';
 import '../../../design_system/app_tokens.dart';
@@ -75,24 +73,27 @@ Future<void> showCustomerRepaymentDialog(
   );
   if (request == null) return;
 
-  final result = await ref.read(saleRepositoryProvider).recordCustomerPayment(
-        customerId: customer.id,
-        amount: request.amount,
-        saleId: saleId,
-      );
-  var credited = 0.0;
-  if (request.keepExtraAsCredit && result.leftover > 0.000001) {
-    final updated = await BonusEngine().recordManualAdjustment(
+  // The payment log entry, the sale rows, overpayment credit, the bonus
+  // re-check and the sync trigger all live in the ledger service.
+  final RepaymentOutcome outcome;
+  try {
+    outcome = await SaleLedgerService(
+      saleRepository: ref.read(saleRepositoryProvider),
+    ).recordRepayment(
       customerId: customer.id,
-      amount: result.leftover,
-      reason: 'Overpayment kept as store credit',
+      amount: request.amount,
+      saleId: saleId,
+      keepExtraAsCredit: request.keepExtraAsCredit,
     );
-    if (updated != null) credited = result.leftover;
+  } catch (e) {
+    messenger?.showSnackBar(
+      SnackBar(content: Text('Payment not recorded: $e')),
+    );
+    return;
   }
-  SyncEventBus.instance.emit(reason: 'customer_repayment');
-  DataSyncTriggers.trigger(reason: 'customer_repayment');
+  final result = outcome.payment;
   messenger?.showSnackBar(
-    SnackBar(content: Text(_summary(result, credited))),
+    SnackBar(content: Text(_summary(result, outcome.credited))),
   );
   // Paper proof of the new paid / amount-due totals, without holding up
   // the confirmation.

@@ -3,6 +3,7 @@ import '../models/customer.dart';
 import '../models/sale.dart';
 import '../models/sync_data.dart';
 import '../repositories/sale_repository.dart';
+import '../services/customer_ledger.dart';
 import '../utils/date_ranges.dart';
 import 'customer_provider.dart';
 import 'sync_events_provider.dart';
@@ -11,9 +12,6 @@ import 'sync_events_provider.dart';
 final saleRepositoryProvider = Provider<SaleRepository>((ref) {
   return SaleRepository();
 });
-
-// State provider to track which receipt is being edited
-final editingReceiptProvider = StateProvider<Sale?>((ref) => null);
 
 // All sales provider — the single source of truth for the sale ledger.
 // The metric providers below derive from this shared list. The repository
@@ -46,6 +44,21 @@ final todaysSalesCountProvider = FutureProvider<int>((ref) async {
 final todaysRevenueProvider = FutureProvider<double>((ref) async {
   final sales = await ref.watch(todaysSalesProvider.future);
   return _revenue(sales);
+});
+
+/// Money taken in today: up-front payments of today's sales plus every
+/// repayment recorded today (see [PaymentLedger.collectedIn]). Unlike
+/// revenue, unpaid Pay Later totals count only once they are paid.
+final todaysCollectedProvider = FutureProvider<double>((ref) async {
+  final sales = await ref.watch(salesProvider.future);
+  final payments = await ref.watch(customerPaymentsProvider.future);
+  final today = DayRange.today();
+  return PaymentLedger.collectedIn(
+    sales: sales,
+    payments: payments,
+    start: today.start,
+    end: today.end,
+  );
 });
 
 // Top selling products provider (product name -> base units sold, top 10)
@@ -206,13 +219,13 @@ final totalAmountDueProvider = FutureProvider<double>((ref) async {
   return summaries.fold<double>(0.0, (sum, s) => sum + s.amountDue);
 });
 
-/// Sum of every customer's available store credit.
+/// Sum of every customer's available store credit (from the ledger).
 final totalCreditOutstandingProvider = FutureProvider<double>((ref) async {
   final customers = await ref.watch(customersProvider.future);
   return customers.fold<double>(0.0, (sum, c) => sum + c.creditBalance);
 });
 
-/// Sum of bonuses earned across all customers.
+/// Sum of bonuses earned across all customers (from the ledger).
 final totalBonusEarnedProvider = FutureProvider<double>((ref) async {
   final customers = await ref.watch(customersProvider.future);
   return customers.fold<double>(0.0, (sum, c) => sum + c.totalBonusEarned);
