@@ -148,6 +148,70 @@ void main() {
     });
   });
 
+  group('VarianceFilter', () {
+    InventoryMovement v(String id, String productId, String name, int delta,
+            {String reason = 'variance_count'}) =>
+        InventoryMovement(
+          id: id,
+          productId: productId,
+          productName: name,
+          delta: delta,
+          stockBefore: 5,
+          stockAfter: 5 + delta,
+          reason: reason,
+          createdAt: DateTime(2026, 12, 1, 10),
+        );
+    final catalog = [
+      products['soap']!.copyWith(name: 'Lavender Soap'),
+      products['cola']!.copyWith(stock: 100),
+      Product(id: 'cola2', name: 'Cola', price: 1, stock: 3, category: 'Drinks'),
+    ];
+    // Newest first. 'soap' was renamed after its first count; 'gone' was
+    // deleted; two products are called "Cola".
+    final variances = [
+      v('1', 'soap', 'Lavender Soap', -2),
+      v('2', 'soap', 'Soap', 3, reason: 'variance_damage'),
+      v('3', 'cola', 'Cola', -1),
+      v('4', 'cola2', 'Cola', -4),
+      v('5', 'gone', 'Old thing', 1),
+    ];
+
+    test('the category chip keeps the variances of that category', () {
+      final out = const VarianceFilter(category: 'Drinks')
+          .apply(variances, catalog);
+      expect(out.map((m) => m.id), ['3', '4']);
+    });
+
+    test('the stock chip keeps the variances of products in that state', () {
+      final out = const VarianceFilter(stockState: StockStateFilter.low)
+          .apply(variances, catalog);
+      expect(out.map((m) => m.id), ['1', '2', '4']);
+    });
+
+    test('no chip keeps everything, deleted products included', () {
+      expect(const VarianceFilter().apply(variances, catalog), hasLength(5));
+      expect(
+          const VarianceFilter(reason: 'variance_damage')
+              .apply(variances, catalog)
+              .map((m) => m.id),
+          ['2']);
+      expect(
+          const VarianceFilter(query: 'old').apply(variances, catalog)
+              .map((m) => m.id),
+          ['5']);
+    });
+
+    test('top products are keyed by id and show the current name', () {
+      final top = VarianceFilter.topProducts(variances, catalog);
+      expect(top.map((e) => '${e.key}=${e.value}'), [
+        'Lavender Soap=5',
+        'Cola=4',
+        'Cola=1',
+        'Old thing=1',
+      ]);
+    });
+  });
+
   group('ReportArchive', () {
     final now = DateTime(2026, 12, 11, 15);
     final cutoff = ReportArchive.cutoff(now, 14);

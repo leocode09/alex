@@ -162,6 +162,74 @@ class VariancesInRange {
   }
 }
 
+/// The Inventory tab's chips and search over a period's variances.
+///
+/// The category and stock chips keep the variances of products that pass
+/// them (by product id; a variance of a deleted product only shows while
+/// neither chip is set). The reason chip and the search apply to the
+/// movement itself.
+class VarianceFilter {
+  const VarianceFilter({
+    this.category,
+    this.stockState = StockStateFilter.all,
+    this.reason,
+    this.query = '',
+  });
+
+  final String? category;
+  final StockStateFilter stockState;
+  final String? reason;
+  final String query;
+
+  /// [variances] newest first; [products] the whole catalog.
+  List<InventoryMovement> apply(
+    List<InventoryMovement> variances,
+    List<Product> products,
+  ) {
+    final Set<String>? productIds =
+        category == null && stockState == StockStateFilter.all
+            ? null
+            : {
+                for (final p in ProductFilter(
+                  category: category,
+                  stockState: stockState,
+                ).apply(products))
+                  p.id,
+              };
+    return [
+      for (final m in variances)
+        if ((productIds == null || productIds.contains(m.productId)) &&
+            (reason == null || m.reason == reason) &&
+            reportQueryMatches(query, [
+              m.productName,
+              InventoryMovement.reasonLabel(m.reason),
+              m.reason,
+            ]))
+          m,
+    ];
+  }
+
+  /// Units moved (absolute deltas) per product, largest first. Keyed by
+  /// product id, so a renamed product is one row and two products with the
+  /// same name stay two; each row shows the product's current name (the
+  /// newest logged name for a deleted product).
+  static List<MapEntry<String, int>> topProducts(
+    List<InventoryMovement> variances,
+    List<Product> products,
+  ) {
+    final names = {for (final p in products) p.id: p.name};
+    final moved = <String, int>{};
+    for (final m in variances) {
+      moved[m.productId] = (moved[m.productId] ?? 0) + m.delta.abs();
+      // Newest first: the first name seen is the latest one.
+      names.putIfAbsent(m.productId, () => m.productName);
+    }
+    return [
+      for (final e in moved.entries) MapEntry(names[e.key]!, e.value),
+    ]..sort((a, b) => b.value.compareTo(a.value));
+  }
+}
+
 /// Local sales merged with sales read back from the cloud archive.
 class ArchiveMerge {
   const ArchiveMerge(this.sales, this.archivedIds);

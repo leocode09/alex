@@ -607,20 +607,12 @@ final inventoryReportProvider =
   ]..sort((a, b) => b.value.compareTo(a.value));
 
   final inRange = variancesAsync.valueOrNull ?? VariancesInRange.empty;
-  final variances = [
-    for (final m in inRange.movements)
-      if ((reason == null || m.reason == reason) &&
-          reportQueryMatches(query, [
-            m.productName,
-            InventoryMovement.reasonLabel(m.reason),
-            m.reason
-          ]))
-        m,
-  ];
-  final moved = <String, int>{};
-  for (final m in variances) {
-    moved[m.productName] = (moved[m.productName] ?? 0) + m.delta.abs();
-  }
+  final variances = VarianceFilter(
+    category: category,
+    stockState: stockState,
+    reason: reason,
+    query: query,
+  ).apply(inRange.movements, allProducts);
 
   return InventoryReport(
     products: products,
@@ -636,7 +628,6 @@ final inventoryReportProvider =
     topValue: valued.take(5).toList(),
     variances: variances,
     variancesTruncated: inRange.truncated,
-    topVarianceProducts: moved.entries.toList()
-      ..sort((a, b) => b.value.compareTo(a.value)),
+    topVarianceProducts: VarianceFilter.topProducts(variances, allProducts),
   );
 });
