@@ -1812,6 +1812,7 @@ class LanSyncService extends ChangeNotifier {
         data.deletedExpenseIds.length +
         data.deletedStoreIds.length +
         data.deletedCustomerCreditEntryIds.length +
+        data.deletedCustomerPaymentIds.length +
         data.deletedSaleIds.length;
   }
 

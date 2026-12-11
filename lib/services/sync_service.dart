@@ -7,6 +7,7 @@ import '../models/sale.dart';
 import '../models/sync_data.dart';
 import '../repositories/category_repository.dart';
 import '../repositories/customer_credit_repository.dart';
+import '../repositories/customer_payment_repository.dart';
 import '../repositories/customer_repository.dart';
 import '../repositories/employee_repository.dart';
 import '../repositories/expense_repository.dart';
@@ -49,6 +50,7 @@ class SyncService {
   final CategoryRepository _categoryRepo = CategoryRepository();
   final CustomerRepository _customerRepo = CustomerRepository();
   final CustomerCreditRepository _creditRepo = CustomerCreditRepository();
+  final CustomerPaymentRepository _paymentRepo = CustomerPaymentRepository();
   final EmployeeRepository _employeeRepo = EmployeeRepository();
   final ExpenseRepository _expenseRepo = ExpenseRepository();
   final SaleRepository _saleRepo = SaleRepository();
@@ -270,6 +272,9 @@ class SyncService {
       final creditEntries = (await _creditRepo.getAll())
           .where((e) => keep(null, e.createdAt))
           .toList();
+      final payments = (await _paymentRepo.getAll())
+          .where((e) => keep(null, e.createdAt))
+          .toList();
 
       return SyncData(
         products: products,
@@ -281,6 +286,7 @@ class SyncService {
         stores: stores,
         inventoryMovements: movements,
         customerCreditEntries: creditEntries,
+        customerPayments: payments,
         // Tombstones always ship in full so deletes propagate even when the
         // deletion happened before this delta window.
         deletedProductIds: await _productRepo.getDeletedProductIds(),
@@ -290,6 +296,7 @@ class SyncService {
         deletedExpenseIds: await _expenseRepo.getDeletedExpenseIds(),
         deletedStoreIds: await _storeRepo.getDeletedStoreIds(),
         deletedCustomerCreditEntryIds: await _creditRepo.getDeletedIds(),
+        deletedCustomerPaymentIds: await _paymentRepo.getDeletedIds(),
         deletedSaleIds: await _saleRepo.getDeletedSaleIds(),
         // Null until the owner actually saved settings: an unstamped copy
         // must never overwrite real settings on another device.
@@ -414,6 +421,24 @@ class SyncService {
       result.customerCreditEntriesImported = creditEntries.length;
       track(SyncCollections.customerCreditEntries, creditEntries);
 
+      final payments =
+          await _paymentRepo.upsertFromSync(data.customerPayments);
+      result.customerPaymentsImported = payments.length;
+      track(SyncCollections.customerPayments, payments);
+      if (payments.isNotEmpty || sales.isNotEmpty) {
+        // Repayments converge through the payment log: a sale row from
+        // another phone (last writer wins) may lack a payment recorded
+        // here, and a new payment entry may raise a sale's paid amount.
+        final raised = await _saleRepo.reconcilePayments(
+          saleIds: {
+            ...sales,
+            for (final e in data.customerPayments)
+              if (payments.contains(e.id)) ...e.saleIds,
+          },
+        );
+        if (raised.isNotEmpty) changedCollections.add(SyncCollections.sales);
+      }
+
       var settingsChanged = false;
       final settings = data.shopAppSettings;
       if (settings != null && !settings.isEmpty) {
@@ -491,6 +516,11 @@ class SyncService {
         SyncCollections.customerCreditEntries,
         _creditRepo.getDeletedIds,
         _creditRepo.applyDeletedIds,
+      ),
+      (
+        SyncCollections.customerPayments,
+        _paymentRepo.getDeletedIds,
+        _paymentRepo.applyDeletedIds,
       ),
       (
         SyncCollections.sales,
@@ -588,6 +618,7 @@ class SyncService {
     if ((await _employeeRepo.getAllEmployees()).isNotEmpty) return true;
     if ((await _storeRepo.getAllStores()).isNotEmpty) return true;
     if ((await _creditRepo.getAll()).isNotEmpty) return true;
+    if ((await _paymentRepo.getAll()).isNotEmpty) return true;
     return await _saleRepo.getTotalSalesCount() > 0;
   }
 
@@ -607,6 +638,7 @@ class SyncService {
       await _storeRepo.clearLocal();
       await _movementRepo.clearLocal();
       await _creditRepo.clearLocal();
+      await _paymentRepo.clearLocal();
       await _saleRepo.clearAllLocalSales();
       await StockBaselineStore.instance.clear();
       await _shopSettingsService.resetLocalVersion();
@@ -634,6 +666,7 @@ class SyncService {
       deletedExpenseIds: await _expenseRepo.getDeletedExpenseIds(),
       deletedStoreIds: await _storeRepo.getDeletedStoreIds(),
       deletedCustomerCreditEntryIds: await _creditRepo.getDeletedIds(),
+      deletedCustomerPaymentIds: await _paymentRepo.getDeletedIds(),
       deletedSaleIds: await _saleRepo.getDeletedSaleIds(),
       deviceId: '',
     );
@@ -661,6 +694,7 @@ class SyncResult {
   int storesImported;
   int inventoryMovementsImported;
   int customerCreditEntriesImported;
+  int customerPaymentsImported;
 
   SyncResult({
     this.success = false,
@@ -674,6 +708,7 @@ class SyncResult {
     this.storesImported = 0,
     this.inventoryMovementsImported = 0,
     this.customerCreditEntriesImported = 0,
+    this.customerPaymentsImported = 0,
   });
 
   int get totalImported =>
@@ -685,5 +720,6 @@ class SyncResult {
       salesImported +
       storesImported +
       inventoryMovementsImported +
-      customerCreditEntriesImported;
+      customerCreditEntriesImported +
+      customerPaymentsImported;
 }

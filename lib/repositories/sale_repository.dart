@@ -5,10 +5,16 @@ import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite/sqflite.dart';
 
+import 'package:uuid/uuid.dart';
+
+import '../models/customer_payment_entry.dart';
 import '../models/sale.dart';
 import '../models/sync_data.dart';
+import '../services/admin/install_id_service.dart';
 import '../services/admin/usage_recorder.dart';
+import '../services/customer_ledger.dart';
 import '../services/db/app_database.dart';
+import 'customer_payment_repository.dart';
 import 'json_blob_store.dart';
 
 /// Outcome of [SaleRepository.recordCustomerPayment]. Contains the freshly
@@ -19,10 +25,15 @@ class CustomerPaymentResult {
   final double leftover;
   final double totalApplied;
 
+  /// The payment log entry recorded for this repayment (null when nothing
+  /// was applied and nothing was kept as credit).
+  final CustomerPaymentEntry? payment;
+
   const CustomerPaymentResult({
     required this.updatedSales,
     required this.leftover,
     required this.totalApplied,
+    this.payment,
   });
 
   bool get didApplyAnything => updatedSales.isNotEmpty;
@@ -470,10 +481,24 @@ class SaleRepository {
 
   /// Applies a repayment of [amount] to [customerId]'s unpaid sales, oldest
   /// first (or only to [saleId]).
+  ///
+  /// The repayment is first written as one append-only, synced
+  /// [CustomerPaymentEntry] (amount, time, device, per-sale allocation),
+  /// then each sale's `amountPaid` is raised (still written for older
+  /// versions). Two phones repaying the same receipt before they sync both
+  /// keep their payment: [reconcilePayments] rebuilds the paid amount from
+  /// the entries after every import. With [keepLeftoverAsCredit] the entry
+  /// also records the leftover as store credit (the caller writes the
+  /// credit ledger line).
+  ///
+  /// Throws when the payment entry cannot be saved: nothing is applied.
   Future<CustomerPaymentResult> recordCustomerPayment({
     required String customerId,
     required double amount,
     String? saleId,
+    bool keepLeftoverAsCredit = false,
+    String? note,
+    DateTime? at,
   }) async {
     if (amount <= 0) {
       return const CustomerPaymentResult(
@@ -488,33 +513,79 @@ class SaleRepository {
           s,
     ]..sort((a, b) => a.createdAt.compareTo(b.createdAt));
 
-    if (unpaid.isEmpty) {
-      return CustomerPaymentResult(
-          updatedSales: const [], leftover: amount, totalApplied: 0.0);
-    }
-
+    final allocations = <PaymentAllocation>[];
     final updatedSales = <Sale>[];
-    double remaining = amount;
+    var remaining = amount;
     for (var i = 0; i < unpaid.length && remaining > _epsilon; i++) {
       final sale = unpaid[i];
       final due = sale.amountDue;
       final applied = remaining < due ? remaining : due;
-      final updated = sale.copyWith(
-        amountPaid: sale.amountPaid + applied,
-        updatedAt: DateTime.now(),
-      );
-      if (await updateSale(updated)) {
-        updatedSales.add(updated);
-        remaining -= applied;
-      }
+      allocations.add(PaymentAllocation(
+        saleId: sale.id,
+        amount: applied,
+        paidBefore: sale.amountPaid,
+      ));
+      updatedSales.add(sale.copyWith(amountPaid: sale.amountPaid + applied));
+      remaining -= applied;
+    }
+    final leftover = remaining > _epsilon ? remaining : 0.0;
+    final applied = amount - leftover;
+    final credited = keepLeftoverAsCredit ? leftover : 0.0;
+    if (allocations.isEmpty && credited <= 0) {
+      return CustomerPaymentResult(
+          updatedSales: const [], leftover: leftover, totalApplied: 0.0);
     }
 
-    final leftover = remaining > _epsilon ? remaining : 0.0;
-    return CustomerPaymentResult(
-      updatedSales: updatedSales,
-      leftover: leftover,
-      totalApplied: amount - leftover,
+    final payment = CustomerPaymentEntry(
+      id: 'pay-${const Uuid().v4()}',
+      customerId: customerId,
+      amount: applied,
+      creditedAmount: credited,
+      allocations: allocations,
+      deviceId: await InstallIdService.ensure(),
+      note: note,
+      createdAt: at ?? DateTime.now(),
     );
+    if (!await CustomerPaymentRepository().insertEntry(payment)) {
+      throw StateError('Could not save the payment.');
+    }
+    // A failed row write is repaired by the next [reconcilePayments]: the
+    // payment itself is already on record.
+    final saved = <Sale>[];
+    for (final sale in updatedSales) {
+      await updateSale(sale);
+      saved.add((await getSaleById(sale.id)) ?? sale);
+    }
+    return CustomerPaymentResult(
+      updatedSales: saved,
+      leftover: leftover,
+      totalApplied: applied,
+      payment: payment,
+    );
+  }
+
+  /// Raises each local sale's `amountPaid` to what its payment entries
+  /// show ([PaymentLedger.effectiveAmountPaid]), so concurrent repayments
+  /// from several phones all count. Only [saleIds] are checked when given.
+  /// Raised rows get a new `updatedAt`, so they sync on to every phone
+  /// (older versions included). Returns the raised sales.
+  Future<List<Sale>> reconcilePayments({Set<String>? saleIds}) async {
+    if (saleIds != null && saleIds.isEmpty) return const <Sale>[];
+    final allocations = PaymentLedger.allocationsBySale(
+      await CustomerPaymentRepository().getAll(),
+    );
+    if (allocations.isEmpty) return const <Sale>[];
+    final raised = <Sale>[];
+    for (final sale in List<Sale>.of(await _ledger())) {
+      if (saleIds != null && !saleIds.contains(sale.id)) continue;
+      final mine = allocations[sale.id];
+      if (mine == null) continue;
+      final effective = PaymentLedger.effectiveAmountPaid(sale, mine);
+      if (effective <= sale.amountPaid + _epsilon) continue;
+      final updated = sale.copyWith(amountPaid: effective);
+      if (await updateSale(updated)) raised.add(updated);
+    }
+    return raised;
   }
 
   // ======================= TOMBSTONES =======================

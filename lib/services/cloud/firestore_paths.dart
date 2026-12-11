@@ -36,6 +36,10 @@ class FirestorePaths {
   static const String inventoryMovementsSubcollection = 'inventoryMovements';
   static const String customerCreditEntriesSubcollection =
       'customerCreditEntries';
+
+  /// Repayment log (append-only). Covered by the generic synced-data rule
+  /// under `/shops/{shopId}`; older versions never listen to it.
+  static const String customerPaymentsSubcollection = 'customerPayments';
   static const String settingsSubcollection = 'settings';
 
   /// Member-only docs under /shops/{shopId}/private (e.g. `lan` holds the
@@ -59,5 +63,6 @@ class FirestorePaths {
     storesSubcollection,
     inventoryMovementsSubcollection,
     customerCreditEntriesSubcollection,
+    customerPaymentsSubcollection,
   ];
 }
