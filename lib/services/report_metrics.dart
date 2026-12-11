@@ -209,14 +209,20 @@ abstract final class ReportMetrics {
   /// Money collected in `[start, end)` ([CollectedMetrics]). [sales] may
   /// hold sales outside the window (they are skipped); [payments] are all
   /// known repayments (needed to tell a sale's up-front part from what was
-  /// repaid later).
+  /// repaid later). A repayment counts the day it is recorded, whatever day
+  /// its sale was booked, so Pay Later spend counts the day it is paid.
+  /// A payment entry seen twice (same id) counts once.
   static CollectedMetrics collected({
     required Iterable<Sale> sales,
     required Iterable<CustomerPaymentEntry> payments,
     required DateTime start,
     required DateTime end,
   }) {
-    final paymentList = payments.toList();
+    final ids = <String>{};
+    final paymentList = [
+      for (final p in payments)
+        if (ids.add(p.id)) p,
+    ];
     final allocations = PaymentLedger.allocationsBySale(paymentList);
     var upFront = 0.0;
     for (final sale in sales) {
@@ -226,17 +232,14 @@ abstract final class ReportMetrics {
       upFront += PaymentLedger.upFrontPaid(
           sale, allocations[sale.id] ?? const <PaymentAllocation>[]);
     }
-    final seen = <String>{};
     var count = 0;
     for (final p in paymentList) {
-      if (!seen.add(p.id)) continue;
       if (p.createdAt.isBefore(start) || !p.createdAt.isBefore(end)) continue;
       count++;
     }
     return CollectedMetrics(
       upFront: upFront,
-      repaid: PaymentLedger.collectedBetween(
-          {for (final p in paymentList) p.id: p}.values, start, end),
+      repaid: PaymentLedger.collectedBetween(paymentList, start, end),
       repayments: count,
     );
   }

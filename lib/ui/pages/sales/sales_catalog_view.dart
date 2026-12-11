@@ -52,11 +52,7 @@ class _SalesCatalogViewState extends ConsumerState<SalesCatalogView>
   /// 'All' plus the shop's categories (from the Categories page and from
   /// products). Falls back to 'All' when the selected one disappears.
   List<String> _categories() {
-    final names = <String>{
-      ...?ref.watch(categoryNamesProvider).asData?.value,
-      ...?ref.watch(categoriesProvider).asData?.value,
-    }.toList()
-      ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+    final names = ref.watch(categoryChoicesProvider);
     if (_selectedCategory != 'All' && !names.contains(_selectedCategory)) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) setState(() => _selectedCategory = 'All');

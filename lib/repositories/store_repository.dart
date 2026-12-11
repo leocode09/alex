@@ -27,9 +27,6 @@ class StoreRepository {
   Future<List<String>> upsertFromSync(List<Store> incoming) =>
       _stores.upsertFromSync(incoming);
 
-  Future<bool> replaceAllStores(List<Store> stores) =>
-      _stores.replaceAll(stores);
-
   /// Drops every store (tombstones are kept).
   Future<void> clearLocal() => _stores.clearRecords();
 }

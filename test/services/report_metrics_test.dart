@@ -177,6 +177,35 @@ void main() {
       expect(m.total, 145);
     });
 
+    test('a payment entry seen twice counts once', () {
+      final paidNow =
+          _sale('cash', [_item('p', 1, 100)], at: DateTime(2026, 12, 1, 9));
+      // Pay Later booked today, 50 paid at the till before the repayment.
+      final payLater = _sale('later', [_item('p', 1, 200)],
+          paid: 100, method: 'Pay Later', at: DateTime(2026, 12, 1, 10));
+      final payment = CustomerPaymentEntry(
+        id: 'pay-1',
+        customerId: 'c1',
+        amount: 50,
+        creditedAmount: 5,
+        deviceId: 'A',
+        allocations: const [
+          PaymentAllocation(saleId: 'later', amount: 50, paidBefore: 50),
+        ],
+        createdAt: DateTime(2026, 12, 1, 15),
+      );
+      final m = ReportMetrics.collected(
+        sales: [paidNow, payLater],
+        payments: [payment, payment],
+        start: start,
+        end: end,
+      );
+      expect(m.upFront, 150); // 100 cash + 50 before the repayment
+      expect(m.repaid, 55); // 50 + 5 kept as credit, once
+      expect(m.repayments, 1);
+      expect(m.total, 205);
+    });
+
     test('ignores repayments outside the period', () {
       final m = ReportMetrics.collected(
         sales: const [],

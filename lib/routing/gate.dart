@@ -325,13 +325,6 @@ bool _isPathVisibilityExempt(String path) {
 }
 
 /// Routes an admin switched off in the license policy.
-bool isRouteDisabledByPolicy(String path, GateSnapshot s) =>
-    _isDisabledByPolicy(
-      path,
-      reportsEnabled: s.reportsEnabled,
-      cloudSyncEnabled: s.cloudSyncEnabled,
-    );
-
 bool _isDisabledByPolicy(
   String path, {
   required bool reportsEnabled,
@@ -347,9 +340,6 @@ bool _isDisabledByPolicy(
 }
 
 /// Routes the owner hid from navigation in the PIN preferences.
-bool isRouteHiddenByPreferences(String path, GateSnapshot s) =>
-    _isHiddenByPreferences(path, s.pin);
-
 bool _isHiddenByPreferences(String path, PinState pin) {
   if (_under(path, GatePaths.sales)) {
     return !_anyVisible(pin, _salesFeatureKeys);

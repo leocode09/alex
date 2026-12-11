@@ -92,12 +92,6 @@ class CategoryRepository {
   Future<List<String>> upsertFromSync(List<Category> incoming) =>
       _categories.upsertFromSync(incoming);
 
-  /// Category names, for dropdowns.
-  Future<List<String>> getCategoryNames() async {
-    final categories = await getAllCategories();
-    return categories.map((c) => c.name).toList();
-  }
-
   Future<bool> replaceAllCategories(List<Category> categories) =>
       _categories.replaceAll(categories);
 

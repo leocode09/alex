@@ -292,28 +292,6 @@ class PaymentLedger {
     return effective > sale.amountPaid + _epsilon ? effective : sale.amountPaid;
   }
 
-  /// Money taken in during `[start, end)`: what sales booked in the window
-  /// collected up-front, plus every repayment recorded in the window
-  /// (whatever day its sale was booked). Pay Later spend counts the day it
-  /// is paid, not the day it was booked.
-  static double collectedIn({
-    required Iterable<Sale> sales,
-    required Iterable<CustomerPaymentEntry> payments,
-    required DateTime start,
-    required DateTime end,
-  }) {
-    final paymentList = payments.toList();
-    final allocations = allocationsBySale(paymentList);
-    var total = collectedBetween(paymentList, start, end);
-    for (final sale in sales) {
-      if (sale.createdAt.isBefore(start) || !sale.createdAt.isBefore(end)) {
-        continue;
-      }
-      total += upFrontPaid(sale, allocations[sale.id] ?? const []);
-    }
-    return total;
-  }
-
   /// What [sale] collected at checkout: its paid amount before any
   /// recorded repayment.
   static double upFrontPaid(

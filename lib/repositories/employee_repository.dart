@@ -27,9 +27,6 @@ class EmployeeRepository {
   Future<List<String>> upsertFromSync(List<Employee> incoming) =>
       _employees.upsertFromSync(incoming);
 
-  Future<bool> replaceAllEmployees(List<Employee> employees) =>
-      _employees.replaceAll(employees);
-
   /// Drops every employee (tombstones are kept).
   Future<void> clearLocal() => _employees.clearRecords();
 }

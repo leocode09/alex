@@ -200,34 +200,6 @@ void main() {
       final sale = _sale('s', total: 1000, paid: 900);
       expect(PaymentLedger.effectiveAmountPaid(sale, [a(200, 0)]), 900);
     });
-
-    test('collected: up-front money of the day plus repayments of the day', () {
-      final day = DateTime(2026, 12, 1);
-      final next = DateTime(2026, 12, 2);
-      final paidNow = _sale('cash', total: 100);
-      final payLater = _sale('later', total: 200, paid: 50);
-      final payment = CustomerPaymentEntry(
-        id: 'pay-1',
-        customerId: 'c1',
-        amount: 50,
-        creditedAmount: 5,
-        allocations: const [
-          PaymentAllocation(saleId: 'later', amount: 50, paidBefore: 0),
-        ],
-        deviceId: 'A',
-        createdAt: DateTime(2026, 12, 1, 15),
-      );
-      expect(
-        PaymentLedger.collectedIn(
-          sales: [paidNow, payLater],
-          payments: [payment],
-          start: day,
-          end: next,
-        ),
-        // 100 cash + 0 up-front on the Pay Later sale + 55 repaid.
-        155,
-      );
-    });
   });
 
   test('payment entries round-trip and ride in the sync envelope', () {

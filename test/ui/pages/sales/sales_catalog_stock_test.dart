@@ -45,13 +45,14 @@ void main() {
     createdAt: DateTime(2020),
   );
 
-  Future<void> pumpSales(WidgetTester tester) async {
+  Future<void> pumpSales(WidgetTester tester,
+      {List<Product>? products}) async {
     await tester.binding.setSurfaceSize(const Size(500, 1000));
     addTearDown(() => tester.binding.setSurfaceSize(null));
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
-          productsProvider.overrideWith((ref) async => [rice, tea]),
+          productsProvider.overrideWith((ref) async => products ?? [rice, tea]),
         ],
         child: MaterialApp(
           theme: AppTheme.lightTheme,
@@ -83,6 +84,28 @@ void main() {
     await tester.enterText(find.byType(TextField).first, '600123');
     await tester.pumpAndSettle();
     expect(find.text('Tea'), findsWidgets);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('category chips skip blank names, like the catalog and form',
+      (tester) async {
+    final blank = Product(
+      id: 'odd',
+      name: 'Odd',
+      price: 1,
+      stock: 1,
+      looseStock: 1,
+      category: '   ',
+      createdAt: DateTime(2020),
+    );
+    await pumpSales(tester, products: [rice, tea, blank]);
+    final labels = [
+      for (final chip in tester.widgetList<ChoiceChip>(find.byType(ChoiceChip)))
+        ((chip.label as Text).data),
+    ];
+    expect(labels.first, 'All');
+    expect(labels, containsAll(['Drinks', 'Food']));
+    expect(labels.where((l) => l == null || l.trim().isEmpty), isEmpty);
     expect(tester.takeException(), isNull);
   });
 }
