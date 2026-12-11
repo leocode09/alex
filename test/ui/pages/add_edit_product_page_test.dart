@@ -18,12 +18,20 @@ import 'package:shared_preferences/shared_preferences.dart';
 /// outlive the test. The repository's own save path (bucket refit,
 /// keepStock) is covered by product_buckets_test.dart.
 class _RecordingProductRepository extends ProductRepository {
-  _RecordingProductRepository({this.fail = false});
+  _RecordingProductRepository({this.fail = false, this.loadAs});
 
   /// Saves fail, as when storage is full.
   final bool fail;
+
+  /// When set, the form loads this instead of the stored product (for data
+  /// the store itself would already have repaired).
+  final Product? loadAs;
   Product? saved;
   bool? keptStock;
+
+  @override
+  Future<Product?> getProductById(String id) async =>
+      loadAs ?? await super.getProductById(id);
 
   @override
   Future<int> updateProduct(Product product, {bool keepStock = false}) async {
@@ -125,6 +133,37 @@ Future<void> _save(WidgetTester tester) async {
   await tester.pumpAndSettle();
 }
 
+int _buckets(Product p) =>
+    p.looseStock +
+    p.packages.fold<int>(0, (s, k) => s + k.packageCount * k.unitsPerPackage);
+
+String _stockField(WidgetTester tester) => tester
+    .widget<TextFormField>(
+        find.widgetWithText(TextFormField, 'Total units in stock'))
+    .controller!
+    .text;
+
+/// Soap with a 6-pack and a 12-pack.
+Product _packed({
+  required int stock,
+  required int sixes,
+  required int twelves,
+  required int loose,
+}) =>
+    _soap.copyWith(
+      stock: stock,
+      looseStock: loose,
+      packages: [
+        ProductPackage(
+            id: 'six', name: 'Six', unitsPerPackage: 6, packageCount: sixes),
+        ProductPackage(
+            id: 'twelve',
+            name: 'Twelve',
+            unitsPerPackage: 12,
+            packageCount: twelves),
+      ],
+    );
+
 void main() {
   setUp(() {
     SharedPreferences.setMockInitialValues(<String, Object>{});
@@ -152,6 +191,85 @@ void main() {
     expect(saved.createdAt, DateTime(2025, 3, 4));
     expect(saved.category, 'Household');
     expect(saved.stock, 30);
+  });
+
+  testWidgets(
+      'package counts that do not add up (older app) never become stock '
+      'when a package is edited', (tester) async {
+    // The old form saved total ~/ units in every package: 24 units as four
+    // 6-packs plus two 12-packs (48) and no loose units.
+    final repo = _RecordingProductRepository(
+      loadAs: _packed(stock: 24, sixes: 4, twelves: 2, loose: 0),
+    );
+    await _openForm(tester, repo);
+    expect(_stockField(tester), '24');
+
+    // Edit only the 12-pack's price.
+    await tester.tap(find.text('Twelve').first);
+    await tester.pumpAndSettle();
+    await tester.enterText(
+        find.widgetWithText(TextField, 'Selling price (optional)'), '20');
+    await tester.tap(find.widgetWithText(ElevatedButton, 'Save'));
+    await tester.pumpAndSettle();
+    expect(_stockField(tester), '24');
+
+    await _save(tester);
+    final saved = repo.saved!;
+    expect(repo.keptStock, isTrue);
+    expect(saved.stock, 24);
+    expect(_buckets(saved), 24);
+    expect(saved.packages.last.packagePrice, 20);
+  });
+
+  testWidgets('removing a package size keeps the stock as loose units',
+      (tester) async {
+    final repo = _RecordingProductRepository(
+      loadAs: _packed(stock: 30, sixes: 1, twelves: 2, loose: 0),
+    );
+    await _openForm(tester, repo);
+
+    final sixTile =
+        find.ancestor(of: find.text('Six'), matching: find.byType(InkWell));
+    await tester.tap(find.descendant(
+        of: sixTile.first, matching: find.byTooltip('Remove')));
+    await tester.pumpAndSettle();
+    expect(_stockField(tester), '30');
+
+    await _save(tester);
+    final saved = repo.saved!;
+    expect(repo.keptStock, isTrue);
+    expect(saved.packages.map((p) => p.id), ['twelve']);
+    expect(saved.looseStock, 6);
+    expect(_buckets(saved), 30);
+  });
+
+  testWidgets('a typed stock is kept when a counted package is added',
+      (tester) async {
+    final repo = _RecordingProductRepository();
+    await _openForm(tester, repo);
+
+    await tester.enterText(
+        find.widgetWithText(TextFormField, 'Total units in stock'), '40');
+    await tester.pump();
+    await tester.tap(find.text('Add package'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+        find.widgetWithText(TextField, 'Package name (e.g. 1/4 pack, Half pack)'),
+        'Crate');
+    await tester.enterText(
+        find.widgetWithText(TextField, 'Units per package'), '12');
+    await tester.enterText(
+        find.widgetWithText(TextField, 'Number of packages (optional)'), '2');
+    await tester.tap(find.widgetWithText(ElevatedButton, 'Add'));
+    await tester.pumpAndSettle();
+
+    // The 40 typed units stay loose; the two crates count on top.
+    expect(_stockField(tester), '64');
+    await _save(tester);
+    final saved = repo.saved!;
+    expect(saved.stock, 64);
+    expect(saved.looseStock, 40);
+    expect(_buckets(saved), 64);
   });
 
   testWidgets('a failed save shows an error and keeps the form open',

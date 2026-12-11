@@ -25,9 +25,11 @@ class ProductRepository {
   static const Uuid _uuid = Uuid();
 
   // Static: repositories are instantiated in many places.
+  // Read through [withConsistentBuckets]: older app versions stored package
+  // counts that add up to more (or less) than the stock.
   static final JsonBlobStore<Product> _store = JsonBlobStore.records<Product>(
     key: 'products',
-    fromMap: Product.fromMap,
+    fromMap: (map) => withConsistentBuckets(Product.fromMap(map)),
     toMap: (p) => p.toMap(),
     compare: (a, b) => compareNames(a.name, b.name),
   );
@@ -96,12 +98,12 @@ class ProductRepository {
         }
         // Stock converges through inventory movements (StockReconciler), not
         // through product records: a product this phone already has keeps its
-        // own stock, with the winner's package buckets refitted to it.
+        // own stock, with the winner's package buckets refitted to it. Buckets
+        // that do not add up to the stock (written by an older app version)
+        // are refitted too, so the product form never turns them into stock.
         final merged = [
           for (final p in outcome.merged)
-            localStock.containsKey(p.id) && localStock[p.id] != p.stock
-                ? withStock(p, localStock[p.id]!)
-                : p,
+            _fitted(p, localStock[p.id] ?? p.stock),
         ];
         final applied = outcome.applied.map((p) => p.id).toList();
         if (!await _saveProducts(merged)) {
@@ -172,6 +174,22 @@ class ProductRepository {
       looseStock: target - inPackages,
       packages: packages,
     );
+  }
+
+  /// [product] unchanged when its buckets add up to its stock, otherwise
+  /// refitted to it ([withStock]). The app before the 2026-12 rework saved
+  /// `total ~/ unitsPerPackage` in every package and no loose units, so a
+  /// 6-pack and a 12-pack holding 24 units claimed 48; older phones still
+  /// send such records. Negative stock (never written now) is left alone.
+  static Product withConsistentBuckets(Product product) =>
+      _fitted(product, product.stock);
+
+  static Product _fitted(Product product, int stock) {
+    if (stock == product.stock &&
+        (stock < 0 || totalBaseUnitsStock(product) == stock)) {
+      return product;
+    }
+    return withStock(product, stock);
   }
 
   /// Every product, sorted by name. Throws [BlobReadException] when the
@@ -627,6 +645,11 @@ class ProductRepository {
   // Replace all products (for sync)
   Future<bool> replaceAllProducts(List<Product> products) =>
       _locked(() => _saveProducts(products));
+
+  /// Tests: forgets the in-memory catalog so the next read loads storage
+  /// (an app restart).
+  @visibleForTesting
+  static void debugResetCache() => _store.resetCache();
 
   /// Drops the whole catalog (tombstones are kept).
   Future<void> clearLocal() => _locked(() => _store.clear());

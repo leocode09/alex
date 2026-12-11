@@ -68,12 +68,16 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
     _loadData();
   }
 
-  void _onStockChanged(String _) {
-    if (_hasPackages) {
-      setState(() {
+  void _onStockChanged(String text) {
+    setState(() {
+      if (_hasPackages) {
         _autoDistribute();
-      });
-    }
+      } else {
+        // Without packages every unit is loose, so a package added next
+        // counts on top of what was typed.
+        _computedLoose = int.tryParse(text.trim()) ?? 0;
+      }
+    });
   }
 
   void _onPriceFieldChanged(String _) {
@@ -120,6 +124,10 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
         _supplierController.text = product.supplier ?? '';
         _packages = List.from(product.packages);
         _computedLoose = product.looseStock;
+        // Counts that do not add up to the stock (saved by an older app
+        // version) are refitted first, so editing a package can never turn
+        // them into extra stock.
+        if (totalBaseUnitsStock(product) != product.stock) _autoDistribute();
       });
     }
   }
@@ -706,16 +714,13 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
                   icon: Icon(Icons.delete_outline, color: cs.onSurfaceVariant),
                   tooltip: 'Remove',
                   onPressed: () {
-                    final hadManualCounts = _packages.any(
-                      (pkg) => pkg.packageCount > 0 && pkg.id != package.id,
-                    );
+                    // Removing a package size keeps the stock: its packages
+                    // become loose units.
                     setState(() {
                       _packages.removeWhere((x) => x.id == package.id);
-                      if (hadManualCounts) {
-                        _recomputeTotalFromPackages();
-                      } else {
-                        _autoDistribute();
-                      }
+                      _computedLoose +=
+                          package.packageCount * package.unitsPerPackage;
+                      _recomputeTotalFromPackages();
                     });
                   },
                 ),
@@ -1115,7 +1120,11 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
                 } else {
                   _packages.add(pkg);
                 }
-                if (hasManualCount) {
+                // A typed count (0 included) changes the total by the
+                // difference against the old count; loose units stay. With
+                // the count left empty the total stays and the buckets are
+                // refitted to it.
+                if (pkgCount != null) {
                   _recomputeTotalFromPackages();
                 } else {
                   _autoDistribute();
