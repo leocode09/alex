@@ -3,7 +3,6 @@ import '../models/customer.dart';
 import '../models/sale.dart';
 import '../models/sync_data.dart';
 import '../repositories/sale_repository.dart';
-import '../utils/date_ranges.dart';
 import 'customer_provider.dart';
 import 'sync_events_provider.dart';
 
@@ -16,105 +15,12 @@ final saleRepositoryProvider = Provider<SaleRepository>((ref) {
 final editingReceiptProvider = StateProvider<Sale?>((ref) => null);
 
 // All sales provider — the single source of truth for the sale ledger.
-// The metric providers below derive from this shared list. The repository
+// Report figures derive from it (see ReportMetrics). The repository
 // keeps the decoded ledger in memory, so a reload is a cheap copy.
 final salesProvider = FutureProvider<List<Sale>>((ref) async {
   ref.watch(syncChangesProvider(SyncCollections.sales));
   final repository = ref.watch(saleRepositoryProvider);
   return repository.getAllSales();
-});
-
-List<Sale> _salesIn(List<Sale> sales, DayRange range) =>
-    sales.where((s) => range.contains(s.createdAt)).toList();
-
-double _revenue(Iterable<Sale> sales) =>
-    sales.fold<double>(0.0, (sum, s) => sum + s.total);
-
-// Today's sales provider
-final todaysSalesProvider = FutureProvider<List<Sale>>((ref) async {
-  final sales = await ref.watch(salesProvider.future);
-  return _salesIn(sales, DayRange.today());
-});
-
-// Today's sales count provider
-final todaysSalesCountProvider = FutureProvider<int>((ref) async {
-  final sales = await ref.watch(todaysSalesProvider.future);
-  return sales.length;
-});
-
-// Today's revenue provider
-final todaysRevenueProvider = FutureProvider<double>((ref) async {
-  final sales = await ref.watch(todaysSalesProvider.future);
-  return _revenue(sales);
-});
-
-// Top selling products provider (product name -> base units sold, top 10)
-final topSellingProductsProvider =
-    FutureProvider<Map<String, int>>((ref) async {
-  final sales = await ref.watch(salesProvider.future);
-  final Map<String, int> productCounts = {};
-  for (final sale in sales) {
-    for (final item in sale.items) {
-      productCounts[item.productName] =
-          (productCounts[item.productName] ?? 0) + item.baseUnitsSold;
-    }
-  }
-  final sortedEntries = productCounts.entries.toList()
-    ..sort((a, b) => b.value.compareTo(a.value));
-  return Map.fromEntries(sortedEntries.take(10));
-});
-
-// Revenue per product name across every sale (drives the dashboard's
-// top-products list). Computed once per sales-list change instead of in
-// the widget's build().
-final productRevenueByNameProvider =
-    FutureProvider<Map<String, double>>((ref) async {
-  final sales = await ref.watch(salesProvider.future);
-  final Map<String, double> revenues = {};
-  for (final sale in sales) {
-    for (final item in sale.items) {
-      revenues[item.productName] =
-          (revenues[item.productName] ?? 0) + (item.price * item.quantity);
-    }
-  }
-  return revenues;
-});
-
-// Weekly sales provider (last 7 days including today)
-final weeklySalesProvider = FutureProvider<List<Sale>>((ref) async {
-  final sales = await ref.watch(salesProvider.future);
-  return _salesIn(sales, DayRange.lastDays(7));
-});
-
-// Weekly revenue provider
-final weeklyRevenueProvider = FutureProvider<double>((ref) async {
-  final sales = await ref.watch(weeklySalesProvider.future);
-  return _revenue(sales);
-});
-
-// Yesterday's sales provider
-final yesterdaysSalesProvider = FutureProvider<List<Sale>>((ref) async {
-  final sales = await ref.watch(salesProvider.future);
-  return _salesIn(sales, DayRange.yesterday());
-});
-
-// Yesterday's revenue provider
-final yesterdaysRevenueProvider = FutureProvider<double>((ref) async {
-  final sales = await ref.watch(yesterdaysSalesProvider.future);
-  return _revenue(sales);
-});
-
-// Yesterday's sales count provider
-final yesterdaysSalesCountProvider = FutureProvider<int>((ref) async {
-  final sales = await ref.watch(yesterdaysSalesProvider.future);
-  return sales.length;
-});
-
-// Last week revenue provider: the 7 days before the last 7 (days 13..7
-// before today, both included).
-final lastWeekRevenueProvider = FutureProvider<double>((ref) async {
-  final sales = await ref.watch(salesProvider.future);
-  return _revenue(_salesIn(sales, DayRange.lastDays(7).previous()));
 });
 
 /// Aggregate snapshot for the customer management dashboard. One per
@@ -216,21 +122,4 @@ final totalCreditOutstandingProvider = FutureProvider<double>((ref) async {
 final totalBonusEarnedProvider = FutureProvider<double>((ref) async {
   final customers = await ref.watch(customersProvider.future);
   return customers.fold<double>(0.0, (sum, c) => sum + c.totalBonusEarned);
-});
-
-// Today's profit provider (sum of item-level profits from stored costPrice)
-final todaysProfitProvider = FutureProvider<double?>((ref) async {
-  final sales = await ref.watch(todaysSalesProvider.future);
-  double total = 0;
-  bool hasCost = false;
-  for (final sale in sales) {
-    for (final item in sale.items) {
-      final p = item.profit;
-      if (p != null) {
-        total += p;
-        hasCost = true;
-      }
-    }
-  }
-  return hasCost ? total : null;
 });

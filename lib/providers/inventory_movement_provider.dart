@@ -21,8 +21,9 @@ final inventoryMovementsProvider =
 List<InventoryMovement> _take(Iterable<InventoryMovement> movements, int limit) =>
     movements.take(limit).toList();
 
+/// The newest 50 movements of one product (dropped when no page shows it).
 final productInventoryMovementsProvider =
-    FutureProvider.family<List<InventoryMovement>, String>(
+    FutureProvider.autoDispose.family<List<InventoryMovement>, String>(
         (ref, productId) async {
   final movements = await ref.watch(inventoryMovementsProvider.future);
   return _take(movements.where((m) => m.productId == productId), 50);
@@ -39,13 +40,6 @@ final inventoryVariancesProvider =
     FutureProvider<List<InventoryMovement>>((ref) async {
   final variances = await ref.watch(_allVariancesProvider.future);
   return _take(variances, 200);
-});
-
-final productInventoryVariancesProvider =
-    FutureProvider.family<List<InventoryMovement>, String>(
-        (ref, productId) async {
-  final variances = await ref.watch(_allVariancesProvider.future);
-  return _take(variances.where((m) => m.productId == productId), 100);
 });
 
 final inventoryVarianceStatsProvider =

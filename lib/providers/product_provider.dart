@@ -1,10 +1,11 @@
-import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../models/inventory_movement.dart';
 import '../models/product.dart';
+import '../models/sale.dart';
 import '../repositories/product_repository.dart';
 import '../services/data_sync_triggers.dart';
 import 'inventory_movement_provider.dart';
+import 'sale_provider.dart';
 import '../models/sync_data.dart';
 import 'sync_events_provider.dart';
 
@@ -32,82 +33,17 @@ final productProvider =
   return null;
 });
 
-// Products by category provider
-final productsByCategoryProvider =
-    FutureProvider.family<List<Product>, String>((ref, category) async {
-  final products = await ref.watch(productsProvider.future);
-  return products.where((p) => p.category == category).toList();
-});
-
-// Mirrors ProductRepository.searchProducts semantics: name or barcode
-// contains the query, case-insensitive.
-List<Product> _searchProducts(List<Product> products, String query) {
-  final lowerQuery = query.toLowerCase();
-  return products.where((p) {
-    final nameMatch = p.name.toLowerCase().contains(lowerQuery);
-    final barcodeMatch = p.barcode?.toLowerCase().contains(lowerQuery) ?? false;
-    return nameMatch || barcodeMatch;
-  }).toList();
-}
-
-// Search products provider
-final searchProductsProvider =
-    FutureProvider.family<List<Product>, String>((ref, query) async {
-  final products = await ref.watch(productsProvider.future);
-  if (query.isEmpty) {
-    return products;
-  }
-  return _searchProducts(products, query);
-});
-
-// Low stock products provider (threshold mirrors the repository call: <= 20,
-// sorted ascending by stock)
-final lowStockProductsProvider = FutureProvider<List<Product>>((ref) async {
-  final products = await ref.watch(productsProvider.future);
-  final lowStock = products.where((p) => StockLevels.needsReorder(p.stock)).toList()
-    ..sort((a, b) => a.stock.compareTo(b.stock));
-  return lowStock;
-});
-
-// Categories provider
+// Category names that appear on products (legacy values and categories
+// typed before the Categories page existed).
 final categoriesProvider = FutureProvider<List<String>>((ref) async {
   final products = await ref.watch(productsProvider.future);
   final categories = products
-      .where((p) => p.category != null)
+      .where((p) => p.category != null && p.category!.isNotEmpty)
       .map((p) => p.category!)
       .toSet()
       .toList()
     ..sort();
   return categories;
-});
-
-// Total products count provider
-final totalProductsCountProvider = FutureProvider<int>((ref) async {
-  final products = await ref.watch(productsProvider.future);
-  return products.length;
-});
-
-// Total inventory value provider
-final totalInventoryValueProvider = FutureProvider<double>((ref) async {
-  final products = await ref.watch(productsProvider.future);
-  double total = 0;
-  for (final product in products) {
-    total += product.price * product.stock;
-  }
-  return total;
-});
-
-// Products count by category provider
-final productsCountByCategoryProvider =
-    FutureProvider<Map<String, int>>((ref) async {
-  final products = await ref.watch(productsProvider.future);
-  final Map<String, int> counts = {};
-  for (final product in products) {
-    if (product.category != null) {
-      counts[product.category!] = (counts[product.category!] ?? 0) + 1;
-    }
-  }
-  return counts;
 });
 
 // Selected category state provider
@@ -116,26 +52,50 @@ final selectedCategoryProvider = StateProvider<String?>((ref) => null);
 // Search query state provider
 final searchQueryProvider = StateProvider<String>((ref) => '');
 
-// Filtered products provider (combines search and category filter)
+// Filtered products provider (combines search and category filter). Search
+// uses the shared [productMatchesQuery]: name, barcode, SKU or category.
 final filteredProductsProvider = FutureProvider<List<Product>>((ref) async {
   final selectedCategory = ref.watch(selectedCategoryProvider);
   final searchQuery = ref.watch(searchQueryProvider);
   final products = await ref.watch(productsProvider.future);
-
-  if (searchQuery.isNotEmpty) {
-    final searchResults = _searchProducts(products, searchQuery);
-    if (selectedCategory == null || selectedCategory.isEmpty) {
-      return searchResults;
-    }
-    return searchResults.where((p) => p.category == selectedCategory).toList();
-  }
-
-  if (selectedCategory != null && selectedCategory.isNotEmpty) {
-    return products.where((p) => p.category == selectedCategory).toList();
-  }
-
-  return products;
+  final hasCategory = selectedCategory != null && selectedCategory.isNotEmpty;
+  if (searchQuery.trim().isEmpty && !hasCategory) return products;
+  return products
+      .where((p) =>
+          (!hasCategory || p.category == selectedCategory) &&
+          productMatchesQuery(p, searchQuery))
+      .toList();
 });
+
+/// One line of a sale that sold a given product.
+class ProductSaleLine {
+  final Sale sale;
+  final SaleItem item;
+
+  const ProductSaleLine({required this.sale, required this.item});
+}
+
+/// Every sale line of a product, newest first. Computed once per sales-list
+/// change (not in build), and dropped when the details page closes.
+final productSaleLinesProvider = FutureProvider.autoDispose
+    .family<List<ProductSaleLine>, String>((ref, productId) async {
+  final sales = await ref.watch(salesProvider.future);
+  return productSaleLines(sales, productId);
+});
+
+/// Pure helper behind [productSaleLinesProvider].
+List<ProductSaleLine> productSaleLines(List<Sale> sales, String productId) {
+  final lines = <ProductSaleLine>[];
+  for (final sale in sales) {
+    for (final item in sale.items) {
+      if (item.productId == productId) {
+        lines.add(ProductSaleLine(sale: sale, item: item));
+      }
+    }
+  }
+  lines.sort((a, b) => b.sale.createdAt.compareTo(a.sale.createdAt));
+  return lines;
+}
 
 // ---------------------------------------------------------------------------
 // Inventory page derived providers — keep the fold/sort work out of build().
@@ -192,19 +152,11 @@ class ProductNotifier extends StateNotifier<AsyncValue<void>> {
   ProductNotifier(this.repository, this.ref)
       : super(const AsyncValue.data(null));
 
+  /// Everything product-related derives from these two lists (and the
+  /// single-product view from the first), so refreshing them is enough.
   void _invalidateProductCaches({String? productId}) {
     ref.invalidate(productsProvider);
-    ref.invalidate(filteredProductsProvider);
-    ref.invalidate(totalProductsCountProvider);
-    ref.invalidate(totalInventoryValueProvider);
-    ref.invalidate(categoriesProvider);
-    ref.invalidate(productsCountByCategoryProvider);
-    ref.invalidate(lowStockProductsProvider);
     ref.invalidate(inventoryMovementsProvider);
-    ref.invalidate(inventoryVariancesProvider);
-    ref.invalidate(inventoryVarianceStatsProvider);
-    ref.invalidate(productInventoryMovementsProvider);
-    ref.invalidate(productInventoryVariancesProvider);
     if (productId != null) {
       ref.invalidate(productProvider(productId));
     }
