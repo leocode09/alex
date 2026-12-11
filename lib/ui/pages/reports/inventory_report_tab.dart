@@ -6,7 +6,6 @@ import '../../../models/inventory_movement.dart';
 import '../../../models/product.dart';
 import '../../../providers/inventory_movement_provider.dart';
 import '../../../providers/receipt_provider.dart';
-import '../../../services/report_query.dart';
 import '../../design_system/app_tokens.dart';
 import 'report_providers.dart';
 import 'report_widgets.dart';
