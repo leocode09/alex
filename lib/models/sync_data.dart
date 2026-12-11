@@ -293,6 +293,23 @@ class SyncCollections {
     customerCreditEntries,
   ];
 
+  /// Collections no page writes or reads any more (the old Employees and
+  /// Stores screens). Their records still import and relay over LAN, so
+  /// older phones keep working, but cloud sync neither listens to nor
+  /// uploads them: two Firestore listeners per device for nothing.
+  static const Set<String> lanOnly = <String>{employees, stores};
+
+  /// Collections cloud sync listens to and uploads: [all] minus [lanOnly].
+  static const List<String> cloud = <String>[
+    products,
+    categories,
+    customers,
+    expenses,
+    sales,
+    inventoryMovements,
+    customerCreditEntries,
+  ];
+
   /// Immutable ledgers: written once, never edited. Versioned by createdAt.
   static const Set<String> appendOnly = <String>{
     inventoryMovements,

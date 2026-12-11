@@ -178,7 +178,10 @@ void main() {
 
   group('SyncRecord / SyncDataBuilder', () {
     test('collection keys match the Firestore subcollections', () {
-      expect(SyncCollections.all, FirestorePaths.syncedEntityCollections);
+      expect(SyncCollections.cloud, FirestorePaths.syncedEntityCollections);
+      for (final legacy in SyncCollections.lanOnly) {
+        expect(SyncCollections.all, contains(legacy));
+      }
     });
 
     test('versions: updatedAt for mutable entities, createdAt for ledgers', () {

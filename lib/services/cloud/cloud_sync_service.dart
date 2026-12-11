@@ -291,9 +291,9 @@ class CloudSyncService extends ChangeNotifier {
     _pushFailures = 0;
     _awaitingServerSnapshot
       ..clear()
-      ..addAll(SyncCollections.all)
+      ..addAll(SyncCollections.cloud)
       ..add(_settingsTarget);
-    for (final collection in SyncCollections.all) {
+    for (final collection in SyncCollections.cloud) {
       unawaited(_attachCollection(collection, gen));
     }
     _attachSettings(gen);
