@@ -7,17 +7,20 @@ import 'package:alex/services/pin_service.dart';
 import 'package:alex/ui/pages/auth/pin_entry_page.dart';
 import 'package:alex/ui/pages/auth/pin_preferences_page.dart';
 import 'package:alex/ui/pages/auth/pin_setup_page.dart';
+import 'package:alex/ui/pages/auth/shop_pin_waiting_page.dart';
 import 'package:alex/ui/pages/categories/category_management_page.dart';
 import 'package:alex/ui/pages/customers/customers_page.dart';
 import 'package:alex/ui/pages/customers/customer_profile_page.dart';
 import 'package:alex/ui/pages/hardware/printer_page.dart';
 import 'package:alex/ui/pages/inventory/inventory_page.dart';
+import 'package:alex/ui/pages/onboarding/account_login_page.dart';
 import 'package:alex/ui/pages/products/product_catalog_page.dart';
 import 'package:alex/ui/pages/reports/reports_page.dart';
 import 'package:alex/ui/pages/security/time_lock_page.dart';
 import 'package:alex/ui/pages/settings/bonus_rule_page.dart';
 import 'package:alex/ui/pages/settings/help_center_page.dart';
 import 'package:alex/ui/pages/settings/settings_page.dart';
+import 'package:alex/ui/pages/team/team_management_page.dart';
 import 'package:alex/ui/themes/app_theme.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -43,6 +46,11 @@ void main() {
     'PIN setup': () => const PinSetupPage(),
     'PIN preferences': () => const PinPreferencesPage(),
     'Time tamper': () => const TimeLockPage(hasPin: true),
+    // Account pages: with no linked shop they render their local states
+    // and never attach Firestore listeners.
+    'Account login': () => const AccountLoginPage(),
+    'Shop PIN waiting': () => const ShopPinWaitingPage(),
+    'Team management': () => const TeamManagementPage(),
   };
 
   const owner = AccountState(

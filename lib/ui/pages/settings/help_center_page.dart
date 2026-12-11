@@ -72,7 +72,7 @@ const List<_Faq> _faqs = [
   ),
   _Faq(
     'How do I connect a receipt printer?',
-    'Open Settings → Printer, turn on Bluetooth and pair the printer. '
+    'Open Settings → Printer and receipt, turn on Bluetooth and pair the printer. '
         'Print a test receipt to check it, and turn on automatic printing '
         'if every sale should print.',
   ),
@@ -81,7 +81,6 @@ const List<_Faq> _faqs = [
 class HelpCenterPage extends StatelessWidget {
   const HelpCenterPage({super.key});
 
-  static const String _supportEmail = 'support@alex-pos.app';
   static const String _supportWebsite = AppShareConfig.downloadUrl;
 
   @override
@@ -112,7 +111,7 @@ class HelpCenterPage extends StatelessWidget {
                       Text(
                         'How can we help?',
                         style: theme.textTheme.titleMedium?.copyWith(
-                          fontWeight: FontWeight.w800,
+                          fontWeight: FontWeight.w700,
                         ),
                       ),
                       const SizedBox(height: 2),
@@ -154,21 +153,8 @@ class HelpCenterPage extends StatelessWidget {
             padding: EdgeInsets.zero,
             child: Column(
               children: [
-                _ContactTile(
-                  icon: Icons.mail_outline_rounded,
-                  title: 'Email support',
-                  subtitle: _supportEmail,
-                  onTap: () => _copyAndNotify(
-                    context,
-                    _supportEmail,
-                    'Support email copied',
-                  ),
-                ),
-                Divider(
-                  height: 1,
-                  thickness: AppTokens.border,
-                  color: extras.border,
-                ),
+                // No support email row: there is no confirmed support
+                // mailbox, so contact goes through the share sheet.
                 _ContactTile(
                   icon: Icons.public_rounded,
                   title: 'Website',
