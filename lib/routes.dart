@@ -82,14 +82,12 @@ final _shellNavigatorKey = GlobalKey<NavigatorState>();
 
 GoRoute _animatedRoute({
   required String path,
-  String? name,
   GoRouterRedirect? redirect,
   Widget Function(BuildContext context, GoRouterState state)? builder,
   List<RouteBase> routes = const <RouteBase>[],
 }) {
   return GoRoute(
     path: path,
-    name: name,
     redirect: redirect,
     routes: routes,
     pageBuilder: builder == null
@@ -157,7 +155,6 @@ final routerProvider = Provider<GoRouter>((ref) {
       // Neutral boot screen while account / PIN state is restored.
       _animatedRoute(
         path: '/splash',
-        name: 'splash',
         builder: (context, state) => const SplashPage(),
       ),
 
@@ -165,7 +162,6 @@ final routerProvider = Provider<GoRouter>((ref) {
       // otherwise "fix the clock and continue".
       _animatedRoute(
         path: '/time-lock',
-        name: 'time-lock',
         builder: (context, state) => ValueListenableBuilder<PinState>(
           valueListenable: PinService().state,
           builder: (context, pin, _) => TimeLockPage(hasPin: pin.isPinSet),
@@ -175,57 +171,48 @@ final routerProvider = Provider<GoRouter>((ref) {
       // License lock (admin remotely disabled / expired / blocked).
       _animatedRoute(
         path: '/license-locked',
-        name: 'license-locked',
         builder: (context, state) => const LicenseLockedPage(),
       ),
 
       // Account login / register (phone + password identity).
       _animatedRoute(
         path: '/account-login',
-        name: 'account-login',
         builder: (context, state) => const AccountLoginPage(),
       ),
       _animatedRoute(
         path: '/account-register',
-        name: 'account-register',
         builder: (context, state) => const AccountRegisterPage(),
       ),
 
       // Business approval workflow (account onboarding).
       _animatedRoute(
         path: '/onboarding',
-        name: 'onboarding',
         builder: (context, state) => const OnboardingPage(),
         routes: [
           _animatedRoute(
             path: 'create-business',
-            name: 'onboarding-create-business',
             builder: (context, state) => const CreateBusinessPage(),
           ),
           _animatedRoute(
             path: 'join-business',
-            name: 'onboarding-join-business',
             builder: (context, state) => const JoinBusinessPage(),
           ),
         ],
       ),
       _animatedRoute(
         path: '/pending-approval',
-        name: 'pending-approval',
         builder: (context, state) => const PendingApprovalPage(),
       ),
 
       // Admin login (hidden entry from settings long-press).
       _animatedRoute(
         path: '/admin-login',
-        name: 'admin-login',
         builder: (context, state) => const AdminLoginPage(),
       ),
 
       // Admin shell (Shops + Devices tabs) + detail pages.
       _animatedRoute(
         path: '/admin/shops',
-        name: 'admin-shops',
         builder: (context, state) => AdminShellPage(
           section: AdminShellSection.shops,
           filter: state.uri.queryParameters['filter'],
@@ -233,7 +220,6 @@ final routerProvider = Provider<GoRouter>((ref) {
       ),
       _animatedRoute(
         path: '/admin/shops/:id',
-        name: 'admin-shop-detail',
         builder: (context, state) {
           final id = state.pathParameters['id']!;
           return AdminShopDetailPage(shopId: id);
@@ -241,7 +227,6 @@ final routerProvider = Provider<GoRouter>((ref) {
       ),
       _animatedRoute(
         path: '/admin/devices',
-        name: 'admin-devices',
         builder: (context, state) => AdminShellPage(
           section: AdminShellSection.devices,
           filter: state.uri.queryParameters['filter'],
@@ -249,7 +234,6 @@ final routerProvider = Provider<GoRouter>((ref) {
       ),
       _animatedRoute(
         path: '/admin/devices/:id',
-        name: 'admin-device-detail',
         builder: (context, state) {
           final id = state.pathParameters['id']!;
           return AdminDeviceDetailPage(installId: id);
@@ -259,7 +243,6 @@ final routerProvider = Provider<GoRouter>((ref) {
       // PIN Setup (first time)
       _animatedRoute(
         path: '/pin-setup',
-        name: 'pin-setup',
         builder: (context, state) => PinSetupPage(
           isChangingPin: state.uri.queryParameters['mode'] == 'change',
         ),
@@ -267,21 +250,18 @@ final routerProvider = Provider<GoRouter>((ref) {
 
       _animatedRoute(
         path: '/shop-pin-waiting',
-        name: 'shop-pin-waiting',
         builder: (context, state) => const ShopPinWaitingPage(),
       ),
 
       // PIN Preferences
       _animatedRoute(
         path: '/pin-preferences',
-        name: 'pin-preferences',
         builder: (context, state) => const PinPreferencesPage(),
       ),
 
       // PIN Entry
       _animatedRoute(
         path: '/pin-entry',
-        name: 'pin-entry',
         builder: (context, state) => PinEntryPage(
           title: 'Welcome Back',
           subtitle: 'Enter your PIN to continue',
@@ -318,19 +298,16 @@ final routerProvider = Provider<GoRouter>((ref) {
           // Sales
           _animatedRoute(
             path: '/sales',
-            name: 'sales',
             builder: (context, state) => const SalesPage(),
           ),
 
           // Products
           _animatedRoute(
             path: '/products',
-            name: 'products',
             builder: (context, state) => const ProductCatalogPage(),
             routes: [
               _animatedRoute(
                 path: 'add',
-                name: 'add-product',
                 builder: (context, state) {
                   final initialName = state.uri.queryParameters['name'];
                   return AddEditProductPage(initialName: initialName);
@@ -338,7 +315,6 @@ final routerProvider = Provider<GoRouter>((ref) {
               ),
               _animatedRoute(
                 path: ':id',
-                name: 'product-details',
                 builder: (context, state) {
                   final id = state.pathParameters['id']!;
                   return ProductDetailsPage(productId: id);
@@ -346,7 +322,6 @@ final routerProvider = Provider<GoRouter>((ref) {
               ),
               _animatedRoute(
                 path: 'edit/:id',
-                name: 'edit-product',
                 builder: (context, state) {
                   final id = state.pathParameters['id']!;
                   return AddEditProductPage(productId: id);
@@ -358,19 +333,16 @@ final routerProvider = Provider<GoRouter>((ref) {
           // Reports
           _animatedRoute(
             path: '/reports',
-            name: 'reports',
             builder: (context, state) => const ReportsPage(),
           ),
 
           // Settings & More
           _animatedRoute(
             path: '/settings',
-            name: 'settings',
             builder: (context, state) => const SettingsPage(),
             routes: [
               _animatedRoute(
                 path: 'bonus-rule',
-                name: 'settings-bonus-rule',
                 builder: (context, state) => const BonusRulePage(),
               ),
             ],
@@ -380,47 +352,40 @@ final routerProvider = Provider<GoRouter>((ref) {
           // approved staff requests for the current business).
           _animatedRoute(
             path: '/team',
-            name: 'team',
             builder: (context, state) => const TeamManagementPage(),
           ),
 
           // LAN Manager
           _animatedRoute(
             path: '/lan',
-            name: 'lan',
             builder: (context, state) => const LanManagerPage(),
           ),
 
           // Cloud sync (Firestore backup + live two-way sync)
           _animatedRoute(
             path: '/cloud-sync',
-            name: 'cloud-sync',
             builder: (context, state) => const CloudSyncPage(),
           ),
 
           // Inventory
           _animatedRoute(
             path: '/inventory',
-            name: 'inventory',
             builder: (context, state) => const InventoryPage(),
           ),
           _animatedRoute(
             path: '/inventory/stock-sheet',
-            name: 'stock-sheet',
             builder: (context, state) => const StockSheetPage(),
           ),
 
           // Categories Management
           _animatedRoute(
             path: '/categories',
-            name: 'categories',
             builder: (context, state) => const CategoryManagementPage(),
           ),
 
           // Customers
           _animatedRoute(
             path: '/customers',
-            name: 'customers',
             builder: (context, state) => const CustomersPage(),
             routes: [
               // Old address of the customer page; must stay before ':id'.
@@ -430,7 +395,6 @@ final routerProvider = Provider<GoRouter>((ref) {
               ),
               _animatedRoute(
                 path: ':id',
-                name: 'customer-profile',
                 builder: (context, state) {
                   final id = state.pathParameters['id']!;
                   return CustomerProfilePage(customerId: id);
@@ -441,26 +405,22 @@ final routerProvider = Provider<GoRouter>((ref) {
           // Hardware
           _animatedRoute(
             path: '/hardware',
-            name: 'hardware',
             builder: (context, state) => const PrinterPage(),
           ),
 
           // Share App (QR code to download on another device)
           _animatedRoute(
             path: '/share-app',
-            name: 'share-app',
             builder: (context, state) => const ShareAppPage(),
           ),
 
           // Help Center and About (under "More")
           _animatedRoute(
             path: '/help',
-            name: 'help',
             builder: (context, state) => const HelpCenterPage(),
           ),
           _animatedRoute(
             path: '/about',
-            name: 'about',
             builder: (context, state) => const AboutPage(),
           ),
         ],
