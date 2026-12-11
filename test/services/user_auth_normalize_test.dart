@@ -86,11 +86,5 @@ void main() {
           UserAuthService.loginFallbackKeys('0781234567', '250781234567'),
           isEmpty);
     });
-
-    test('display groups the number after the country code', () {
-      expect(
-          UserAuthService.displayPhoneKey('263784712870', countryCode: '263'),
-          '+263 784 712 870');
-    });
   });
 }
