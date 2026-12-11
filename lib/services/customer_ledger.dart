@@ -25,8 +25,31 @@ class CreditEntryIds {
   /// A deleted receipt's bonus taken back (bonus, negative).
   static String reversalBonus(String saleId) => 'reversal-bonus-$saleId';
 
-  static String edit(String saleId, int ms) => 'edit-$saleId-$ms';
+  /// Credit a receipt edit gave back (redeem, positive). Keyed by the
+  /// credit the receipt keeps: an edit can only lower the applied credit,
+  /// so each level is reached once, and two phones making the same edit
+  /// write the same line instead of returning the credit twice. (Older
+  /// builds of this version keyed it by time, `edit-<saleId>-<ms>`.)
+  static String edit(String saleId, double creditKept) =>
+      'edit-$saleId-c${cents(creditKept)}';
+
   static String editBonus(String saleId, int ms) => 'edit-bonus-$saleId-$ms';
+
+  /// Repaid money a receipt edit no longer needs, kept as store credit
+  /// (manual adjustment, positive): keyed by the paid amount before and the
+  /// new total, so repeating the same edit never credits twice.
+  static String repaidKeptOnEdit(
+          String saleId, double paidBefore, double newTotal) =>
+      'refund-$saleId-${cents(paidBefore)}-${cents(newTotal)}';
+
+  /// Repaid money of a deleted receipt, kept as store credit.
+  static String repaidKeptOnDelete(String saleId) => 'refund-$saleId';
+
+  /// Money paid beyond what was due, kept as store credit.
+  static String overpayment(String paymentId) => 'adj-overpay-$paymentId';
+
+  /// [amount] in hundredths, for ids (whatever the shop's decimals).
+  static int cents(double amount) => (amount * 100).round();
 
   static const String _reversalPrefix = 'reversal-';
   static const String _reversalBonusPrefix = 'reversal-bonus-';
@@ -100,6 +123,8 @@ class CustomerLedger {
     final legacyReversals = <CustomerCreditEntry>[];
     final redeemBySale = <String, double>{};
     final bonusBySale = <String, double>{};
+    final spentBySale = <String, double>{};
+    final returnedBySale = <String, double>{};
     for (final e in unique.values) {
       balance += e.amount;
       final saleId = e.saleId;
@@ -113,10 +138,28 @@ class CustomerLedger {
           redeemed -= e.amount;
           if (saleId != null) {
             redeemBySale[saleId] = (redeemBySale[saleId] ?? 0) + e.amount;
+            if (e.id == CreditEntryIds.redeem(saleId)) {
+              spentBySale[saleId] = -e.amount;
+            } else if (e.amount > 0) {
+              returnedBySale[saleId] = (returnedBySale[saleId] ?? 0) + e.amount;
+            }
           }
         case CustomerCreditEntryType.manualAdjustment:
           if (CreditEntryIds.isLegacyReversal(e)) legacyReversals.add(e);
       }
+    }
+    // A sale never gives back more credit than it took: two phones that
+    // each shrank or deleted the same receipt before syncing both wrote a
+    // return, so the returns beyond the `credit-<saleId>` line are ignored
+    // and every phone converges on the same balance.
+    for (final entry in returnedBySale.entries) {
+      final spent = spentBySale[entry.key];
+      if (spent == null) continue;
+      final excess = entry.value - (spent > 0 ? spent : 0);
+      if (excess <= _epsilon) continue;
+      balance -= excess;
+      redeemed += excess;
+      redeemBySale[entry.key] = (redeemBySale[entry.key] ?? 0) - excess;
     }
     for (final r in legacyReversals) {
       final saleId = r.saleId ?? r.id.substring('reversal-'.length);
@@ -280,6 +323,44 @@ class PaymentLedger {
       if (a.paidBefore < paid) paid = a.paidBefore;
     }
     return paid < 0 ? 0 : paid;
+  }
+
+  /// The part of [sale]'s paid amount that came in after checkout through
+  /// repayments: the paid amount (capped at the total) minus what was paid
+  /// at the till. Pay Later paid nothing at the till; a Cash sale paid at
+  /// most the cash handed over. This is the money a receipt edit or delete
+  /// keeps as store credit when the receipt no longer needs it (money paid
+  /// at the till is handed back there, as for any paid receipt).
+  static double repaidPart(Sale sale, Iterable<PaymentAllocation> allocations) {
+    var paid = sale.amountPaid > sale.total ? sale.total : sale.amountPaid;
+    if (paid < 0) paid = 0;
+    var upFront = sale.paymentMethod == kPaymentPayLater
+        ? 0.0
+        : upFrontPaid(sale, allocations);
+    final cash = sale.cashReceived;
+    if (sale.paymentMethod == kPaymentCash && cash != null && cash < upFront) {
+      upFront = cash < 0 ? 0 : cash;
+    }
+    final repaid = paid - upFront;
+    return repaid > _epsilon ? repaid : 0;
+  }
+
+  /// Repaid money ([repaidPart]) that a receipt edit from [before] to
+  /// [after] no longer needs: the drop in the paid amount, at most what was
+  /// repaid.
+  static double repaidFreedByEdit(
+    Sale before,
+    Sale after,
+    Iterable<PaymentAllocation> allocations,
+  ) {
+    var paidBefore =
+        before.amountPaid > before.total ? before.total : before.amountPaid;
+    if (paidBefore < 0) paidBefore = 0;
+    final dropped = paidBefore - after.amountPaid;
+    if (dropped <= _epsilon) return 0;
+    final repaid = repaidPart(before, allocations);
+    final freed = dropped < repaid ? dropped : repaid;
+    return freed > _epsilon ? freed : 0;
   }
 
   /// Money collected from payments recorded in `[start, end)`.

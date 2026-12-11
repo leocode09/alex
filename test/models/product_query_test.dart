@@ -62,6 +62,7 @@ void main() {
       expect(InventoryMovement.reasonLabel('restock'), 'Restock');
       expect(InventoryMovement.reasonLabel('stock_set'), 'Manual Stock Set');
       expect(InventoryMovement.reasonLabel('delivery'), 'Delivery');
+      expect(InventoryMovement.reasonLabel('sale_rollback'), 'Sale Not Saved');
       expect(InventoryMovement.reasonLabel('variance_count'), 'Cycle Count');
       expect(InventoryMovement.reasonLabel('variance_damage'),
           'Variance - Damage');

@@ -223,24 +223,41 @@ class BonusEngine {
   }
 
   /// Customer effects of a receipt edit ([oldSale] -> [newSale], already
-  /// saved): credit the smaller receipt no longer uses goes back
-  /// (`edit-<saleId>-<ms>`, redeem, positive), lifetime spend follows the
-  /// new total, and the bonus is re-evaluated: a bonus this sale earned is
-  /// taken back (never below a zero balance) when the new total no longer
-  /// reaches the threshold, and a bonus is granted when it now does
-  /// (`edit-bonus-<saleId>-<ms>`). Returns the bonus change, or null when
-  /// the sale has no customer on this phone.
+  /// saved), written whether or not the customer record is on this phone
+  /// (like the credit spent at checkout):
+  ///
+  /// * credit the smaller receipt no longer uses goes back
+  ///   ([CreditEntryIds.edit], redeem, positive). The amount comes from the
+  ///   sale's own ledger lines (credit taken minus credit already given
+  ///   back), so a phone holding a stale copy never returns it twice;
+  /// * the bonus is re-evaluated only when the edit changed the sale's paid
+  ///   spend, and only by what the edit itself moved: the spend of the
+  ///   window the sale was booked in (its customer's sales from
+  ///   `windowDays` before it up to it), once with the old figures and once
+  ///   with the new. A crossed threshold grants a bonus, a lost one takes
+  ///   back (never more than this sale earned, never below a zero
+  ///   balance), as `edit-bonus-<saleId>-<ms>`. Today's window plays no
+  ///   part, so fixing a typo weeks later never touches a fairly earned
+  ///   bonus;
+  /// * lifetime spend follows the new total.
+  ///
+  /// Returns the bonus change, or null when the sale has no customer.
   Future<double?> adjustForEditedSale(Sale oldSale, Sale newSale) async {
     final customerId = newSale.customerId ?? oldSale.customerId;
     if (customerId == null) return null;
-    if (await _customerRepo.getCustomerById(customerId) == null) return null;
     final now = _clock();
     final ms = now.millisecondsSinceEpoch;
+    final entries = await _creditRepo.entriesForCustomer(customerId);
 
-    final returned = oldSale.creditApplied - newSale.creditApplied;
+    final returned = _creditStillToReturn(
+      entries,
+      newSale.id,
+      heldBefore: oldSale.creditApplied,
+      keep: newSale.creditApplied,
+    );
     if (returned > _epsilon) {
       await _insert(CustomerCreditEntry(
-        id: CreditEntryIds.edit(newSale.id, ms),
+        id: CreditEntryIds.edit(newSale.id, newSale.creditApplied),
         customerId: customerId,
         type: CustomerCreditEntryType.redeem,
         amount: returned,
@@ -251,22 +268,26 @@ class BonusEngine {
     }
 
     var bonusDelta = 0.0;
+    final oldSpend = CustomerLedger.paidSpend(oldSale);
+    final newSpend = CustomerLedger.paidSpend(newSale);
     final rule = await _ruleService.load();
-    if (_ruleActive(rule)) {
-      final entries = await _creditRepo.entriesForCustomer(customerId);
-      final windowStart = now.subtract(Duration(days: rule.windowDays));
-      final sales = [
-        for (final s in await _saleRepo.getSalesByCustomer(customerId))
-          if (s.id != newSale.id) s,
-        newSale,
-      ];
-      final satisfied =
-          (_windowSpend(sales, windowStart) / rule.thresholdAmount).floor();
-      final granted = _thresholdsGranted(entries, windowStart, rule);
-      final missing = satisfied - granted;
-      if (missing > 0) {
-        bonusDelta = missing * rule.bonusAmount;
-      } else if (missing < 0) {
+    if (_ruleActive(rule) && (newSpend - oldSpend).abs() > _epsilon) {
+      final windowEnd = newSale.createdAt;
+      final windowStart = windowEnd.subtract(Duration(days: rule.windowDays));
+      var others = 0.0;
+      for (final s in await _saleRepo.getSalesByCustomer(customerId)) {
+        if (s.id == newSale.id) continue;
+        if (s.createdAt.isBefore(windowStart) ||
+            s.createdAt.isAfter(windowEnd)) {
+          continue;
+        }
+        others += CustomerLedger.paidSpend(s);
+      }
+      final delta = ((others + newSpend) / rule.thresholdAmount).floor() -
+          ((others + oldSpend) / rule.thresholdAmount).floor();
+      if (delta > 0) {
+        bonusDelta = delta * rule.bonusAmount;
+      } else if (delta < 0) {
         var saleBonus = 0.0;
         for (final e in entries) {
           if (e.type == CustomerCreditEntryType.bonus &&
@@ -274,8 +295,9 @@ class BonusEngine {
             saleBonus += e.amount;
           }
         }
-        final balance = CustomerLedger.statsOf(entries).creditBalance;
-        var take = -missing * rule.bonusAmount;
+        final balance =
+            CustomerLedger.statsOf(entries).creditBalance + returned;
+        var take = -delta * rule.bonusAmount;
         if (take > saleBonus) take = saleBonus;
         if (take > balance) take = balance;
         if (take > _epsilon) bonusDelta = -take;
@@ -304,16 +326,18 @@ class BonusEngine {
     return bonusDelta;
   }
 
-  /// Undoes a deleted sale's effect on its customer: the store credit it
-  /// used goes back (`reversal-<saleId>`, which also makes a repeat a
-  /// no-op), every bonus it earned is taken back (`reversal-bonus-<saleId>`,
-  /// never below a zero balance), and the purchase count and lifetime spend
-  /// drop. Returns the customer as now shown, or null when the sale had no
-  /// customer on this phone.
+  /// Undoes a deleted sale's effect on its customer, whether or not the
+  /// customer record is on this phone: the store credit it still holds goes
+  /// back (`reversal-<saleId>`: the credit taken minus what edits already
+  /// gave back, from the sale's own ledger lines; the id also makes a
+  /// repeat a no-op), every bonus it earned is taken back
+  /// (`reversal-bonus-<saleId>`, never below a zero balance), and the
+  /// purchase count and lifetime spend drop. Returns the customer as now
+  /// shown, or null when the sale had no customer or the customer is not
+  /// on this phone.
   Future<Customer?> reverseForSale(Sale sale) async {
     final customerId = sale.customerId;
     if (customerId == null) return null;
-    if (await _customerRepo.getCustomerById(customerId) == null) return null;
     final entries = await _creditRepo.entriesForCustomer(customerId);
     final reversalId = CreditEntryIds.reversal(sale.id);
     if (entries.any((e) => e.id == reversalId)) {
@@ -334,7 +358,12 @@ class BonusEngine {
         bonus += e.amount;
       }
     }
-    final credit = sale.creditApplied;
+    final credit = _creditStillToReturn(
+      kept,
+      sale.id,
+      heldBefore: sale.creditApplied,
+      keep: 0,
+    );
     final balance = CustomerLedger.statsOf(kept).creditBalance + credit;
     var bonusTaken = bonus < balance ? bonus : balance;
     if (bonusTaken < 0) bonusTaken = 0;
@@ -413,7 +442,62 @@ class BonusEngine {
     return _refreshStored(customerId, now: now);
   }
 
+  /// Keeps [amount] of the customer's money as store credit under the
+  /// deterministic [entryId] (manual adjustment, positive): repaid money a
+  /// receipt edit or delete no longer needs, or a repayment's overpayment.
+  /// Written whether or not the customer record is on this phone; a repeat
+  /// under the same id replaces the line, so it never credits twice.
+  /// Throws [CustomerLedgerWriteException] when the line cannot be saved.
+  Future<void> keepAsCredit({
+    required String entryId,
+    required String customerId,
+    required double amount,
+    String? saleId,
+    String? reason,
+  }) async {
+    if (amount <= _epsilon) return;
+    final now = _clock();
+    await _insert(CustomerCreditEntry(
+      id: entryId,
+      customerId: customerId,
+      type: CustomerCreditEntryType.manualAdjustment,
+      amount: amount,
+      saleId: saleId,
+      reason: reason,
+      createdAt: now,
+    ));
+    await _refreshStored(customerId, now: now);
+  }
+
   // ======================= INTERNALS =======================
+
+  /// Credit sale [saleId] still holds beyond [keep], from its own ledger
+  /// lines: what `credit-<saleId>` took minus every return already written
+  /// for it (by any phone). Without a `credit-` line on this phone the
+  /// receipt's own figure [heldBefore] stands in for what it still holds.
+  static double _creditStillToReturn(
+    Iterable<CustomerCreditEntry> entries,
+    String saleId, {
+    required double heldBefore,
+    required double keep,
+  }) {
+    final spentId = CreditEntryIds.redeem(saleId);
+    double? spent;
+    var returned = 0.0;
+    for (final e in entries) {
+      if (e.type != CustomerCreditEntryType.redeem || e.saleId != saleId) {
+        continue;
+      }
+      if (e.id == spentId) {
+        spent = -e.amount;
+      } else if (e.amount > 0) {
+        returned += e.amount;
+      }
+    }
+    final held = spent == null ? heldBefore : spent - returned;
+    final back = held - keep;
+    return back > _epsilon ? back : 0;
+  }
 
   Future<void> _insert(CustomerCreditEntry entry) async {
     if (!await _creditRepo.insertEntry(entry)) {

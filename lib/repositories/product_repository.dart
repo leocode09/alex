@@ -49,6 +49,12 @@ class ProductRepository {
     return result;
   }
 
+  /// Runs [body] holding the catalog write lock, so several stock steps
+  /// (a stock change and its package-bucket refit) happen without any other
+  /// catalog writer, such as a sync import, running in between. The
+  /// repository's own writes called inside [body] re-enter the lock.
+  Future<T> runLocked<T>(Future<T> Function() body) => _locked(body);
+
   /// An unreadable catalog surfaces as a [StockOperationException] (which
   /// callers already report) and nothing is written.
   static Future<T> Function() _unreadableAsStockError<T>(

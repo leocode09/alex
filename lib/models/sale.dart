@@ -72,17 +72,37 @@ class Sale {
 
   static const Object _keep = Object();
 
+  /// Whether this sale was paid in full at the till (not through later
+  /// repayments): not Pay Later, no repayment recorded against it
+  /// ([repaid], from the payment log), and for Cash the cash handed over
+  /// covered the total (a part-cash checkout that was repaid later looks
+  /// paid in full but was not paid up front).
+  bool paidInFullAtCheckout({bool repaid = false}) {
+    if (!isPaidInFull || repaid || paymentMethod == kPaymentPayLater) {
+      return false;
+    }
+    final cash = cashReceived;
+    if (paymentMethod == kPaymentCash &&
+        cash != null &&
+        cash + 0.000001 < total) {
+      return false;
+    }
+    return true;
+  }
+
   /// This sale with its lines replaced (a receipt edit), keeping the money
   /// consistent: applied credit is capped at the new subtotal, the total
-  /// is subtotal minus credit, a sale that was paid in full stays paid in
-  /// full, and a partly paid sale keeps what was paid (capped at the new
-  /// total). Cash change follows the new total.
-  Sale withEditedItems(List<SaleItem> newItems) {
+  /// is subtotal minus credit, a sale paid in full at the till
+  /// ([paidInFullAtCheckout]) stays paid in full, and any other sale
+  /// (Pay Later, part-paid, or settled through repayments, [repaid]) keeps
+  /// what was paid, capped at the new total, so added items are booked as
+  /// due. Cash change follows the new total.
+  Sale withEditedItems(List<SaleItem> newItems, {bool repaid = false}) {
     final subtotal =
         newItems.fold<double>(0.0, (sum, item) => sum + item.subtotal);
     final credit = creditApplied > subtotal ? subtotal : creditApplied;
     final newTotal = subtotal - credit;
-    final wasPaidInFull = isPaidInFull && paymentMethod != kPaymentPayLater;
+    final wasPaidInFull = paidInFullAtCheckout(repaid: repaid);
     final paid = wasPaidInFull
         ? newTotal
         : (amountPaid < newTotal ? amountPaid : newTotal);

@@ -326,8 +326,11 @@ class _ReceiptsTabState extends ConsumerState<ReceiptsTab> {
                                     ],
                                   ),
                                 ),
+                                // Not on cloud-archive copies: this phone
+                                // has nothing due on them to settle.
                                 if (sale.amountDue > 0.000001 &&
-                                    sale.customerId != null)
+                                    sale.customerId != null &&
+                                    !cloudOnly)
                                   IconButton(
                                     visualDensity: VisualDensity.compact,
                                     tooltip: 'Receive payment',

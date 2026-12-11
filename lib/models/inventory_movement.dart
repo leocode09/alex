@@ -69,6 +69,8 @@ class InventoryMovement {
         return 'Receipt Edit';
       case 'sale_delete':
         return 'Receipt Deleted';
+      case 'sale_rollback':
+        return 'Sale Not Saved';
       case 'restock':
         return 'Restock';
       case 'bulk_restock':

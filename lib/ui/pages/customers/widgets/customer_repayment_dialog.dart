@@ -57,11 +57,22 @@ Future<void> showCustomerRepaymentDialog(
       ? allUnpaid
       : allUnpaid.where((s) => s.id == saleId).toList();
   final messenger = ScaffoldMessenger.maybeOf(context);
+  if (saleId != null && unpaid.isEmpty) {
+    // A cloud-archive copy, a receipt deleted here, or one paid off by
+    // another phone: a payment would find nothing to settle and land
+    // entirely as store credit while the receipt still shows due.
+    messenger?.showSnackBar(
+      const SnackBar(
+          content: Text('This receipt has nothing due on this phone.')),
+    );
+    return;
+  }
   final request = await showDialog<_Repayment>(
     context: context,
     builder: (_) => _RepaymentDialog(
       customer: customer,
-      due: defaultAmount,
+      // A single receipt shows what this phone has due on it.
+      due: saleId != null ? unpaid.single.amountDue : defaultAmount,
       unpaid: unpaid,
       singleReceipt: saleId != null,
     ),
@@ -88,7 +99,8 @@ Future<void> showCustomerRepaymentDialog(
   }
   final result = outcome.payment;
   messenger?.showSnackBar(
-    SnackBar(content: Text(_summary(result, outcome.credited))),
+    SnackBar(
+        content: Text(outcome.warning ?? _summary(result, outcome.credited))),
   );
   // Paper proof of the new paid / amount-due totals, without holding up
   // the confirmation.
@@ -156,7 +168,9 @@ class _RepaymentDialogState extends State<_RepaymentDialog> {
       setState(() => _error = 'Enter an amount greater than zero');
       return;
     }
-    Navigator.pop(context, _Repayment(v, _keepExtra));
+    // Credit is kept only when the box was shown (more than is due was
+    // typed) and is ticked.
+    Navigator.pop(context, _Repayment(v, v > widget.due && _keepExtra));
   }
 
   @override

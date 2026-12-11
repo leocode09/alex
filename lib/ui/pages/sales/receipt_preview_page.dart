@@ -385,73 +385,87 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
     final nameController = TextEditingController(text: item.productName);
 
     if (!context.mounted) return;
+    var saving = false;
     await showDialog<void>(
       context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('Edit Item'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: nameController,
-              decoration: const InputDecoration(labelText: 'Product Name'),
-            ),
-            const SizedBox(height: AppTokens.space3),
-            TextField(
-              controller: quantityController,
-              decoration: const InputDecoration(labelText: 'Quantity'),
-              keyboardType: TextInputType.number,
-            ),
-            const SizedBox(height: AppTokens.space3),
-            TextField(
-              controller: priceController,
-              decoration: InputDecoration(
-                labelText: 'Price',
-                prefixText: '${MoneyFormat.current.symbol} ',
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) => AlertDialog(
+          title: const Text('Edit Item'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: nameController,
+                decoration: const InputDecoration(labelText: 'Product Name'),
               ),
-              keyboardType:
-                  const TextInputType.numberWithOptions(decimal: true),
+              const SizedBox(height: AppTokens.space3),
+              TextField(
+                controller: quantityController,
+                decoration: const InputDecoration(labelText: 'Quantity'),
+                keyboardType: TextInputType.number,
+              ),
+              const SizedBox(height: AppTokens.space3),
+              TextField(
+                controller: priceController,
+                decoration: InputDecoration(
+                  labelText: 'Price',
+                  prefixText: '${MoneyFormat.current.symbol} ',
+                ),
+                keyboardType:
+                    const TextInputType.numberWithOptions(decimal: true),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              // Disabled while saving: a second tap would apply the stock
+              // change again.
+              onPressed: saving
+                  ? null
+                  : () async {
+                      final quantity = int.tryParse(quantityController.text) ??
+                          item.quantity;
+                      final price =
+                          double.tryParse(priceController.text) ?? item.price;
+                      if (quantity <= 0 || price <= 0) {
+                        ScaffoldMessenger.of(dialogContext).showSnackBar(
+                          const SnackBar(
+                              content: Text(
+                                  'Quantity and price must be greater than 0')),
+                        );
+                        return;
+                      }
+                      final name = nameController.text.trim().isEmpty
+                          ? item.productName
+                          : nameController.text.trim();
+                      final updatedItems = List<SaleItem>.from(_sale.items);
+                      updatedItems[index] = SaleItem(
+                        productId: item.productId,
+                        productName: name,
+                        quantity: quantity,
+                        price: price,
+                        packageId: item.packageId,
+                        packageName: item.packageName,
+                        unitsPerPackage: item.unitsPerPackage,
+                        costPrice: item.costPrice,
+                      );
+                      setDialogState(() => saving = true);
+                      final saved = await _updateSaleItems(updatedItems);
+                      if (!dialogContext.mounted) return;
+                      if (saved) {
+                        Navigator.pop(dialogContext);
+                      } else {
+                        setDialogState(() => saving = false);
+                      }
+                    },
+              child: const Text('Save'),
             ),
           ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () async {
-              final quantity =
-                  int.tryParse(quantityController.text) ?? item.quantity;
-              final price = double.tryParse(priceController.text) ?? item.price;
-              if (quantity <= 0 || price <= 0) {
-                ScaffoldMessenger.of(dialogContext).showSnackBar(
-                  const SnackBar(
-                      content:
-                          Text('Quantity and price must be greater than 0')),
-                );
-                return;
-              }
-              final name = nameController.text.trim().isEmpty
-                  ? item.productName
-                  : nameController.text.trim();
-              final updatedItems = List<SaleItem>.from(_sale.items);
-              updatedItems[index] = SaleItem(
-                productId: item.productId,
-                productName: name,
-                quantity: quantity,
-                price: price,
-                packageId: item.packageId,
-                packageName: item.packageName,
-                unitsPerPackage: item.unitsPerPackage,
-                costPrice: item.costPrice,
-              );
-              await _updateSaleItems(updatedItems);
-              if (dialogContext.mounted) Navigator.pop(dialogContext);
-            },
-            child: const Text('Save'),
-          ),
-        ],
       ),
     );
     quantityController.dispose();
@@ -469,12 +483,17 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
       );
       return;
     }
+    final remaining = List<SaleItem>.from(_sale.items)..removeAt(index);
+    final repaid = await _repaidCreditForEdit(remaining);
+    if (!context.mounted) return;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
         title: const Text('Remove Item'),
-        content:
-            Text('Remove ${_sale.items[index].productName} from this receipt?'),
+        content: Text(
+          'Remove ${_sale.items[index].productName} from this receipt?'
+          '${repaid > 0 ? ' ${_repaidCreditNotice(repaid)}' : ''}',
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(dialogContext, false),
@@ -490,7 +509,7 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
       ),
     );
     if (confirmed != true || !mounted) return;
-    await _updateSaleItems(List<SaleItem>.from(_sale.items)..removeAt(index));
+    await _updateSaleItems(remaining, repaidConfirmed: repaid);
   }
 
   Future<void> _showAddItemDialog(BuildContext context) async {
@@ -515,7 +534,8 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
                 ? pkg!.packageCostPrice! / pkg.unitsPerPackage
                 : product.costPrice,
           );
-          return _updateSaleItems(List<SaleItem>.from(_sale.items)..add(newItem));
+          return _updateSaleItems(
+              List<SaleItem>.from(_sale.items)..add(newItem));
         },
       ),
     );
@@ -526,10 +546,78 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
         saleRepository: ref.read(saleRepositoryProvider),
       );
 
+  /// Repaid money saving [items] would keep as store credit (zero when
+  /// it cannot be worked out: the save itself still decides).
+  Future<double> _repaidCreditForEdit(List<SaleItem> items) async {
+    if (_sale.customerId == null) return 0;
+    try {
+      return await _ledger().repaidCreditForEdit(_sale, items);
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  String _repaidCreditNotice(double amount) {
+    final who = _sale.customerNameSnapshot?.trim();
+    final customer = who == null || who.isEmpty ? 'the customer' : who;
+    return 'The ${formatMoney(amount)} already repaid that the receipt no '
+        'longer needs will be kept as store credit for $customer.';
+  }
+
+  /// Asks before an edit keeps repaid money as store credit. True to go
+  /// ahead.
+  Future<bool> _confirmRepaidCredit(double amount) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Keep as store credit'),
+        content: Text(_repaidCreditNotice(amount)),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+    return confirmed == true && mounted;
+  }
+
+  bool _itemsSaving = false;
+
   /// Saves new lines through the ledger service (stock, rollback, the
-  /// customer's credit and bonus, sync). True when saved.
-  Future<bool> _updateSaleItems(List<SaleItem> updatedItems) async {
-    if (_refuseReadOnly()) return false;
+  /// customer's credit and bonus, sync). When the smaller receipt frees
+  /// repaid money (kept as store credit), the cashier confirms first,
+  /// unless the figure was already shown ([repaidConfirmed]). One save at
+  /// a time: a second tap while saving is ignored. True when saved.
+  Future<bool> _updateSaleItems(
+    List<SaleItem> updatedItems, {
+    double? repaidConfirmed,
+  }) async {
+    if (_refuseReadOnly() || _itemsSaving) return false;
+    _itemsSaving = true;
+    try {
+      return await _saveItems(updatedItems, repaidConfirmed);
+    } finally {
+      _itemsSaving = false;
+    }
+  }
+
+  Future<bool> _saveItems(
+    List<SaleItem> updatedItems,
+    double? repaidConfirmed,
+  ) async {
+    final repaid = await _repaidCreditForEdit(updatedItems);
+    if (!mounted) return false;
+    if (repaid > 0.000001 &&
+        (repaidConfirmed == null || repaidConfirmed + 0.000001 < repaid) &&
+        !await _confirmRepaidCredit(repaid)) {
+      return false;
+    }
     final SaleWriteResult result;
     try {
       result = await _ledger().updateSaleItems(_sale, updatedItems);
@@ -549,9 +637,13 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
 
     if (mounted) {
       setState(() => _sale = result.sale);
+      final kept = result.repaidKeptAsCredit;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(result.customerWarning ?? 'Items updated successfully'),
+          content: Text(result.customerWarning ??
+              (kept > 0
+                  ? 'Items updated. ${formatMoney(kept)} kept as store credit.'
+                  : 'Items updated successfully')),
         ),
       );
     }
@@ -591,6 +683,15 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
     if (!allowed || !context.mounted) return;
 
     final hasCustomer = _sale.customerId != null;
+    var repaid = 0.0;
+    if (hasCustomer) {
+      try {
+        repaid = await _ledger().repaidCreditForDelete(_sale);
+      } catch (_) {
+        repaid = 0;
+      }
+      if (!context.mounted) return;
+    }
     final shouldDelete = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
@@ -599,6 +700,8 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
           'Delete this receipt? Its items go back into stock'
           '${hasCustomer ? ', any store credit it used goes back to the '
               'customer, and any bonus it earned is taken back' : ''}. '
+          '${repaid > 0.000001 ? 'The ${formatMoney(repaid)} the customer '
+              'already repaid on it will be kept as their store credit. ' : ''}'
           'This cannot be undone.',
         ),
         actions: [
@@ -639,13 +742,17 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
 
     navigator.pop();
     final missing = result.missingProducts;
+    final kept = result.repaidKeptAsCredit;
     messenger.showSnackBar(
       SnackBar(
         content: Text(
           result.customerWarning ??
-              (missing > 0
-                  ? 'Receipt deleted. $missing removed product(s) were not restocked.'
-                  : 'Receipt deleted successfully.'),
+              [
+                missing > 0
+                    ? 'Receipt deleted. $missing removed product(s) were not restocked.'
+                    : 'Receipt deleted successfully.',
+                if (kept > 0) '${formatMoney(kept)} kept as store credit.',
+              ].join(' '),
         ),
       ),
     );

@@ -1,11 +1,14 @@
 import 'package:flutter/foundation.dart';
 
+import '../models/customer_payment_entry.dart';
 import '../models/sale.dart';
 import '../models/sync_data.dart';
+import '../repositories/customer_payment_repository.dart';
 import '../repositories/product_repository.dart';
 import '../repositories/sale_repository.dart';
 import '../utils/money_format.dart';
 import 'bonus_engine.dart';
+import 'customer_ledger.dart';
 import 'data_sync_triggers.dart';
 import 'receipt_print_service.dart';
 import 'sync_event_bus.dart';
@@ -23,7 +26,11 @@ class SaleLedgerException implements Exception {
 /// Outcome of [SaleLedgerService.commitSale] and
 /// [SaleLedgerService.updateSaleItems].
 class SaleWriteResult {
-  const SaleWriteResult({required this.sale, this.customerWarning});
+  const SaleWriteResult({
+    required this.sale,
+    this.customerWarning,
+    this.repaidKeptAsCredit = 0,
+  });
 
   /// The sale as saved (with its customer snapshots).
   final Sale sale;
@@ -31,15 +38,27 @@ class SaleWriteResult {
   /// Set when the sale was saved but its customer side (credit, bonus,
   /// totals) could not be: the cashier should be told.
   final String? customerWarning;
+
+  /// Repaid money the edited receipt no longer needs, kept as the
+  /// customer's store credit.
+  final double repaidKeptAsCredit;
 }
 
 /// Outcome of [SaleLedgerService.deleteSale].
 class SaleDeleteResult {
-  const SaleDeleteResult({required this.missingProducts, this.customerWarning});
+  const SaleDeleteResult({
+    required this.missingProducts,
+    this.customerWarning,
+    this.repaidKeptAsCredit = 0,
+  });
 
   /// Products of the receipt that no longer exist, so were not restocked.
   final int missingProducts;
   final String? customerWarning;
+
+  /// Money repaid on the deleted receipt, kept as the customer's store
+  /// credit.
+  final double repaidKeptAsCredit;
 }
 
 /// Outcome of [SaleLedgerService.recordRepayment].
@@ -48,6 +67,7 @@ class RepaymentOutcome {
     required this.payment,
     required this.credited,
     required this.bonusGranted,
+    this.warning,
   });
 
   final CustomerPaymentResult payment;
@@ -55,6 +75,10 @@ class RepaymentOutcome {
   /// Money beyond what was due that went to store credit.
   final double credited;
   final double bonusGranted;
+
+  /// Set when the payment was recorded but a later step (the overpayment
+  /// credit) was not: the cashier is told, and must not record it again.
+  final String? warning;
 }
 
 /// The one place that writes sales: stock deltas, the package-bucket
@@ -66,16 +90,19 @@ class SaleLedgerService {
   SaleLedgerService({
     ProductRepository? productRepository,
     SaleRepository? saleRepository,
+    CustomerPaymentRepository? paymentRepository,
     BonusEngine? bonusEngine,
     void Function(String reason)? syncTrigger,
   })  : _products = productRepository ?? ProductRepository(),
         _sales = saleRepository ?? SaleRepository(),
+        _payments = paymentRepository ?? CustomerPaymentRepository(),
         _bonusOverride = bonusEngine,
         _syncTrigger = syncTrigger ??
             ((reason) => DataSyncTriggers.trigger(reason: reason));
 
   final ProductRepository _products;
   final SaleRepository _sales;
+  final CustomerPaymentRepository _payments;
   final BonusEngine? _bonusOverride;
   final void Function(String reason) _syncTrigger;
 
@@ -200,18 +227,35 @@ class SaleLedgerService {
   // ======================= EDIT =======================
 
   /// Replaces [sale]'s lines with [newItems] ([Sale.withEditedItems] keeps
-  /// the money consistent), moving stock by the difference, then adjusts
-  /// the customer (credit returned, spend, bonus re-evaluated). Throws
+  /// the money consistent; a receipt settled through repayments is never
+  /// treated as paid at the till, so added items are booked as due),
+  /// moving stock by the difference, then adjusts the customer (credit
+  /// returned, spend, bonus re-evaluated). Repaid money the smaller
+  /// receipt no longer needs is kept as the customer's store credit
+  /// ([repaidCreditForEdit] tells the cashier beforehand). Throws
   /// [SaleLedgerException] when nothing was changed.
   ///
   /// The stored row is the base, not the page's copy of [sale]: a
   /// repayment synced in while the receipt was open must not be undone.
+  /// Changes to one receipt run one at a time, so a double tap applies
+  /// the stock change once.
   Future<SaleWriteResult> updateSaleItems(
+    Sale page,
+    List<SaleItem> newItems,
+  ) =>
+      _serialized(page.id, () => _updateSaleItems(page, newItems));
+
+  Future<SaleWriteResult> _updateSaleItems(
     Sale page,
     List<SaleItem> newItems,
   ) async {
     final sale = await _requireLocal(page);
-    final updated = sale.withEditedItems(newItems);
+    final allocations = await _allocationsFor(sale.id);
+    final updated =
+        sale.withEditedItems(newItems, repaid: allocations.isNotEmpty);
+    final freed = sale.customerId == null
+        ? 0.0
+        : PaymentLedger.repaidFreedByEdit(sale, updated, allocations);
     await _writeWithStock(
       saleId: sale.id,
       oldItems: sale.items,
@@ -224,7 +268,9 @@ class SaleLedgerService {
 
     var saved = updated;
     String? warning;
-    if (sale.customerId != null) {
+    var kept = 0.0;
+    final customerId = sale.customerId;
+    if (customerId != null) {
       try {
         final bonusDelta = await _bonus.adjustForEditedSale(sale, updated);
         if (bonusDelta != null && bonusDelta.abs() > _epsilon) {
@@ -237,23 +283,61 @@ class SaleLedgerService {
         warning = 'Receipt updated, but the customer\'s credit and rewards '
             'could not be updated.';
       }
+      if (freed > _epsilon) {
+        try {
+          await _withRetry(() => _bonus.keepAsCredit(
+                entryId: CreditEntryIds.repaidKeptOnEdit(
+                    sale.id, sale.amountPaid, updated.total),
+                customerId: customerId,
+                amount: freed,
+                saleId: sale.id,
+                reason: 'Repaid money kept as store credit: receipt edited',
+              ));
+          kept = freed;
+        } catch (e) {
+          debugPrint('SaleLedgerService: repaid money not kept: $e');
+          warning = 'Receipt updated, but the ${formatMoney(freed)} already '
+              'repaid could not be added as store credit.';
+        }
+      }
       _customerChanged('customer_updated');
     }
     _syncTrigger('receipt_items_updated');
     return SaleWriteResult(
       sale: (await _sales.getSaleById(sale.id)) ?? saved,
       customerWarning: warning,
+      repaidKeptAsCredit: kept,
     );
+  }
+
+  /// Repaid money that saving [newItems] on [page] would keep as store
+  /// credit (zero when the receipt is not on this phone or has no
+  /// customer), so the edit confirmation can say so.
+  Future<double> repaidCreditForEdit(Sale page, List<SaleItem> newItems) async {
+    final sale = await _sales.getSaleById(page.id);
+    if (sale == null || sale.customerId == null) return 0;
+    final allocations = await _allocationsFor(sale.id);
+    final updated =
+        sale.withEditedItems(newItems, repaid: allocations.isNotEmpty);
+    return PaymentLedger.repaidFreedByEdit(sale, updated, allocations);
   }
 
   // ======================= DELETE =======================
 
   /// Deletes [sale]: its items go back into stock (products that no longer
   /// exist are skipped and counted), the row is deleted with a tombstone,
-  /// and the customer's credit, bonus and totals are reversed. Throws
+  /// and the customer's credit, bonus and totals are reversed. Money the
+  /// customer repaid on it is kept as their store credit
+  /// ([repaidCreditForDelete] tells the cashier beforehand). Throws
   /// [SaleLedgerException] when nothing was deleted.
-  Future<SaleDeleteResult> deleteSale(Sale page) async {
+  Future<SaleDeleteResult> deleteSale(Sale page) =>
+      _serialized(page.id, () => _deleteSale(page));
+
+  Future<SaleDeleteResult> _deleteSale(Sale page) async {
     final sale = await _requireLocal(page);
+    final repaid = sale.customerId == null
+        ? 0.0
+        : PaymentLedger.repaidPart(sale, await _allocationsFor(sale.id));
     final existing = {for (final p in await _products.getAllProducts()) p.id};
     final missing = baseUnitsByProduct(sale.items)
         .keys
@@ -275,13 +359,31 @@ class SaleLedgerService {
     );
 
     String? warning;
-    if (sale.customerId != null) {
+    var credited = 0.0;
+    final customerId = sale.customerId;
+    if (customerId != null) {
       try {
         await _withRetry(() => _bonus.reverseForSale(sale));
       } catch (e) {
         debugPrint('SaleLedgerService: customer reversal failed: $e');
         warning = 'Receipt deleted, but the customer\'s credit and rewards '
             'could not be updated.';
+      }
+      if (repaid > _epsilon) {
+        try {
+          await _withRetry(() => _bonus.keepAsCredit(
+                entryId: CreditEntryIds.repaidKeptOnDelete(sale.id),
+                customerId: customerId,
+                amount: repaid,
+                saleId: sale.id,
+                reason: 'Repaid money kept as store credit: receipt deleted',
+              ));
+          credited = repaid;
+        } catch (e) {
+          debugPrint('SaleLedgerService: repaid money not kept: $e');
+          warning = 'Receipt deleted, but the ${formatMoney(repaid)} already '
+              'repaid could not be added as store credit.';
+        }
       }
       _customerChanged('customer_updated');
     }
@@ -291,7 +393,19 @@ class SaleLedgerService {
       debugPrint('SaleLedgerService: print count cleanup failed: $e');
     }
     _syncTrigger('receipt_deleted');
-    return SaleDeleteResult(missingProducts: missing, customerWarning: warning);
+    return SaleDeleteResult(
+      missingProducts: missing,
+      customerWarning: warning,
+      repaidKeptAsCredit: credited,
+    );
+  }
+
+  /// Money repaid on [page] that deleting it would keep as store credit
+  /// (zero when the receipt is not on this phone or has no customer).
+  Future<double> repaidCreditForDelete(Sale page) async {
+    final sale = await _sales.getSaleById(page.id);
+    if (sale == null || sale.customerId == null) return 0;
+    return PaymentLedger.repaidPart(sale, await _allocationsFor(sale.id));
   }
 
   // ======================= DETAILS =======================
@@ -315,7 +429,10 @@ class SaleLedgerService {
   /// customer's totals and into the new one's.
   /// Throws [SaleLedgerException] when the receipt is not on this phone,
   /// the change is not allowed, or it could not be saved.
-  Future<SaleWriteResult> updateSaleDetails(Sale page, Sale updated) async {
+  Future<SaleWriteResult> updateSaleDetails(Sale page, Sale updated) =>
+      _serialized(page.id, () => _updateSaleDetails(page, updated));
+
+  Future<SaleWriteResult> _updateSaleDetails(Sale page, Sale updated) async {
     final stored = await _requireLocal(page);
 
     var next = stored;
@@ -377,9 +494,12 @@ class SaleLedgerService {
 
   /// Records a customer repayment ([SaleRepository.recordCustomerPayment]):
   /// oldest unpaid sale first (or only [saleId]); money beyond what is due
-  /// becomes store credit when [keepExtraAsCredit]; spend that just got
-  /// paid is evaluated for the bonus rule. Throws when the payment could
-  /// not be saved.
+  /// becomes store credit when [keepExtraAsCredit] (`adj-overpay-<paymentId>`,
+  /// so it can never be written twice); spend that just got paid is
+  /// evaluated for the bonus rule. Throws only when the payment itself
+  /// could not be saved: once it is on record, a failed later step comes
+  /// back as [RepaymentOutcome.warning], so the cashier does not record
+  /// the payment again.
   Future<RepaymentOutcome> recordRepayment({
     required String customerId,
     required double amount,
@@ -394,15 +514,24 @@ class SaleLedgerService {
     );
     var credited = 0.0;
     var bonus = 0.0;
-    if (keepExtraAsCredit && result.leftover > _epsilon) {
-      final updated = await _bonus.recordManualAdjustment(
-        customerId: customerId,
-        amount: result.leftover,
-        reason: 'Overpayment kept as store credit',
-      );
-      if (updated != null) credited = result.leftover;
-    }
+    String? warning;
     final payment = result.payment;
+    if (keepExtraAsCredit && result.leftover > _epsilon && payment != null) {
+      try {
+        await _withRetry(() => _bonus.keepAsCredit(
+              entryId: CreditEntryIds.overpayment(payment.id),
+              customerId: customerId,
+              amount: result.leftover,
+              reason: 'Overpayment kept as store credit',
+            ));
+        credited = result.leftover;
+      } catch (e) {
+        debugPrint('SaleLedgerService: overpayment credit failed: $e');
+        warning = 'Payment recorded, but the extra '
+            '${formatMoney(result.leftover)} could not be added as store '
+            'credit.';
+      }
+    }
     if (payment != null) {
       try {
         bonus = await _bonus.evaluateAfterPayment(payment);
@@ -416,10 +545,31 @@ class SaleLedgerService {
       payment: result,
       credited: credited,
       bonusGranted: bonus,
+      warning: warning,
     );
   }
 
   // ======================= INTERNALS =======================
+
+  /// Repayment allocations recorded against sale [saleId].
+  Future<List<PaymentAllocation>> _allocationsFor(String saleId) async =>
+      PaymentLedger.allocationsBySale(await _payments.getAll())[saleId] ??
+      const <PaymentAllocation>[];
+
+  static final Map<String, Future<void>> _saleTails = <String, Future<void>>{};
+
+  /// Runs [body] after every earlier change to receipt [saleId] finished,
+  /// so two taps never both apply the same stock change.
+  static Future<T> _serialized<T>(String saleId, Future<T> Function() body) {
+    final previous = _saleTails[saleId] ?? Future<void>.value();
+    final result = previous.then((_) => body());
+    late final Future<void> tail;
+    tail = result.then<void>((_) {}, onError: (_) {}).whenComplete(() {
+      if (identical(_saleTails[saleId], tail)) _saleTails.remove(saleId);
+    });
+    _saleTails[saleId] = tail;
+    return result;
+  }
 
   /// The stored row of [sale]. Refuses receipts this phone does not hold
   /// (cloud-only history): moving stock for them would corrupt the counts.
@@ -433,10 +583,15 @@ class SaleLedgerService {
     return stored;
   }
 
-  /// Applies the stock change of [oldItems] -> [newItems],
-  /// refits the package buckets, then runs [write]. When [write] fails
-  /// (false or throws) the stock and buckets are put back and a
-  /// [SaleLedgerException] is thrown.
+  /// Applies the stock change of [oldItems] -> [newItems] and refits the
+  /// package buckets in one hold of the catalog lock (a sync import can
+  /// never run between the two on a half-updated product), then runs
+  /// [write]. When [write] fails (false or throws) the stock and buckets
+  /// are put back, again in one hold, with a compensating `sale_rollback`
+  /// movement: the movement the stock change logged stays in the synced
+  /// log, so without it peers and [StockReconciler] would apply a sale
+  /// that never happened (and the stock sheet would count it as sold).
+  /// Throws [SaleLedgerException].
   Future<void> _writeWithStock({
     required String saleId,
     required List<SaleItem> oldItems,
@@ -451,38 +606,42 @@ class SaleLedgerService {
     var bucketsRefit = false;
     try {
       if (changes.isNotEmpty) {
-        await _products.applyStockChanges(
-          changes,
-          reason: reason,
-          referenceId: saleId,
-          note: note,
-          absorbInventoryDrift: false,
-        );
-        stockApplied = true;
-        await _products.reconcilePackageBucketsAfterSale(
-          deduct: newItems,
-          reverseFirst: oldItems,
-        );
-        bucketsRefit = true;
+        await _products.runLocked(() async {
+          await _products.applyStockChanges(
+            changes,
+            reason: reason,
+            referenceId: saleId,
+            note: note,
+            absorbInventoryDrift: false,
+          );
+          stockApplied = true;
+          await _products.reconcilePackageBucketsAfterSale(
+            deduct: newItems,
+            reverseFirst: oldItems,
+          );
+          bucketsRefit = true;
+        });
       }
       if (!await write()) throw SaleLedgerException(failure);
     } catch (e) {
       if (stockApplied) {
         try {
-          await _products.applyStockChanges(
-            _inverted(changes),
-            reason: 'rollback',
-            referenceId: saleId,
-            note: 'Rollback: $note',
-            recordMovement: false,
-            absorbInventoryDrift: false,
-          );
-          if (bucketsRefit) {
-            await _products.reconcilePackageBucketsAfterSale(
-              deduct: oldItems,
-              reverseFirst: newItems,
+          await _products.runLocked(() async {
+            await _products.applyStockChanges(
+              _inverted(changes),
+              reason: rollbackReason,
+              referenceId: saleId,
+              note: 'Rollback: $note',
+              absorbInventoryDrift: false,
             );
-          }
+            // Without the refit the buckets were never touched.
+            if (bucketsRefit) {
+              await _products.reconcilePackageBucketsAfterSale(
+                deduct: oldItems,
+                reverseFirst: newItems,
+              );
+            }
+          });
         } catch (rollbackError) {
           throw SaleLedgerException('$e Stock rollback failed: $rollbackError');
         }
@@ -491,6 +650,11 @@ class SaleLedgerService {
       throw SaleLedgerException(e.toString());
     }
   }
+
+  /// Movement reason of a stock change undone because its sale write
+  /// failed. Starts with `sale`, so the stock sheet nets it against the
+  /// movement it cancels; [StockReconciler] applies it as a plain delta.
+  static const String rollbackReason = 'sale_rollback';
 
   /// Runs a customer-ledger step, retrying once: its ledger lines have
   /// fixed ids, so a repeat never doubles them.
