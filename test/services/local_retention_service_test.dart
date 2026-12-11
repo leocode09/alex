@@ -59,7 +59,7 @@ void main() {
           localDataShopId: localShop,
         );
 
-    test('needs Firebase, a cloud licence, approval and matching data', () {
+    test('needs Firebase, a cloud license, approval and matching data', () {
       expect(allowed(), isTrue);
       expect(allowed(firebase: false), isFalse);
       expect(allowed(licensed: false), isFalse);

@@ -3,7 +3,7 @@ import 'package:flutter/material.dart';
 import '../../../design_system/widgets/app_badge.dart';
 import '../admin_heuristics.dart';
 
-/// Status pill for a shop (approval first, then licence) or a device
+/// Status pill for a shop (approval first, then license) or a device
 /// (blocked / inactive).
 class AdminStatusBadge extends StatelessWidget {
   final Map<String, dynamic> data;
@@ -30,14 +30,14 @@ class AdminStatusBadge extends StatelessWidget {
       case ShopApproval.approved:
         break;
     }
-    switch (AdminHeuristics.shopLicence(data)) {
-      case ShopLicence.active:
+    switch (AdminHeuristics.shopLicense(data)) {
+      case ShopLicense.active:
         return ('Active', AppBadgeTone.success);
-      case ShopLicence.expiringSoon:
+      case ShopLicense.expiringSoon:
         return ('Expiring soon', AppBadgeTone.warning);
-      case ShopLicence.expired:
+      case ShopLicense.expired:
         return ('Expired', AppBadgeTone.danger);
-      case ShopLicence.disabled:
+      case ShopLicense.disabled:
         return ('Disabled', AppBadgeTone.danger);
     }
   }

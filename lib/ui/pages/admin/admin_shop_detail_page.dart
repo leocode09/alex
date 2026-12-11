@@ -16,11 +16,13 @@ import '../../design_system/app_tokens.dart';
 import '../../design_system/widgets/app_badge.dart';
 import '../../design_system/widgets/app_panel.dart';
 import '../../design_system/widgets/app_section_header.dart';
+import '../../design_system/widgets/app_stat_tile.dart';
 import 'admin_devices_page.dart';
 import 'admin_heuristics.dart';
+import 'widgets/admin_info_row.dart';
 import 'widgets/admin_status_badge.dart';
 
-/// One shop: business approval, licence (enabled, expiry, feature flags,
+/// One shop: business approval, license (enabled, expiry, feature flags,
 /// forced PINs, notice), members, devices and last-7-days usage.
 ///
 /// Everything is read with one-shot `get()`s on open and on pull-to-
@@ -321,7 +323,7 @@ class _AdminShopDetailPageState extends State<AdminShopDetailPage> {
             _ownerPanel(data),
             const SizedBox(height: AppTokens.space3),
             const AppSectionHeader(title: 'License'),
-            _licencePanel(data),
+            _licensePanel(data),
             const SizedBox(height: AppTokens.space3),
             const AppSectionHeader(title: 'Features'),
             _featuresPanel(data),
@@ -329,7 +331,10 @@ class _AdminShopDetailPageState extends State<AdminShopDetailPage> {
             const AppSectionHeader(title: 'Notice on the lock screen'),
             _noticePanel(),
             const SizedBox(height: AppTokens.space3),
-            const AppSectionHeader(title: 'Usage, last 7 days'),
+            AppSectionHeader(
+              title: 'Usage, last ${_usage?.days ?? AdminDataService.usageDays} '
+                  'days',
+            ),
             _usagePanel(),
             const SizedBox(height: AppTokens.space3),
             AppSectionHeader(
@@ -455,32 +460,32 @@ class _AdminShopDetailPageState extends State<AdminShopDetailPage> {
     return AppPanel(
       child: Column(
         children: [
-          _InfoRow('Name', AdminHeuristics.str(data['ownerName']) ?? '—'),
-          _InfoRow(
+          AdminInfoRow('Name', AdminHeuristics.str(data['ownerName']) ?? '—'),
+          AdminInfoRow(
             'Phone',
             ownerPhone == null
                 ? '—'
                 : DisplayFormat.phone(ownerPhone),
           ),
           if (businessPhone != null && businessPhone != ownerPhone)
-            _InfoRow(
+            AdminInfoRow(
               'Business phone',
               DisplayFormat.phone(businessPhone),
             ),
           if (AdminHeuristics.str(data['address']) case final address?)
-            _InfoRow('Address', address),
+            AdminInfoRow('Address', address),
           if (requested != null)
-            _InfoRow('Requested', AdminHeuristics.fmtDate(requested)),
+            AdminInfoRow('Requested', AdminHeuristics.fmtDate(requested)),
           if (approved != null)
-            _InfoRow('Approved', AdminHeuristics.fmtDate(approved)),
-          _InfoRow('Owner uid', AdminHeuristics.str(data['ownerUid']) ?? '—',
+            AdminInfoRow('Approved', AdminHeuristics.fmtDate(approved)),
+          AdminInfoRow('Owner uid', AdminHeuristics.str(data['ownerUid']) ?? '—',
               mono: true),
         ],
       ),
     );
   }
 
-  Widget _licencePanel(Map<String, dynamic> data) {
+  Widget _licensePanel(Map<String, dynamic> data) {
     final extras = context.appExtras;
     final enabled = data['enabled'] != false;
     final expiry = AdminHeuristics.parseTs(data['licenseExpiresAt']);
@@ -646,23 +651,28 @@ class _AdminShopDetailPageState extends State<AdminShopDetailPage> {
     if (usage == null) {
       return _placeholder(error);
     }
-    return AppPanel(
-      child: Wrap(
-        spacing: AppTokens.space4,
-        runSpacing: AppTokens.space2,
-        children: [
-          _Stat('Sales', '${usage.salesCount}'),
-          _Stat(
-            'Revenue',
-            AdminHeuristics.fmtMoneyFromCents(usage.salesAmountCents),
+    final stats = <(String, String)>[
+      ('Sales', '${usage.salesCount}'),
+      // In the shop's own currency (not loaded here).
+      ('Sales amount', AdminHeuristics.fmtAmountFromCents(usage.salesAmountCents)),
+      ('Receipts printed', '${usage.receiptsPrinted}'),
+      ('Products edited', '${usage.productsEdited}'),
+      ('App opens', '${usage.appOpens}'),
+    ];
+    return Wrap(
+      spacing: AppTokens.space2,
+      runSpacing: AppTokens.space2,
+      children: [
+        for (final (label, value) in stats)
+          SizedBox(
+            width: _statWidth,
+            child: AppStatTile(label: label, value: value),
           ),
-          _Stat('Receipts printed', '${usage.receiptsPrinted}'),
-          _Stat('Products edited', '${usage.productsEdited}'),
-          _Stat('App opens', '${usage.appOpens}'),
-        ],
-      ),
+      ],
     );
   }
+
+  static const double _statWidth = 168;
 
   Widget _membersPanel() {
     final members = _members;
@@ -763,68 +773,6 @@ class _AdminShopDetailPageState extends State<AdminShopDetailPage> {
                     child: CircularProgressIndicator(strokeWidth: 2),
                   ),
                 ),
-    );
-  }
-}
-
-class _InfoRow extends StatelessWidget {
-  final String label;
-  final String value;
-  final bool mono;
-
-  const _InfoRow(this.label, this.value, {this.mono = false});
-
-  @override
-  Widget build(BuildContext context) {
-    final extras = context.appExtras;
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 2),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          SizedBox(
-            width: 120,
-            child: Text(label, style: TextStyle(color: extras.muted)),
-          ),
-          Expanded(
-            child: SelectableText(
-              value,
-              style:
-                  mono ? const TextStyle(fontFamily: AppTokens.fontMono) : null,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _Stat extends StatelessWidget {
-  final String label;
-  final String value;
-
-  const _Stat(this.label, this.value);
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Text(
-          label,
-          style: theme.textTheme.labelSmall
-              ?.copyWith(color: context.appExtras.muted),
-        ),
-        Text(
-          value,
-          style: theme.textTheme.titleMedium?.copyWith(
-            fontFamily: AppTokens.fontMono,
-            fontWeight: FontWeight.w700,
-          ),
-        ),
-      ],
     );
   }
 }

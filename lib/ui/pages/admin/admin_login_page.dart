@@ -89,7 +89,7 @@ class _AdminLoginPageState extends State<AdminLoginPage> {
                 children: [
                   Text(
                     'Sign in with an authorized admin account to manage '
-                    'shops, licences and devices.',
+                    'shops, licenses and devices.',
                     style: theme.textTheme.bodyMedium
                         ?.copyWith(color: extras.muted),
                   ),

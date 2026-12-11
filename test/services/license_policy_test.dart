@@ -28,7 +28,7 @@ void main() {
       expect(policy, LicensePolicy.unrestricted);
     });
 
-    test('reads shop licence fields and the device block', () {
+    test('reads shop license fields and the device block', () {
       final expiry = DateTime(2030, 1, 2, 23, 59, 59);
       final policy = LicensePolicy.fromDocs(
         shop: {

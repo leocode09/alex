@@ -22,21 +22,21 @@ void main() {
   });
 
   test('shop license states', () {
-    ShopLicence of(Map<String, dynamic> d) =>
-        AdminHeuristics.shopLicence(d, now: now);
-    expect(of({}), ShopLicence.active);
-    expect(of({'enabled': false}), ShopLicence.disabled);
+    ShopLicense of(Map<String, dynamic> d) =>
+        AdminHeuristics.shopLicense(d, now: now);
+    expect(of({}), ShopLicense.active);
+    expect(of({'enabled': false}), ShopLicense.disabled);
     expect(
       of({'licenseExpiresAt': now.subtract(const Duration(days: 1)).toIso8601String()}),
-      ShopLicence.expired,
+      ShopLicense.expired,
     );
     expect(
       of({'licenseExpiresAt': now.add(const Duration(days: 3)).toIso8601String()}),
-      ShopLicence.expiringSoon,
+      ShopLicense.expiringSoon,
     );
     expect(
       of({'licenseExpiresAt': now.add(const Duration(days: 30)).toIso8601String()}),
-      ShopLicence.active,
+      ShopLicense.active,
     );
   });
 
