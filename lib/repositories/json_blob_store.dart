@@ -82,6 +82,8 @@ int compareNames(String a, String b) {
 ///    [backupsKept] distinct ones per key), never into SharedPreferences.
 ///  - A load waits for queued storage work (persists, the delete of
 ///    [clear]), so it can never read a value that is about to be replaced.
+///  - A persist queued before [clear] never writes, so a write right after
+///    the clear is saved after the clear's delete, not removed by it.
 class JsonBlobStore<T> {
   JsonBlobStore({
     required this.key,
@@ -152,6 +154,11 @@ class JsonBlobStore<T> {
   Future<bool> _persistTail = Future<bool>.value(true);
   bool _dirty = false;
 
+  /// Bumped by [clear]. A persist queued before a clear must not write: it
+  /// would save state set after the clear, which the clear's queued delete
+  /// then removes, while the persist queued for that state skips as clean.
+  int _clears = 0;
+
   /// All items (a shallow copy). Throws [BlobReadException] when the stored
   /// value is unreadable.
   Future<List<T>> readAll() async {
@@ -188,6 +195,7 @@ class JsonBlobStore<T> {
   /// Removes the stored value and forgets the cache, so the next read starts
   /// from scratch (and seeds again when the store has a seed).
   Future<void> clear() {
+    _clears++;
     _generation++;
     _cache = null;
     _loading = null;
@@ -346,7 +354,10 @@ class JsonBlobStore<T> {
 
   Future<bool> _persist() {
     _dirty = true;
+    final clears = _clears;
     final next = _persistTail.then((_) async {
+      // Queued before a clear: a persist queued after it saves newer state.
+      if (clears != _clears) return true;
       if (!_dirty) return true; // An earlier run already wrote this state.
       final snapshot = _cache;
       if (snapshot == null) return true; // Cleared meanwhile.

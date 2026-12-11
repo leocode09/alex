@@ -202,6 +202,35 @@ void main() {
       expect(_stored(storage).map((m) => m['id']), ['c']);
     });
 
+    test('replaceAll right after clear survives a persist queued before it',
+        () async {
+      final storage = _FakeStorage()
+        ..data['recs'] = jsonEncode([
+          {'id': 'a', 'v': 1},
+        ]);
+      final store = _store(storage);
+      await store.readAll();
+
+      // One persist is writing and another is queued behind it when the
+      // store is cleared and replaced.
+      final gate = storage.gate = Completer<void>();
+      final writing = store.mutate(_add(const _Rec('b', 1)));
+      await Future<void>.delayed(Duration.zero);
+      final queued = store.mutate(_add(const _Rec('c', 1)));
+      final cleared = store.clear();
+      final replaced = store.replaceAll(const [_Rec('x', 1)]);
+      storage.gate = null;
+      gate.complete();
+      await writing;
+      await queued;
+      await cleared;
+      expect(await replaced, isTrue);
+
+      expect(_stored(storage).map((m) => m['id']), ['x']);
+      store.resetCache();
+      expect((await store.readAll()).map((r) => r.id), ['x']);
+    });
+
     test('an unreadable root throws and no write overwrites it', () async {
       final storage = _FakeStorage()..data['recs'] = '{not json';
       final store = _store(storage);
@@ -324,8 +353,7 @@ void main() {
 
     test('defaults are seeded on first run only', () async {
       final repo = CategoryRepository();
-      final names = await repo.getCategoryNames();
-      expect(names, isNotEmpty);
+      expect(await repo.getAllCategories(), isNotEmpty);
       for (final c in await repo.getAllCategories()) {
         expect(c.updatedAt, CategoryRepository.defaultsVersion);
       }
