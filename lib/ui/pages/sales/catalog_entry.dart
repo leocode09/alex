@@ -64,13 +64,3 @@ List<CatalogEntry> buildCatalogEntries(Iterable<Product> products) {
   }
   return entries;
 }
-
-/// Whether [product] matches a catalog search: name, barcode or SKU
-/// contains [query] (case-insensitive). An empty query matches all.
-bool productMatchesQuery(Product product, String query) {
-  final q = query.trim().toLowerCase();
-  if (q.isEmpty) return true;
-  return product.name.toLowerCase().contains(q) ||
-      (product.barcode?.toLowerCase().contains(q) ?? false) ||
-      (product.sku?.toLowerCase().contains(q) ?? false);
-}

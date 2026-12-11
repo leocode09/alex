@@ -610,8 +610,11 @@ final inventoryReportProvider =
   final variances = [
     for (final m in inRange.movements)
       if ((reason == null || m.reason == reason) &&
-          reportQueryMatches(
-              query, [m.productName, varianceReasonLabel(m.reason), m.reason]))
+          reportQueryMatches(query, [
+            m.productName,
+            InventoryMovement.reasonLabel(m.reason),
+            m.reason
+          ]))
         m,
   ];
   final moved = <String, int>{};

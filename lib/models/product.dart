@@ -225,3 +225,26 @@ abstract final class StockLevels {
   /// Out of stock or low: needs reordering.
   static bool needsReorder(int stock) => stock <= lowThreshold;
 }
+
+/// Whether [product] matches a free-text search: its name, barcode, SKU or
+/// category contains [query] (trimmed, case-insensitive). An empty query
+/// matches every product. Shared by the inventory catalog, the stock sheet
+/// and the sales catalog so search behaves the same everywhere.
+bool productMatchesQuery(Product product, String query) {
+  final q = query.trim().toLowerCase();
+  if (q.isEmpty) return true;
+  bool has(String? value) => value != null && value.toLowerCase().contains(q);
+  return has(product.name) ||
+      has(product.barcode) ||
+      has(product.sku) ||
+      has(product.category);
+}
+
+/// How many [pkg] packs the product's total stock could make. Display
+/// figure for catalog cards: selling a pack draws on [Product.stock] (loose
+/// units and other packs are opened as needed), so this is what can be
+/// sold, whatever the sealed [ProductPackage.packageCount] says.
+int packsAvailable(Product product, ProductPackage pkg) {
+  if (pkg.unitsPerPackage <= 0 || product.stock <= 0) return 0;
+  return product.stock ~/ pkg.unitsPerPackage;
+}

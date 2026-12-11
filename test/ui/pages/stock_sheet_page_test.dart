@@ -2,6 +2,7 @@ import 'package:alex/models/inventory_movement.dart';
 import 'package:alex/models/product.dart';
 import 'package:alex/providers/stock_sheet_provider.dart';
 import 'package:alex/services/stock_sheet.dart';
+import 'package:alex/ui/design_system/widgets/app_search_field.dart';
 import 'package:alex/ui/pages/inventory/stock_sheet_page.dart';
 import 'package:alex/ui/themes/app_theme.dart';
 import 'package:flutter/material.dart';
@@ -124,5 +125,124 @@ void main() {
     await tester.pump(const Duration(milliseconds: 300));
     expect(find.text('No products match "zzz".'), findsOneWidget);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a long sheet builds only the visible rows, scrolled together',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(420, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final big = StockSheet.build(
+      products: [
+        for (var i = 0; i < 300; i++)
+          Product(
+            id: 'p$i',
+            name: 'Item ${i.toString().padLeft(3, '0')}',
+            price: 1,
+            stock: 50,
+            createdAt: DateTime(2020),
+          ),
+      ],
+      movements: const [],
+      now: now,
+      dayCount: 30,
+    );
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [stockSheetProvider.overrideWith((ref) async => big)],
+        child: MaterialApp(
+            theme: AppTheme.lightTheme, home: const StockSheetPage()),
+      ),
+    );
+    await tester.pump();
+
+    expect(find.text('Item 000'), findsOneWidget);
+    expect(find.text('Item 299'), findsNothing);
+    // Far fewer today cells than products are built.
+    expect(find.byType(TextField).evaluate().length, lessThan(40));
+
+    final lists = find
+        .byType(Scrollable)
+        .evaluate()
+        .map((e) => (e.widget as Scrollable).controller)
+        .whereType<ScrollController>()
+        .where((c) => c.hasClients && c.position.axis == Axis.vertical)
+        .toList();
+    expect(lists, hasLength(2));
+
+    await tester.drag(find.text('Item 003'), const Offset(0, -2000));
+    await tester.pump();
+    expect(find.text('Item 000'), findsNothing);
+    expect(lists[0].offset, greaterThan(0));
+    expect(lists[0].offset, lists[1].offset);
+    expect(tester.takeException(), isNull);
+  });
+
+  group('small phone', () {
+    final many = StockSheet.build(
+      products: [
+        for (var i = 0; i < 40; i++)
+          Product(
+            id: 'p$i',
+            name: 'Item ${i.toString().padLeft(2, '0')}',
+            price: 1,
+            // A few low ones so the low-stock notice is shown too.
+            stock: i < 3 ? 2 : 50,
+            createdAt: DateTime(2020),
+          ),
+      ],
+      movements: const [],
+      now: now,
+    );
+
+    Future<void> pumpAt(WidgetTester tester, {double keyboard = 0}) async {
+      tester.view.physicalSize = const Size(360, 640);
+      tester.view.devicePixelRatio = 1;
+      tester.view.viewInsets = FakeViewPadding(bottom: keyboard);
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [stockSheetProvider.overrideWith((ref) async => many)],
+          child: MaterialApp(
+              theme: AppTheme.lightTheme, home: const StockSheetPage()),
+        ),
+      );
+      await tester.pump();
+    }
+
+    testWidgets('360x640 shows the header and several rows', (tester) async {
+      await pumpAt(tester);
+      expect(tester.takeException(), isNull);
+      expect(find.text('Sold today'), findsOneWidget);
+      expect(find.text('Item 00'), findsOneWidget);
+      expect(find.text('Item 02'), findsOneWidget);
+    });
+
+    testWidgets('with the keyboard open the header collapses to the search',
+        (tester) async {
+      await pumpAt(tester, keyboard: 300);
+      expect(tester.takeException(), isNull);
+      expect(find.text('Sold today'), findsNothing);
+      expect(find.byType(AppSearchField), findsOneWidget);
+
+      // A today cell is laid out above the keyboard, so the one being
+      // edited can be seen.
+      const visibleBottom = 640.0 - 300;
+      final cell = find.byKey(const ValueKey('today|p0'));
+      expect(cell, findsOneWidget);
+      final rect = tester.getRect(cell);
+      expect(rect.height, greaterThan(0));
+      expect(rect.bottom, lessThanOrEqualTo(visibleBottom));
+
+      // Scrolling still brings later rows above the keyboard.
+      await tester.drag(find.text('Item 00'), const Offset(0, -300));
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+      final later = find.byWidgetPredicate((w) =>
+          w.key is ValueKey<String> &&
+          (w.key as ValueKey<String>).value.startsWith('today|') &&
+          w.key != const ValueKey('today|p0'));
+      expect(later, findsWidgets);
+    });
   });
 }

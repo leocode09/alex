@@ -3,6 +3,10 @@ class Category {
   final String name;
   final String? description;
   final String? icon;
+
+  /// Legacy synced field, still written and read so older phones keep
+  /// working; not maintained. Live counts come from
+  /// `categoryProductCountsProvider` (derived from the product list).
   final int productCount;
   final DateTime createdAt;
   final DateTime updatedAt;

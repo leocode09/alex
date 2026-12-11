@@ -5,16 +5,16 @@ import 'package:intl/intl.dart';
 import '../../../models/inventory_movement.dart';
 import '../../../models/license_policy.dart';
 import '../../../models/product.dart';
-import '../../../models/sale.dart';
 import '../../../providers/inventory_movement_provider.dart';
 import '../../../providers/product_provider.dart';
-import '../../../providers/sale_provider.dart';
 import '../../../helpers/license_gate.dart';
 import '../../../helpers/pin_protection.dart';
 import '../../../providers/receipt_provider.dart';
 import '../../../services/pin_service.dart';
 import '../../../utils/money_format.dart';
 import '../../design_system/app_theme_extensions.dart';
+import '../../design_system/app_tokens.dart';
+import '../inventory/widgets/stock_adjust_dialogs.dart';
 
 class ProductDetailsPage extends ConsumerWidget {
   final String productId;
@@ -27,7 +27,8 @@ class ProductDetailsPage extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final productAsync = ref.watch(productProvider(productId));
-    final salesAsync = ref.watch(salesProvider);
+    // Computed once per sales change, shared by the metrics and the list.
+    final saleLinesAsync = ref.watch(productSaleLinesProvider(productId));
     ref.watch(moneyFormatProvider);
     final movementsAsync =
         ref.watch(productInventoryMovementsProvider(productId));
@@ -94,10 +95,8 @@ class ProductDetailsPage extends ConsumerWidget {
             return const Center(child: Text('Product not found'));
           }
 
-          final salesEntries = salesAsync.maybeWhen(
-            data: (sales) => _buildProductSaleEntries(sales, product.id),
-            orElse: () => <_ProductSaleEntry>[],
-          );
+          final salesEntries =
+              saleLinesAsync.asData?.value ?? const <ProductSaleLine>[];
           final totalSoldUnits = salesEntries.fold<int>(
               0, (sum, entry) => sum + entry.item.baseUnitsSold);
           final totalSalesCount = salesEntries.length;
@@ -123,7 +122,7 @@ class ProductDetailsPage extends ConsumerWidget {
                         height: 80,
                         decoration: BoxDecoration(
                           color: context.appExtras.panelAlt,
-                          borderRadius: BorderRadius.circular(16),
+                          borderRadius: BorderRadius.circular(AppTokens.radiusM),
                         ),
                         child: Icon(Icons.inventory_2_outlined,
                             size: 40, color: context.appExtras.muted),
@@ -143,7 +142,7 @@ class ProductDetailsPage extends ConsumerWidget {
                               horizontal: 12, vertical: 4),
                           decoration: BoxDecoration(
                             color: context.appExtras.panelAlt,
-                            borderRadius: BorderRadius.circular(12),
+                            borderRadius: BorderRadius.circular(AppTokens.radiusM),
                           ),
                           child: Text(
                             product.category!,
@@ -189,7 +188,7 @@ class ProductDetailsPage extends ConsumerWidget {
                         context,
                         'Value',
                         product.price > 0
-                            ? '\$${(product.price * product.stock).toInt()}'
+                            ? formatMoney(product.price * product.stock)
                             : '—',
                         context.appExtras.success,
                       ),
@@ -201,8 +200,12 @@ class ProductDetailsPage extends ConsumerWidget {
                   children: [
                     Expanded(
                       child: OutlinedButton.icon(
-                        onPressed: () =>
-                            _showAddStockDialog(context, ref, product),
+                        onPressed: () => showStockAdjustDialog(
+                          context,
+                          ref,
+                          product,
+                          source: 'product details',
+                        ),
                         icon: const Icon(Icons.add_box_outlined, size: 18),
                         label: const Text('Add Stock'),
                       ),
@@ -210,8 +213,13 @@ class ProductDetailsPage extends ConsumerWidget {
                     const SizedBox(width: 12),
                     Expanded(
                       child: OutlinedButton.icon(
-                        onPressed: () =>
-                            _showSetStockDialog(context, ref, product),
+                        onPressed: () => showStockAdjustDialog(
+                          context,
+                          ref,
+                          product,
+                          initialMode: StockAdjustMode.set,
+                          source: 'product details',
+                        ),
                         icon: const Icon(Icons.tune_outlined, size: 18),
                         label: const Text('Set Stock'),
                       ),
@@ -222,8 +230,12 @@ class ProductDetailsPage extends ConsumerWidget {
                 SizedBox(
                   width: double.infinity,
                   child: OutlinedButton.icon(
-                    onPressed: () =>
-                        _showRecordVarianceDialog(context, ref, product),
+                    onPressed: () => showRecordVarianceDialog(
+                      context,
+                      ref,
+                      products: [product],
+                      initialProduct: product,
+                    ),
                     icon: const Icon(Icons.fact_check_outlined, size: 18),
                     label: const Text('Record Variance'),
                   ),
@@ -263,7 +275,7 @@ class ProductDetailsPage extends ConsumerWidget {
                       padding: const EdgeInsets.all(12),
                       decoration: BoxDecoration(
                         color: context.appExtras.panelAlt,
-                        borderRadius: BorderRadius.circular(10),
+                        borderRadius: BorderRadius.circular(AppTokens.radiusS),
                         border: Border.all(color: context.appExtras.border),
                       ),
                       child: Row(
@@ -272,11 +284,8 @@ class ProductDetailsPage extends ConsumerWidget {
                             width: 40,
                             height: 40,
                             decoration: BoxDecoration(
-                              color: Theme.of(context)
-                                  .colorScheme
-                                  .primary
-                                  .withOpacity(0.1),
-                              borderRadius: BorderRadius.circular(8),
+                              color: context.appExtras.accentSoft,
+                              borderRadius: BorderRadius.circular(AppTokens.radiusS),
                             ),
                             child: Center(
                               child: Text(
@@ -302,7 +311,7 @@ class ProductDetailsPage extends ConsumerWidget {
                                 ),
                                 const SizedBox(height: 2),
                                 Text(
-                                  '${p.unitsPerPackage} units per pack',
+                                  _packStockLabel(product, p),
                                   style: TextStyle(
                                       color: context.appExtras.muted, fontSize: 12),
                                 ),
@@ -419,12 +428,10 @@ class ProductDetailsPage extends ConsumerWidget {
                     style:
                         TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
                 const SizedBox(height: 12),
-                salesAsync.when(
+                saleLinesAsync.when(
                   skipLoadingOnReload: true,
                   skipLoadingOnRefresh: true,
-                  data: (sales) {
-                    final productSales =
-                        _buildProductSaleEntries(sales, product.id);
+                  data: (productSales) {
                     if (productSales.isEmpty) {
                       return _buildEmptyStateCard(
                         context,
@@ -530,7 +537,7 @@ class ProductDetailsPage extends ConsumerWidget {
     return Container(
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(AppTokens.radiusM),
         border: Border.all(color: context.appExtras.border),
         color: context.appExtras.panelAlt,
       ),
@@ -564,7 +571,7 @@ class ProductDetailsPage extends ConsumerWidget {
       width: double.infinity,
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: BorderRadius.circular(AppTokens.radiusS),
         border: Border.all(color: context.appExtras.border),
         color: context.appExtras.panelAlt,
       ),
@@ -585,13 +592,13 @@ class ProductDetailsPage extends ConsumerWidget {
 
   Widget _buildSalesHistoryList(
     BuildContext context,
-    List<_ProductSaleEntry> entries,
+    List<ProductSaleLine> entries,
     DateFormat dateFormatter,
   ) {
     final visibleEntries = entries.take(20).toList();
     return Container(
       decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: BorderRadius.circular(AppTokens.radiusS),
         border: Border.all(color: context.appExtras.border),
       ),
       child: Column(
@@ -650,7 +657,7 @@ class ProductDetailsPage extends ConsumerWidget {
     final visibleMovements = movements.take(30).toList();
     return Container(
       decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: BorderRadius.circular(AppTokens.radiusS),
         border: Border.all(color: context.appExtras.border),
       ),
       child: Column(
@@ -671,7 +678,7 @@ class ProductDetailsPage extends ConsumerWidget {
                   : context.appExtras.muted;
           final deltaText =
               movement.delta > 0 ? '+${movement.delta}' : '${movement.delta}';
-          final reasonText = _formatMovementReason(movement.reason);
+          final reasonText = movement.reasonText;
           final subtitle =
               '$reasonText - ${dateFormatter.format(movement.createdAt.toLocal())}\nStock: ${movement.stockBefore} -> ${movement.stockAfter}';
 
@@ -709,373 +716,20 @@ class ProductDetailsPage extends ConsumerWidget {
     );
   }
 
-  List<_ProductSaleEntry> _buildProductSaleEntries(
-    List<Sale> sales,
-    String productId,
-  ) {
-    final entries = <_ProductSaleEntry>[];
-    for (final sale in sales) {
-      for (final item in sale.items) {
-        if (item.productId == productId) {
-          entries.add(_ProductSaleEntry(sale: sale, item: item));
-        }
-      }
-    }
-    entries.sort((a, b) => b.sale.createdAt.compareTo(a.sale.createdAt));
-    return entries;
-  }
-
-  String _formatMovementReason(String reason) {
-    if (InventoryMovement.isVarianceReason(reason)) {
-      final code =
-          reason.substring(InventoryMovement.varianceReasonPrefix.length);
-      switch (code) {
-        case 'count':
-          return 'Cycle Count';
-        case 'damage':
-          return 'Variance - Damage';
-        case 'theft':
-          return 'Variance - Theft';
-        case 'expired':
-          return 'Variance - Expired';
-        case 'found':
-          return 'Variance - Found Stock';
-        case 'correction':
-          return 'Variance - Correction';
-        case 'other':
-          return 'Variance - Other';
-        default:
-          return 'Variance - ${_titleCaseWords(code)}';
-      }
-    }
-
-    switch (reason) {
-      case 'sale':
-        return 'Sale';
-      case 'sale_receipt_edit':
-        return 'Receipt Edit';
-      case 'sale_delete':
-        return 'Receipt Deleted';
-      case 'restock':
-        return 'Restock';
-      case 'bulk_restock':
-        return 'Bulk Restock';
-      case 'stock_set':
-        return 'Manual Stock Set';
-      case 'stock_adjustment':
-        return 'Stock Adjustment';
-      default:
-        return _titleCaseWords(reason);
-    }
-  }
-
-  String _titleCaseWords(String value) {
-    return value
-        .split('_')
-        .map((word) => word.isEmpty
-            ? word
-            : '${word[0].toUpperCase()}${word.substring(1)}')
-        .join(' ');
+  /// "12 per pack · 3 sealed · could make 5": what the total stock could
+  /// make is what can be sold (selling a pack opens others or uses loose
+  /// units as needed).
+  static String _packStockLabel(Product product, ProductPackage pkg) {
+    final parts = <String>[
+      '${pkg.unitsPerPackage} units per pack',
+      if (pkg.packageCount > 0) '${pkg.packageCount} sealed',
+      'could make ${packsAvailable(product, pkg)}',
+    ];
+    return parts.join(' · ');
   }
 
   String _shortId(String id) {
     return id.length <= 6 ? id : id.substring(0, 6);
-  }
-
-  Future<void> _showAddStockDialog(
-    BuildContext context,
-    WidgetRef ref,
-    Product product,
-  ) async {
-    if (!await LicenseGate.ensure(context, FeatureKey.inventoryEdit)) return;
-    if (!context.mounted) return;
-    final allowed = await PinProtection.requirePinIfNeeded(
-      context,
-      isRequired: () => PinService().isPinRequired(PinKeys.adjustStock),
-      title: 'Add Stock',
-      subtitle: 'Enter PIN to add stock',
-    );
-    if (!allowed || !context.mounted) {
-      return;
-    }
-
-    final quantityController = TextEditingController();
-    await showDialog<void>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: Text('Add Stock - ${product.name}'),
-        content: TextField(
-          controller: quantityController,
-          keyboardType: TextInputType.number,
-          decoration: const InputDecoration(
-            labelText: 'Quantity to add',
-            border: OutlineInputBorder(),
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext),
-            child: const Text('Cancel'),
-          ),
-          ElevatedButton(
-            onPressed: () async {
-              final quantity = int.tryParse(quantityController.text.trim());
-              if (quantity == null || quantity <= 0) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Enter a valid quantity')),
-                );
-                return;
-              }
-
-              // A pure delta: correct even if the stock changed since the
-              // page loaded.
-              final updated = await ref
-                  .read(productNotifierProvider.notifier)
-                  .applyStockChanges(
-                    {product.id: quantity},
-                    movementReason: 'restock',
-                    note: 'Manual restock from product details',
-                  );
-
-              if (!context.mounted) {
-                return;
-              }
-
-              if (updated) {
-                Navigator.pop(dialogContext);
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(
-                    content: Text('Added $quantity units to ${product.name}'),
-                  ),
-                );
-              } else {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Failed to add stock')),
-                );
-              }
-            },
-            child: const Text('Add'),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Future<void> _showSetStockDialog(
-    BuildContext context,
-    WidgetRef ref,
-    Product product,
-  ) async {
-    if (!await LicenseGate.ensure(context, FeatureKey.inventoryEdit)) return;
-    if (!context.mounted) return;
-    final allowed = await PinProtection.requirePinIfNeeded(
-      context,
-      isRequired: () => PinService().isPinRequired(PinKeys.adjustStock),
-      title: 'Set Stock',
-      subtitle: 'Enter PIN to set stock quantity',
-    );
-    if (!allowed || !context.mounted) {
-      return;
-    }
-
-    final stockController = TextEditingController(text: '${product.stock}');
-    await showDialog<void>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: Text('Set Stock - ${product.name}'),
-        content: TextField(
-          controller: stockController,
-          keyboardType: TextInputType.number,
-          decoration: const InputDecoration(
-            labelText: 'New stock quantity',
-            border: OutlineInputBorder(),
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext),
-            child: const Text('Cancel'),
-          ),
-          ElevatedButton(
-            onPressed: () async {
-              final newStock = int.tryParse(stockController.text.trim());
-              if (newStock == null || newStock < 0) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Enter a valid stock value')),
-                );
-                return;
-              }
-
-              final updated =
-                  await ref.read(productNotifierProvider.notifier).updateStock(
-                        product.id,
-                        newStock,
-                        reason: 'stock_set',
-                        note: 'Manual stock set from product details',
-                      );
-
-              if (!context.mounted) {
-                return;
-              }
-
-              if (updated) {
-                Navigator.pop(dialogContext);
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(
-                    content: Text('${product.name} stock set to $newStock'),
-                  ),
-                );
-              } else {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Failed to set stock')),
-                );
-              }
-            },
-            child: const Text('Set'),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Future<void> _showRecordVarianceDialog(
-    BuildContext context,
-    WidgetRef ref,
-    Product product,
-  ) async {
-    if (!await LicenseGate.ensure(context, FeatureKey.inventoryEdit)) return;
-    if (!context.mounted) return;
-    final allowed = await PinProtection.requirePinIfNeeded(
-      context,
-      isRequired: () => PinService().isPinRequired(PinKeys.adjustStock),
-      title: 'Record Variance',
-      subtitle: 'Enter PIN to record stock variance',
-    );
-    if (!allowed || !context.mounted) {
-      return;
-    }
-
-    final countedStockController =
-        TextEditingController(text: product.stock.toString());
-    final noteController = TextEditingController();
-    final reasons = <MapEntry<String, String>>[
-      const MapEntry('count', 'Cycle Count'),
-      const MapEntry('damage', 'Damage'),
-      const MapEntry('theft', 'Theft'),
-      const MapEntry('expired', 'Expired'),
-      const MapEntry('found', 'Found Stock'),
-      const MapEntry('correction', 'Correction'),
-      const MapEntry('other', 'Other'),
-    ];
-    var selectedReason = reasons.first.key;
-
-    await showDialog<void>(
-      context: context,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (dialogContext, setDialogState) => AlertDialog(
-          title: Text('Record Variance - ${product.name}'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('Expected stock: ${product.stock}'),
-              const SizedBox(height: 12),
-              TextField(
-                controller: countedStockController,
-                keyboardType: TextInputType.number,
-                decoration: const InputDecoration(
-                  labelText: 'Counted stock',
-                  border: OutlineInputBorder(),
-                ),
-              ),
-              const SizedBox(height: 12),
-              DropdownButtonFormField<String>(
-                value: selectedReason,
-                decoration: const InputDecoration(
-                  labelText: 'Reason',
-                  border: OutlineInputBorder(),
-                ),
-                items: reasons
-                    .map(
-                      (entry) => DropdownMenuItem<String>(
-                        value: entry.key,
-                        child: Text(entry.value),
-                      ),
-                    )
-                    .toList(),
-                onChanged: (value) {
-                  if (value == null) {
-                    return;
-                  }
-                  setDialogState(() => selectedReason = value);
-                },
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: noteController,
-                maxLines: 2,
-                decoration: const InputDecoration(
-                  labelText: 'Note (optional)',
-                  border: OutlineInputBorder(),
-                ),
-              ),
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialogContext),
-              child: const Text('Cancel'),
-            ),
-            ElevatedButton(
-              onPressed: () async {
-                final countedStock =
-                    int.tryParse(countedStockController.text.trim());
-                if (countedStock == null || countedStock < 0) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('Enter a valid stock count')),
-                  );
-                  return;
-                }
-
-                final delta = countedStock - product.stock;
-                final success = await ref
-                    .read(productNotifierProvider.notifier)
-                    .recordProductVariance(
-                      product.id,
-                      countedStock: countedStock,
-                      reasonCode: selectedReason,
-                      referenceId:
-                          'variance_${DateTime.now().millisecondsSinceEpoch}',
-                      note: noteController.text.trim().isEmpty
-                          ? null
-                          : noteController.text.trim(),
-                    );
-
-                if (!context.mounted) {
-                  return;
-                }
-
-                if (success) {
-                  Navigator.pop(dialogContext);
-                  final sign = delta > 0 ? '+' : '';
-                  final suffix = delta == 0
-                      ? 'No stock change'
-                      : 'Stock change: $sign$delta';
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(content: Text('Variance recorded. $suffix')),
-                  );
-                } else {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('Failed to record variance')),
-                  );
-                }
-              },
-              child: const Text('Save'),
-            ),
-          ],
-        ),
-      ),
-    );
   }
 
   Future<void> _confirmDelete(BuildContext context, WidgetRef ref) async {
@@ -1115,14 +769,4 @@ class ProductDetailsPage extends ConsumerWidget {
     );
     if (deleted) context.pop();
   }
-}
-
-class _ProductSaleEntry {
-  final Sale sale;
-  final SaleItem item;
-
-  _ProductSaleEntry({
-    required this.sale,
-    required this.item,
-  });
 }

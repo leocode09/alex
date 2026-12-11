@@ -2,15 +2,22 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:uuid/uuid.dart';
+import '../../../models/category.dart';
 import '../../../models/license_policy.dart';
 import '../../../models/product.dart';
 import '../../../providers/category_provider.dart';
 import '../../../providers/product_provider.dart';
 import '../../../providers/receipt_provider.dart';
 import '../../../helpers/license_gate.dart';
+import '../../../helpers/pin_protection.dart';
 import '../../../repositories/product_repository.dart';
+import '../../../services/pin_service.dart';
 import '../../../utils/money_format.dart';
 import '../../design_system/app_theme_extensions.dart';
+import '../../design_system/app_tokens.dart';
+
+/// Dropdown value of the "New category…" item (never saved).
+const String _newCategoryValue = '\u0000new-category';
 
 class AddEditProductPage extends ConsumerStatefulWidget {
   final String? productId;
@@ -36,6 +43,10 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
   final _supplierController = TextEditingController();
 
   String? _selectedCategory;
+
+  /// Bumped when the category is changed from code (a category created
+  /// here, or the "New category…" item cancelled) so the dropdown shows it.
+  int _categoryFieldRev = 0;
   List<ProductPackage> _packages = [];
   int _computedLoose = 0;
   bool _isLoading = false;
@@ -148,7 +159,7 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
             if (mounted) {
               ScaffoldMessenger.of(context).showSnackBar(
                 SnackBar(
-                  content: Text(
+                  content: const Text(
                     'Enter a unit price, or set a fixed price on every package.',
                   ),
                   backgroundColor: context.appExtras.danger,
@@ -246,6 +257,99 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
     }
   }
 
+  /// "New category…": asks for a name, creates the category (the same
+  /// licence gate and PIN as the Categories page) and selects it. A name
+  /// that already exists is simply selected.
+  Future<void> _createCategory() async {
+    final previous = _selectedCategory;
+    void restore() {
+      if (mounted) {
+        setState(() {
+          _selectedCategory = previous;
+          _categoryFieldRev++;
+        });
+      }
+    }
+
+    if (!await LicenseGate.ensure(context, FeatureKey.inventoryEdit) ||
+        !mounted) {
+      restore();
+      return;
+    }
+    final allowed = await PinProtection.requirePinIfNeeded(
+      context,
+      isRequired: () => PinService().isPinRequired(PinKeys.addCategory),
+      title: 'Add Category',
+      subtitle: 'Enter PIN to add a category',
+    );
+    if (!allowed || !mounted) {
+      restore();
+      return;
+    }
+    final name = await showDialog<String>(
+      context: context,
+      builder: (_) => const _NewCategoryDialog(),
+    );
+    if (name == null || name.isEmpty || !mounted) {
+      restore();
+      return;
+    }
+
+    // Ask the repository, not the provider: the provider may not have
+    // loaded yet, and inserting a second entity with the same name would
+    // leave a duplicate category.
+    final lower = name.toLowerCase();
+    String? chosen;
+    try {
+      final stored =
+          await ref.read(categoryRepositoryProvider).getAllCategories();
+      for (final c in stored) {
+        if (c.name.toLowerCase() == lower) {
+          chosen = c.name;
+          break;
+        }
+      }
+    } catch (_) {
+      if (!mounted) return;
+      _showError('Categories could not be read. Try again.');
+      restore();
+      return;
+    }
+    if (!mounted) return;
+    // A name only used on products is picked as it is.
+    if (chosen == null) {
+      for (final c in ref.read(categoryChoicesProvider)) {
+        if (c.toLowerCase() == lower) {
+          chosen = c;
+          break;
+        }
+      }
+    }
+    if (chosen == null) {
+      final now = DateTime.now();
+      final saved = await ref.read(categoriesListProvider.notifier).addCategory(
+            Category(
+              id: 'cat_${const Uuid().v4()}',
+              name: name,
+              icon: 'category',
+              createdAt: now,
+              updatedAt: now,
+            ),
+          );
+      if (!mounted) return;
+      if (!saved) {
+        _showError('The category could not be added. Try again.');
+        restore();
+        return;
+      }
+      chosen = name;
+    }
+    setState(() {
+      _selectedCategory = chosen;
+      _categoryFieldRev++;
+    });
+  }
+
   void _showError(String message) {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
@@ -264,19 +368,16 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
     }
     ref.watch(moneyFormatProvider);
 
-    // Categories from the Categories page plus any still only named on
-    // products, so older values stay selectable.
-    final entityNames = ref.watch(categoryNamesProvider).asData?.value ??
-        const <String>[];
-    final productNames =
-        ref.watch(categoriesProvider).asData?.value ?? const <String>[];
-    final categories = <String>{
-      ...entityNames,
-      ...productNames,
-      if (_selectedCategory != null && _selectedCategory!.isNotEmpty)
-        _selectedCategory!,
-    }.toList()
-      ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+    // Categories from the Categories page (live, so one added there shows
+    // at once) plus any still only named on products, so older values stay
+    // selectable.
+    final categories = mergeCategoryNames(
+      ref.watch(categoryChoicesProvider),
+      [
+        if (_selectedCategory != null && _selectedCategory!.isNotEmpty)
+          _selectedCategory!,
+      ],
+    );
 
     return Scaffold(
       appBar: AppBar(
@@ -383,17 +484,11 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
             const SizedBox(height: 24),
             _buildSectionTitle('Category'),
             DropdownButtonFormField<String>(
+                key: ValueKey('category-$_categoryFieldRev'),
                 initialValue: _selectedCategory,
-                decoration: InputDecoration(
-                  labelText: 'Category',
-                  border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(8)),
-                  contentPadding:
-                      const EdgeInsets.symmetric(horizontal: 12, vertical: 16),
-                ),
-                hint: Text(categories.isEmpty
-                    ? 'No categories yet (add them under Categories)'
-                    : 'No category'),
+                decoration: const InputDecoration(labelText: 'Category'),
+                hint: Text(
+                    categories.isEmpty ? 'No categories yet' : 'No category'),
                 items: [
                   if (_selectedCategory != null)
                     const DropdownMenuItem<String>(
@@ -402,8 +497,24 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
                     ),
                   for (final c in categories)
                     DropdownMenuItem(value: c, child: Text(c)),
+                  const DropdownMenuItem<String>(
+                    value: _newCategoryValue,
+                    child: Row(
+                      children: [
+                        Icon(Icons.add, size: 18),
+                        SizedBox(width: AppTokens.space1),
+                        Text('New category…'),
+                      ],
+                    ),
+                  ),
                 ],
-                onChanged: (v) => setState(() => _selectedCategory = v),
+                onChanged: (v) {
+                  if (v == _newCategoryValue) {
+                    _createCategory();
+                  } else {
+                    setState(() => _selectedCategory = v);
+                  }
+                },
             ),
             const SizedBox(height: 24),
             _buildSectionTitle('Additional Details'),
@@ -429,7 +540,7 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
     return DecoratedBox(
       decoration: BoxDecoration(
         color: cs.surfaceContainerLow,
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(AppTokens.radiusM),
         border: Border.all(color: cs.outlineVariant),
       ),
       child: Padding(
@@ -487,7 +598,7 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
     return DecoratedBox(
       decoration: BoxDecoration(
         color: cs.surface,
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(AppTokens.radiusS),
         border: Border.all(color: cs.outlineVariant),
       ),
       child: Padding(
@@ -519,11 +630,11 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
       color: Colors.transparent,
       child: InkWell(
         onTap: () => _showPackageEditorDialog(existing: package),
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(AppTokens.radiusS),
         child: Ink(
           decoration: BoxDecoration(
             color: index.isEven ? cs.surface : cs.surfaceContainerHighest,
-            borderRadius: BorderRadius.circular(8),
+            borderRadius: BorderRadius.circular(AppTokens.radiusS),
             border: Border.all(color: cs.outlineVariant),
           ),
           child: Padding(
@@ -644,7 +755,7 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
     if (margin != null) {
       spans.add(TextSpan(text: ' · ', style: baseStyle));
       spans.add(TextSpan(
-        text: '${formatMoney(margin)}',
+        text: formatMoney(margin),
         style: baseStyle?.copyWith(
           color: margin < 0 ? cs.error : context.appExtras.success,
           fontWeight: FontWeight.w500,
@@ -680,7 +791,7 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
     if (total <= 0) {
       return DecoratedBox(
         decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(8),
+          borderRadius: BorderRadius.circular(AppTokens.radiusS),
           color: cs.surfaceContainerLow,
           border: Border.all(color: cs.outlineVariant),
         ),
@@ -699,7 +810,7 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
 
     return DecoratedBox(
       decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(AppTokens.radiusS),
         color: cs.surfaceContainerLow,
         border: Border.all(color: cs.outlineVariant),
       ),
@@ -751,7 +862,7 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
                 child: DecoratedBox(
                   decoration: BoxDecoration(
                     color: rowBg,
-                    borderRadius: BorderRadius.circular(6),
+                    borderRadius: BorderRadius.circular(AppTokens.radiusS),
                     border: Border.all(color: cs.outlineVariant),
                   ),
                   child: Padding(
@@ -865,6 +976,7 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
       text: existing != null ? '${existing.packageCount}' : '0',
     );
     final isEdit = existing != null;
+    final currencyPrefix = ref.read(moneyFormatProvider).symbol;
     await showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -894,11 +1006,11 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
                 controller: packagePriceController,
                 keyboardType:
                     const TextInputType.numberWithOptions(decimal: true),
-                decoration: const InputDecoration(
+                decoration: InputDecoration(
                   labelText: 'Selling price (optional)',
                   helperText: 'Leave empty = unit price × units',
-                  prefixText: '\$ ',
-                  border: OutlineInputBorder(),
+                  prefixText: '$currencyPrefix ',
+                  border: const OutlineInputBorder(),
                 ),
               ),
               const SizedBox(height: 16),
@@ -906,11 +1018,11 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
                 controller: packageCostPriceController,
                 keyboardType:
                     const TextInputType.numberWithOptions(decimal: true),
-                decoration: const InputDecoration(
+                decoration: InputDecoration(
                   labelText: 'Cost price (optional)',
                   helperText: 'What you pay for this package',
-                  prefixText: '\$ ',
-                  border: OutlineInputBorder(),
+                  prefixText: '$currencyPrefix ',
+                  border: const OutlineInputBorder(),
                 ),
               ),
               const SizedBox(height: 16),
@@ -1043,11 +1155,52 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
       onChanged: onChanged,
       decoration: InputDecoration(
         labelText: label,
-        border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
-        contentPadding:
-            const EdgeInsets.symmetric(horizontal: 12, vertical: 16),
         suffixIcon: suffixIcon,
       ),
+    );
+  }
+}
+
+class _NewCategoryDialog extends StatefulWidget {
+  const _NewCategoryDialog();
+
+  @override
+  State<_NewCategoryDialog> createState() => _NewCategoryDialogState();
+}
+
+class _NewCategoryDialogState extends State<_NewCategoryDialog> {
+  final _controller = TextEditingController();
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _save() {
+    final name = _controller.text.trim();
+    if (name.isEmpty) return;
+    Navigator.of(context).pop(name);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('New category'),
+      content: TextField(
+        controller: _controller,
+        autofocus: true,
+        textCapitalization: TextCapitalization.words,
+        onSubmitted: (_) => _save(),
+        decoration: const InputDecoration(labelText: 'Name'),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(onPressed: _save, child: const Text('Add')),
+      ],
     );
   }
 }

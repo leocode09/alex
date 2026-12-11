@@ -146,12 +146,6 @@ void main() {
       expect(v.truncated, isTrue);
       expect(VariancesInRange.from(log, range, cap: 3).truncated, isFalse);
     });
-
-    test('reason labels', () {
-      expect(varianceReasonLabel('variance_damage'), 'Damage');
-      expect(varianceReasonLabel('variance_shelf_life'), 'Shelf Life');
-      expect(varianceReasonLabel('sale'), 'sale');
-    });
   });
 
   group('ReportArchive', () {

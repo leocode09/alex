@@ -19,8 +19,8 @@ const double _rowHeight = 48;
 const double _headingHeight = 52;
 const double _cellWidth = 68;
 
-/// Same threshold as the Inventory page's low-stock alerts.
-const int _lowStockThreshold = StockLevels.lowThreshold;
+/// Below this body height the header collapses to just the search field.
+const double _compactBelowHeight = 480;
 
 /// Daily stock sheet (ported from Leonidas): one row per product, one column
 /// per day. Past days are read from the movement log; today's column can be
@@ -44,18 +44,41 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
 
   // AppSearchField debounces typing itself.
   void _onSearchChanged(String value) {
-    setState(() => _query = value.trim().toLowerCase());
+    setState(() => _query = value.trim());
   }
 
-  /// Rows whose product name, barcode, SKU or category matches the search.
+  // Memoised on (rows, query) so a selection tap doesn't refilter.
+  List<StockSheetRow>? _filterInput;
+  String? _filterQuery;
+  List<StockSheetRow> _filtered = const [];
+
+  /// Rows whose product matches the search ([productMatchesQuery]: name,
+  /// barcode, SKU or category).
   List<StockSheetRow> _filter(List<StockSheetRow> rows) {
-    if (_query.isEmpty) return rows;
-    bool has(String? value) =>
-        value != null && value.toLowerCase().contains(_query);
-    return rows.where((row) {
-      final p = row.product;
-      return has(p.name) || has(p.barcode) || has(p.sku) || has(p.category);
-    }).toList();
+    if (identical(rows, _filterInput) && _query == _filterQuery) {
+      return _filtered;
+    }
+    _filterInput = rows;
+    _filterQuery = _query;
+    return _filtered = _query.isEmpty
+        ? rows
+        : [
+            for (final row in rows)
+              if (productMatchesQuery(row.product, _query)) row,
+          ];
+  }
+
+  // Memoised per sheet.
+  StockSheet? _lowInput;
+  List<Product> _low = const [];
+
+  List<Product> _lowStock(StockSheet sheet) {
+    if (identical(sheet, _lowInput)) return _low;
+    _lowInput = sheet;
+    return _low = [
+      for (final row in sheet.rows)
+        if (StockLevels.needsReorder(row.product.stock)) row.product,
+    ];
   }
 
   /// One per product in today's column, so Enter can move down a row.
@@ -64,9 +87,52 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
   FocusNode _focusFor(String productId) =>
       _focusNodes.putIfAbsent(productId, FocusNode.new);
 
+  /// The frozen name column and the day rows scroll together vertically:
+  /// each list builds only the rows on screen.
+  final ScrollController _namesScroll = ScrollController();
+  final ScrollController _daysScroll = ScrollController();
+  bool _syncingScroll = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _namesScroll.addListener(() => _syncScroll(_namesScroll, _daysScroll));
+    _daysScroll.addListener(() => _syncScroll(_daysScroll, _namesScroll));
+  }
+
+  void _syncScroll(ScrollController from, ScrollController to) {
+    if (_syncingScroll || !from.hasClients || !to.hasClients) return;
+    if (to.offset == from.offset) return;
+    _syncingScroll = true;
+    to.jumpTo(from.offset.clamp(0.0, to.position.maxScrollExtent));
+    _syncingScroll = false;
+  }
+
+  /// Moves focus to today's cell of row [index], scrolling it into view
+  /// first when it is not built yet (rows are built lazily).
+  void _focusRow(List<StockSheetRow> rows, int index) {
+    final node = _focusFor(rows[index].product.id);
+    if (node.context != null) {
+      node.requestFocus();
+      return;
+    }
+    if (_daysScroll.hasClients) {
+      final position = _daysScroll.position;
+      final top = index * _rowHeight;
+      final target = (top - position.viewportDimension + _rowHeight * 2)
+          .clamp(0.0, position.maxScrollExtent);
+      _daysScroll.jumpTo(target);
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) node.requestFocus();
+    });
+  }
+
   @override
   void dispose() {
     _searchController.dispose();
+    _namesScroll.dispose();
+    _daysScroll.dispose();
     for (final node in _focusNodes.values) {
       node.dispose();
     }
@@ -105,17 +171,18 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
   }
 
   Future<bool> _saveCount(Product product, int count) async {
-    if (!await _ensureUnlocked()) return false;
+    // Read before any await: a cell that leaves the tree mid-edit (lazy
+    // rows, or the page closing) still saves its count.
+    final notifier = ref.read(productNotifierProvider.notifier);
+    if (!_unlocked && !await _ensureUnlocked()) return false;
     final previous = product.stock;
-    final saved = await ref
-        .read(productNotifierProvider.notifier)
-        .recordProductVariance(
-          product.id,
-          countedStock: count,
-          reasonCode: stockSheetCountReason,
-          referenceId: 'stock_sheet_${DateTime.now().millisecondsSinceEpoch}',
-          note: 'Daily stock sheet',
-        );
+    final saved = await notifier.recordProductVariance(
+      product.id,
+      countedStock: count,
+      reasonCode: stockSheetCountReason,
+      referenceId: 'stock_sheet_${DateTime.now().millisecondsSinceEpoch}',
+      note: 'Daily stock sheet',
+    );
     if (!saved) {
       _showMessage('Could not save the count for ${product.name}.');
     } else if (count != previous) {
@@ -231,80 +298,95 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
     }
 
     final rows = _filter(sheet.rows);
-    final low = sheet.rows
-        .map((row) => row.product)
-        .where((product) => product.stock <= _lowStockThreshold)
-        .toList();
+    final low = _lowStock(sheet);
+    final extras = context.appExtras;
+    // With the keyboard open (typing a count or a delivery) or on a short
+    // screen, the stats, low-stock notice and hint give their room to the
+    // table so the row being edited stays visible.
+    final keyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
 
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final compact =
+            keyboardOpen || constraints.maxHeight < _compactBelowHeight;
+        return _buildColumn(sheet, rows, low, selected, extras, compact);
+      },
+    );
+  }
+
+  Widget _buildColumn(
+    StockSheet sheet,
+    List<StockSheetRow> rows,
+    List<Product> low,
+    StockSheetRow? selected,
+    AppThemeExtras extras,
+    bool compact,
+  ) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Expanded(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.only(bottom: AppTokens.space3),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
+        if (!compact)
+          Padding(
+            padding: const EdgeInsets.all(AppTokens.space3),
+            child: Row(
               children: [
-                Padding(
-                  padding: const EdgeInsets.all(AppTokens.space3),
-                  child: Row(
-                    children: [
-                      _StatPanel(
-                        icon: Icons.sell_outlined,
-                        label: 'Sold today',
-                        value: '${sheet.soldToday}',
-                      ),
-                      const SizedBox(width: AppTokens.space2),
-                      _StatPanel(
-                        icon: Icons.local_shipping_outlined,
-                        label: 'Delivered today',
-                        value: '${sheet.deliveredToday}',
-                      ),
-                      const SizedBox(width: AppTokens.space2),
-                      _StatPanel(
-                        icon: Icons.warning_amber_rounded,
-                        label: 'Low or out',
-                        value: '${low.length}',
-                        isWarning: low.isNotEmpty,
-                      ),
-                    ],
-                  ),
+                _StatPanel(
+                  icon: Icons.sell_outlined,
+                  label: 'Sold today',
+                  value: '${sheet.soldToday}',
                 ),
-                if (low.isNotEmpty) _LowStockNotice(products: low),
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(AppTokens.space3, 0,
-                      AppTokens.space3, AppTokens.space3),
-                  child: AppSearchField(
-                    controller: _searchController,
-                    hintText: 'Search products…',
-                    onChanged: _onSearchChanged,
-                  ),
+                const SizedBox(width: AppTokens.space2),
+                _StatPanel(
+                  icon: Icons.local_shipping_outlined,
+                  label: 'Delivered today',
+                  value: '${sheet.deliveredToday}',
                 ),
-                if (rows.isEmpty)
-                  Padding(
-                    padding: const EdgeInsets.all(AppTokens.space3),
-                    child: Text(
-                      'No products match "${_searchController.text.trim()}".',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(color: context.appExtras.muted),
-                    ),
-                  )
-                else
-                  _buildTable(sheet, rows),
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(
-                      AppTokens.space3, AppTokens.space3, AppTokens.space3, 0),
-                  child: Text(
-                    'Type into Today to record a physical count. '
-                    'Earlier days show end-of-day stock from sales, '
-                    'deliveries and counts.',
-                    style:
-                        TextStyle(color: context.appExtras.muted, fontSize: 12),
-                  ),
+                const SizedBox(width: AppTokens.space2),
+                _StatPanel(
+                  icon: Icons.warning_amber_rounded,
+                  label: 'Low or out',
+                  value: '${low.length}',
+                  isWarning: low.isNotEmpty,
                 ),
               ],
             ),
           ),
+        if (!compact && low.isNotEmpty) _LowStockNotice(products: low),
+        Padding(
+          padding: EdgeInsets.fromLTRB(
+              AppTokens.space3,
+              compact ? AppTokens.space2 : 0,
+              AppTokens.space3,
+              AppTokens.space1),
+          child: AppSearchField(
+            controller: _searchController,
+            hintText: 'Search products…',
+            onChanged: _onSearchChanged,
+          ),
+        ),
+        if (!compact)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(
+                AppTokens.space3, 0, AppTokens.space3, AppTokens.space2),
+            child: Text(
+              'Type into Today to record a physical count. Earlier days show '
+              'end-of-day stock from sales, deliveries and counts.',
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(color: extras.muted, fontSize: 12),
+            ),
+          ),
+        Expanded(
+          child: rows.isEmpty
+              ? Padding(
+                  padding: const EdgeInsets.all(AppTokens.space3),
+                  child: Text(
+                    'No products match "${_searchController.text.trim()}".',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: extras.muted),
+                  ),
+                )
+              : _buildTable(sheet, rows),
         ),
         _DeliveryBar(
           product: selected?.product,
@@ -316,22 +398,27 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
     );
   }
 
+  /// Frozen product names on the left, days scrolling sideways on the
+  /// right; both columns are lazy lists with a fixed row height, scrolled
+  /// together (see [_syncScroll]), so only the visible rows are built.
   Widget _buildTable(StockSheet sheet, List<StockSheetRow> rows) {
     final extras = context.appExtras;
     final nameWidth = MediaQuery.sizeOf(context).width >= 600 ? 240.0 : 130.0;
+    final daysWidth = sheet.days.length * _cellWidth;
 
     Color? stripe(int index) => index.isEven ? extras.panelAlt : null;
+    void select(String productId) =>
+        setState(() => _selectedProductId = productId);
 
     return DecoratedBox(
       decoration: BoxDecoration(
-        border: Border.symmetric(
-          horizontal: BorderSide(color: extras.border, width: AppTokens.border),
+        border: Border(
+          top: BorderSide(color: extras.border, width: AppTokens.border),
         ),
       ),
       child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          // Product names stay put while the days scroll sideways.
           SizedBox(
             width: nameWidth,
             child: Column(
@@ -354,14 +441,22 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
                     ),
                   ),
                 ),
-                for (var i = 0; i < rows.length; i++)
-                  _ProductNameCell(
-                    product: rows[i].product,
-                    background: stripe(i),
-                    selected: rows[i].product.id == _selectedProductId,
-                    onTap: () =>
-                        setState(() => _selectedProductId = rows[i].product.id),
+                Expanded(
+                  child: ListView.builder(
+                    controller: _namesScroll,
+                    itemExtent: _rowHeight,
+                    itemCount: rows.length,
+                    itemBuilder: (context, i) {
+                      final product = rows[i].product;
+                      return _ProductNameCell(
+                        product: product,
+                        background: stripe(i),
+                        selected: product.id == _selectedProductId,
+                        onTap: () => select(product.id),
+                      );
+                    },
                   ),
+                ),
               ],
             ),
           ),
@@ -372,8 +467,10 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
                 scrollDirection: Axis.horizontal,
                 // Opens on today, at the right-hand end.
                 reverse: true,
-                child: ConstrainedBox(
-                  constraints: BoxConstraints(minWidth: constraints.maxWidth),
+                child: SizedBox(
+                  width: daysWidth > constraints.maxWidth
+                      ? daysWidth
+                      : constraints.maxWidth,
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
@@ -386,24 +483,30 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
                           ],
                         ),
                       ),
-                      for (var i = 0; i < rows.length; i++)
-                        Container(
-                          height: _rowHeight,
-                          color: stripe(i),
-                          child: Row(
-                            children: [
-                              for (var d = 0; d < sheet.days.length; d++)
-                                d == sheet.days.length - 1
-                                    ? _buildTodayCell(rows, i)
-                                    : _PastCell(
-                                        cell: rows[i].cells[d],
-                                        onTap: () => setState(() =>
-                                            _selectedProductId =
-                                                rows[i].product.id),
-                                      ),
-                            ],
-                          ),
+                      Expanded(
+                        child: ListView.builder(
+                          controller: _daysScroll,
+                          itemExtent: _rowHeight,
+                          itemCount: rows.length,
+                          itemBuilder: (context, i) {
+                            final row = rows[i];
+                            return Container(
+                              color: stripe(i),
+                              child: Row(
+                                children: [
+                                  for (var d = 0; d < sheet.days.length; d++)
+                                    d == sheet.days.length - 1
+                                        ? _buildTodayCell(rows, i)
+                                        : _PastCell(
+                                            cell: row.cells[d],
+                                            onTap: () => select(row.product.id),
+                                          ),
+                                ],
+                              ),
+                            );
+                          },
                         ),
+                      ),
                     ],
                   ),
                 ),
@@ -419,15 +522,14 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
     final row = rows[index];
     final product = row.product;
     final focusNode = _focusFor(product.id);
-    final next =
-        index + 1 < rows.length ? _focusFor(rows[index + 1].product.id) : null;
+    final hasNext = index + 1 < rows.length;
 
     return _TodayCell(
       key: ValueKey('today|${product.id}'),
       cell: row.cells.last,
       focusNode: focusNode,
       selected: product.id == _selectedProductId,
-      hasNext: next != null,
+      hasNext: hasNext,
       label: '${product.name}, today',
       onFocused: () {
         setState(() => _selectedProductId = product.id);
@@ -436,7 +538,7 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
       onCountChanged: (count) => _saveCount(product, count),
       // Counting goes down the column, so Enter moves to the next product.
       onSubmitted: () =>
-          next == null ? focusNode.unfocus() : next.requestFocus(),
+          hasNext ? _focusRow(rows, index + 1) : focusNode.unfocus(),
     );
   }
 }
@@ -549,7 +651,7 @@ class _ProductNameCell extends StatelessWidget {
   Widget build(BuildContext context) {
     final extras = context.appExtras;
     final isOut = product.stock <= 0;
-    final isLow = !isOut && product.stock <= _lowStockThreshold;
+    final isLow = StockLevels.isLow(product.stock);
     final color = isOut
         ? extras.danger
         : isLow
@@ -799,6 +901,11 @@ class _TodayCellState extends State<_TodayCell> {
   @override
   void dispose() {
     widget.focusNode.removeListener(_onFocusChange);
+    // Rows are built lazily: a cell scrolled away mid-edit still saves.
+    if (_edited) {
+      final value = int.tryParse(_controller.text);
+      if (value != null) widget.onCountChanged(value);
+    }
     _controller.dispose();
     super.dispose();
   }

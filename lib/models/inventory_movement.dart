@@ -41,6 +41,58 @@ class InventoryMovement {
   static bool isVarianceReason(String reason) =>
       reason.startsWith(varianceReasonPrefix);
 
+  /// Reasons a person can pick when recording a variance (stock count), as
+  /// `code → label`; stored as `variance_<code>`.
+  static const Map<String, String> varianceReasons = {
+    'count': 'Cycle Count',
+    'damage': 'Damage',
+    'theft': 'Theft',
+    'expired': 'Expired',
+    'found': 'Found Stock',
+    'correction': 'Correction',
+    'other': 'Other',
+  };
+
+  /// Human label for a stored movement [reason] — one wording for every
+  /// page (product details, inventory, reports). Unknown reasons are
+  /// title-cased (`bulk_restock` → `Bulk Restock`).
+  static String reasonLabel(String reason) {
+    if (isVarianceReason(reason)) {
+      final code = reason.substring(varianceReasonPrefix.length);
+      final label = varianceReasons[code] ?? _titleCase(code);
+      return code == 'count' ? label : 'Variance - $label';
+    }
+    switch (reason) {
+      case 'sale':
+        return 'Sale';
+      case 'sale_receipt_edit':
+        return 'Receipt Edit';
+      case 'sale_delete':
+        return 'Receipt Deleted';
+      case 'restock':
+        return 'Restock';
+      case 'bulk_restock':
+        return 'Bulk Restock';
+      case 'delivery':
+        return 'Delivery';
+      case 'stock_set':
+        return 'Manual Stock Set';
+      case 'stock_adjustment':
+        return 'Stock Adjustment';
+      default:
+        return _titleCase(reason);
+    }
+  }
+
+  static String _titleCase(String value) => value
+      .split('_')
+      .where((word) => word.isNotEmpty)
+      .map((word) => '${word[0].toUpperCase()}${word.substring(1)}')
+      .join(' ');
+
+  /// [reasonLabel] of this movement.
+  String get reasonText => reasonLabel(reason);
+
   Map<String, dynamic> toMap() {
     return {
       'id': id,

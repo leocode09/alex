@@ -15,34 +15,6 @@ bool reportQueryMatches(String query, Iterable<String?> haystacks) {
   return false;
 }
 
-/// Readable name of an inventory movement reason (`variance_damage` ->
-/// `Damage`); other reasons are returned unchanged.
-String varianceReasonLabel(String reason) {
-  if (!InventoryMovement.isVarianceReason(reason)) return reason;
-  final code = reason.substring(InventoryMovement.varianceReasonPrefix.length);
-  switch (code) {
-    case 'count':
-      return 'Cycle count';
-    case 'damage':
-      return 'Damage';
-    case 'theft':
-      return 'Theft';
-    case 'expired':
-      return 'Expired';
-    case 'found':
-      return 'Found stock';
-    case 'correction':
-      return 'Correction';
-    case 'other':
-      return 'Other';
-    default:
-      return code
-          .split('_')
-          .map((w) => w.isEmpty ? w : '${w[0].toUpperCase()}${w.substring(1)}')
-          .join(' ');
-  }
-}
-
 /// The Sales / Invoices chips and search over a period's sales.
 ///
 /// A category chip keeps the invoices that contain at least one line of

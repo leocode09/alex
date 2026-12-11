@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 
 import '../../../helpers/pin_protection.dart';
+import '../../../models/inventory_movement.dart';
 import '../../../services/pin_service.dart';
 import '../../../services/report_period.dart';
 import '../../../services/report_query.dart';
@@ -392,7 +393,7 @@ class _FilterStrip extends ConsumerWidget {
           label: 'Variance',
           value: filters.invVarianceReason,
           options: options.reasons,
-          displayLabel: varianceReasonLabel,
+          displayLabel: InventoryMovement.reasonLabel,
           onSelected: (v) =>
               notifier.update((f) => f.copyWith(invVarianceReason: v)),
         ));

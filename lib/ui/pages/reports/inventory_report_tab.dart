@@ -36,7 +36,7 @@ class InventoryReportTab extends ConsumerWidget {
           return ReportListRow(
             title: m.productName,
             value: '$sign${formatCount(m.delta)} units',
-            subtitle: '${varianceReasonLabel(m.reason)} | '
+            subtitle: '${InventoryMovement.reasonLabel(m.reason)} | '
                 'Stock ${m.stockBefore} -> ${m.stockAfter}',
           );
         }

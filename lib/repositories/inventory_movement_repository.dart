@@ -2,20 +2,76 @@ import '../models/inventory_movement.dart';
 import '../models/sync_data.dart';
 import 'json_blob_store.dart';
 
-/// Append-only stock movement log, newest first, capped at [maxEntries].
+/// Append-only stock movement log, newest first.
+///
+/// The log is pruned by age, not just by count: every movement from the
+/// last [retentionDays] days is kept (so the 30-day stock sheet stays
+/// complete even for a busy shop whose sale lines alone fill thousands of
+/// entries), and older ones only while the log holds fewer than
+/// [minEntries]. [maxEntries] is a hard ceiling that bounds the blob.
+///
+/// The log is one JSON blob rewritten on every sale, so [maxEntries] is kept
+/// close to the old 2000-entry size (about 1.3 MB at ~330 bytes a movement):
+/// the 30-day sheet stays complete for shops up to ~130 movements a day,
+/// and busier shops fall back to [historyStart] marking older days unknown.
+///
+/// Pruning always drops the oldest entries, so the kept log is the newest
+/// part of the history: anything older than the oldest kept movement may be
+/// incomplete once the log has reached [minEntries] (see [historyStart]).
 class InventoryMovementRepository {
-  /// Oldest movements beyond this many are dropped, so history older than
-  /// the oldest kept movement is incomplete once the log is full.
-  static const int maxEntries = 2000;
+  /// Movements younger than this are always kept (up to [maxEntries]).
+  static const int retentionDays = 35;
+
+  /// The newest this many are kept whatever their age, so a quiet shop
+  /// keeps a long history.
+  static const int minEntries = 2000;
+
+  /// Hard ceiling on the log size, whatever the age of the entries. Bounds
+  /// the per-sale write cost (see the class doc).
+  static const int maxEntries = 4000;
 
   static final JsonBlobStore<InventoryMovement> _store =
       JsonBlobStore.records<InventoryMovement>(
     key: 'inventory_movements',
     fromMap: InventoryMovement.fromMap,
     toMap: (m) => m.toMap(),
-    compare: (a, b) => b.createdAt.compareTo(a.createdAt),
+    compare: _newestFirst,
     maxEntries: maxEntries,
   );
+
+  static int _newestFirst(InventoryMovement a, InventoryMovement b) =>
+      b.createdAt.compareTo(a.createdAt);
+
+  /// Prunes [items] (sorted newest first) in place: keeps the newest
+  /// [minEntries], plus every movement created at or after
+  /// `now - retentionDays`, never more than [maxEntries]. Returns whether
+  /// anything was dropped.
+  static bool prune(List<InventoryMovement> items, DateTime now) {
+    if (items.length <= minEntries) return false;
+    final cutoff = now.subtract(const Duration(days: retentionDays));
+    var keep = minEntries;
+    while (keep < items.length &&
+        keep < maxEntries &&
+        !items[keep].createdAt.isBefore(cutoff)) {
+      keep++;
+    }
+    if (keep >= items.length) return false;
+    items.removeRange(keep, items.length);
+    return true;
+  }
+
+  /// Where the kept log may start to be incomplete: the oldest kept
+  /// movement once the log has reached [minEntries] (older ones may have
+  /// been pruned), otherwise null (nothing was ever dropped). Shared by the
+  /// stock sheet and sync's stock reconciliation.
+  static DateTime? historyStart(List<InventoryMovement> movements) {
+    if (movements.length < minEntries) return null;
+    DateTime? oldest;
+    for (final m in movements) {
+      if (oldest == null || m.createdAt.isBefore(oldest)) oldest = m.createdAt;
+    }
+    return oldest;
+  }
 
   Future<List<InventoryMovement>> getAllMovements() => _store.readAll();
 
@@ -27,7 +83,17 @@ class InventoryMovementRepository {
     return guardBlobWrite(
       'Inventory movement insert',
       () => _store.mutate((items) {
-        items.insertAll(0, newMovements);
+        final fresh = List<InventoryMovement>.of(newMovements)
+          ..sort(_newestFirst);
+        items.insertAll(0, fresh);
+        // New movements are nearly always the newest, so the log is already
+        // in order; only re-sort when one is older than the previous head.
+        // (The store's own normalize pass sorts once more before caching.)
+        if (items.length > fresh.length &&
+            _newestFirst(fresh.last, items[fresh.length]) > 0) {
+          items.sort(_newestFirst);
+        }
+        prune(items, DateTime.now());
         return true;
       }),
     );
@@ -49,7 +115,9 @@ class InventoryMovementRepository {
       if (!outcome.changed) return false;
       items
         ..clear()
-        ..addAll(outcome.merged);
+        ..addAll(outcome.merged)
+        ..sort(_newestFirst);
+      prune(items, DateTime.now());
       applied = [for (final m in outcome.applied) m.id];
       return true;
     });
