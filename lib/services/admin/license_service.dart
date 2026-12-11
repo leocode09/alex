@@ -61,6 +61,10 @@ class LicenseService {
 
   LicensePolicy get current => _current;
 
+  /// Emits [policy] as if the license docs had changed.
+  @visibleForTesting
+  void debugEmit(LicensePolicy policy) => _emit(policy);
+
   Stream<LicensePolicy> watch() {
     _controller ??= StreamController<LicensePolicy>.broadcast(
       onListen: () {

@@ -1,4 +1,5 @@
 import '../models/account_state.dart';
+import '../models/license_policy.dart';
 import '../services/pin_state.dart';
 import '../services/pin_features.dart';
 
@@ -15,6 +16,24 @@ class GateSnapshot {
     this.cloudSyncEnabled = true,
     this.timeTampered = false,
   });
+
+  /// The snapshot for [policy]: the license block and the Reports / Cloud
+  /// Sync feature flags come from it.
+  factory GateSnapshot.withPolicy({
+    required AccountState account,
+    required PinState pin,
+    required LicensePolicy policy,
+    bool timeTampered = false,
+  }) {
+    return GateSnapshot(
+      account: account,
+      pin: pin,
+      licenseBlocked: policy.blockReason() != null,
+      reportsEnabled: policy.isFeatureEnabled(FeatureKey.reports),
+      cloudSyncEnabled: policy.isFeatureEnabled(FeatureKey.cloudSync),
+      timeTampered: timeTampered,
+    );
+  }
 
   final AccountState account;
   final PinState pin;

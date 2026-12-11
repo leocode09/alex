@@ -16,10 +16,8 @@ import 'ui/pages/auth/pin_entry_page.dart';
 import 'ui/pages/auth/pin_preferences_page.dart';
 import 'ui/pages/auth/shop_pin_waiting_page.dart';
 import 'ui/pages/auth/splash_page.dart';
-import 'providers/license_provider.dart';
 import 'providers/account_provider.dart';
 import 'services/pin_service.dart';
-import 'models/license_policy.dart';
 import 'models/account_state.dart';
 import 'providers/time_tamper_provider.dart';
 import 'ui/pages/security/time_lock_page.dart';
@@ -134,17 +132,18 @@ final routerProvider = Provider<GoRouter>((ref) {
     account: ref.read(currentAccountStateProvider),
   ));
 
-  GateSnapshot snapshot() {
-    final policy = ref.read(currentLicensePolicyProvider);
-    return GateSnapshot(
-      account: ref.read(currentAccountStateProvider),
-      pin: pinService.current,
-      licenseBlocked: policy.blockReason() != null,
-      reportsEnabled: policy.isFeatureEnabled(FeatureKey.reports),
-      cloudSyncEnabled: policy.isFeatureEnabled(FeatureKey.cloudSync),
-      timeTampered: ref.read(timeTamperProvider) != null,
-    );
-  }
+  // The policy comes from the service, not currentLicensePolicyProvider:
+  // the router's own subscription above fires before that provider has
+  // received the new policy, and the redirect runs synchronously, so the
+  // provider would still hold the previous one. The service assigns
+  // `current` before emitting, so it is always fresh here (and matches
+  // LicenseGate).
+  GateSnapshot snapshot() => GateSnapshot.withPolicy(
+        account: ref.read(currentAccountStateProvider),
+        pin: pinService.current,
+        policy: LicenseService().current,
+        timeTampered: ref.read(timeTamperProvider) != null,
+      );
 
   final router = GoRouter(
     navigatorKey: _rootNavigatorKey,
