@@ -10,6 +10,7 @@ import '../../../models/expense.dart';
 import '../../../models/inventory_movement.dart';
 import '../../../models/product.dart';
 import '../../../models/sale.dart';
+import '../../../providers/customer_provider.dart';
 import '../../../providers/expense_provider.dart';
 import '../../../providers/inventory_movement_provider.dart';
 import '../../../providers/product_provider.dart';
@@ -325,6 +326,7 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
     final salesAsync = ref.watch(salesProvider);
     final productsAsync = ref.watch(productsProvider);
     final expensesAsync = ref.watch(expensesProvider);
+    final paymentsAsync = ref.watch(customerPaymentsProvider);
 
     return salesAsync.when(
       skipLoadingOnReload: true,
@@ -350,6 +352,14 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
           filteredSales,
           products: products,
           itemFilter: itemFilter,
+        );
+        // Cash basis: Pay Later spend counts the day it is repaid. The
+        // period end is inclusive (…23:59:59.999), the metric's exclusive.
+        final collected = ReportMetrics.collected(
+          sales: filteredSales,
+          payments: paymentsAsync.asData?.value ?? const [],
+          start: range.start,
+          end: range.end.add(const Duration(milliseconds: 1)),
         );
         final totalExpenses = filteredExpenses.fold<double>(
             0.0, (sum, expense) => sum + expense.amount);
@@ -463,6 +473,31 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
                       ? '${_formatCount(totalProductsSold)} products'
                       : '',
                   subtitleColor: context.appExtras.muted,
+                ),
+              ]),
+              const SizedBox(height: 12),
+              _buildSummaryCards([
+                _SummaryData(
+                  'Collected',
+                  _formatCurrency(collected.total),
+                  'Paid in this period',
+                  subtitleColor: context.appExtras.muted,
+                ),
+                _SummaryData(
+                  'Repayments',
+                  _formatCurrency(collected.repaid),
+                  collected.repayments > 0
+                      ? '${_formatCount(collected.repayments)} payments'
+                      : '',
+                  subtitleColor: context.appExtras.muted,
+                ),
+                _SummaryData(
+                  'Still Due',
+                  _formatCurrency(metrics.outstanding),
+                  'On these sales',
+                  subtitleColor: metrics.outstanding > 0.000001
+                      ? context.appExtras.warning
+                      : context.appExtras.muted,
                 ),
               ]),
               const SizedBox(height: 12),

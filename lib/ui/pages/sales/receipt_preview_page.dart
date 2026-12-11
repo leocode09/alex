@@ -655,14 +655,12 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
     if (_refuseReadOnly()) return;
     if (!await _editPin('Enter PIN to edit receipt details')) return;
     final ledger = _ledger();
-    final hasRepayments = await ledger.hasRepayments(_sale.id);
-    if (!context.mounted) return;
-
     final original = _sale;
-    // Moving a receipt that used credit or still has money due to another
-    // customer would leave their balances wrong, so it stays put.
-    final customerLocked =
-        original.creditApplied > 0 || original.amountDue > 0.000001;
+    // Moving a receipt that used credit, still has money due or earned a
+    // bonus to another customer would leave their balances wrong, so it
+    // stays put.
+    final customerLocked = !await ledger.canChangeCustomer(original);
+    if (!context.mounted) return;
     String? customerId = original.customerId;
     String? customerName = original.customerNameSnapshot;
     String paymentMethod = original.paymentMethod;
@@ -673,10 +671,7 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
       context: context,
       builder: (dialogContext) => StatefulBuilder(
         builder: (dialogContext, setDialogState) {
-          final methods = original.switchablePaymentMethods(
-            hasRepayments: hasRepayments,
-            customerId: customerId,
-          );
+          final methods = original.switchablePaymentMethods();
           if (!methods.contains(paymentMethod)) {
             paymentMethod = original.paymentMethod;
           }
@@ -691,7 +686,8 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
                     contentPadding: EdgeInsets.zero,
                     title: const Text('Customer'),
                     subtitle: Text(customerLocked
-                        ? '${customerName ?? 'None'} (has credit or amount due)'
+                        ? '${customerName ?? 'None'} (has credit, bonus or '
+                            'amount due)'
                         : (customerName ?? 'None')),
                     trailing: customerLocked
                         ? null
@@ -742,16 +738,6 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
                         ? null
                         : (val) => setDialogState(() => paymentMethod = val!),
                   ),
-                  if (paymentMethod == kPaymentPayLater &&
-                      original.paymentMethod != kPaymentPayLater)
-                    Padding(
-                      padding: const EdgeInsets.only(top: AppTokens.space2),
-                      child: Text(
-                        'The full ${formatMoney(original.total)} becomes due '
-                        'from ${customerName ?? 'the customer'}.',
-                        style: TextStyle(color: context.appExtras.warning),
-                      ),
-                    ),
                   const SizedBox(height: AppTokens.space3),
                   ListTile(
                     contentPadding: EdgeInsets.zero,
@@ -796,15 +782,6 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
               ),
               FilledButton(
                 onPressed: () {
-                  if (paymentMethod == kPaymentPayLater &&
-                      original.paymentMethod != kPaymentPayLater &&
-                      customerId == null) {
-                    ScaffoldMessenger.of(dialogContext).showSnackBar(
-                      const SnackBar(
-                          content: Text('Pay Later needs a customer.')),
-                    );
-                    return;
-                  }
                   Navigator.pop(
                     dialogContext,
                     original.withPaymentMethod(paymentMethod).copyWith(

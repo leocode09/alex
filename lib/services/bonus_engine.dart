@@ -98,6 +98,83 @@ class BonusEngine {
 
   // ======================= SALES =======================
 
+  /// Records the store credit [sale] spends (`credit-<saleId>`, redeem,
+  /// negative), whether or not the customer record is on this phone. The
+  /// sale ledger writes it before the sale itself, so a sale with credit
+  /// never exists without its redeem line. A repeat replaces the line.
+  Future<void> recordCreditSpent(Sale sale) async {
+    final customerId = sale.customerId;
+    if (customerId == null || sale.creditApplied <= _epsilon) return;
+    await _insert(CustomerCreditEntry(
+      id: CreditEntryIds.redeem(sale.id),
+      customerId: customerId,
+      type: CustomerCreditEntryType.redeem,
+      amount: -sale.creditApplied,
+      saleId: sale.id,
+      reason: 'Applied at checkout',
+      createdAt: _clock(),
+    ));
+  }
+
+  /// Gives back the credit [recordCreditSpent] took for a sale that was
+  /// then not saved (`reversal-<saleId>`; checkout uses a new sale id per
+  /// attempt, so the id is never reused).
+  Future<void> returnUnbookedCredit(Sale sale) async {
+    final customerId = sale.customerId;
+    if (customerId == null || sale.creditApplied <= _epsilon) return;
+    await _insert(CustomerCreditEntry(
+      id: CreditEntryIds.reversal(sale.id),
+      customerId: customerId,
+      type: CustomerCreditEntryType.redeem,
+      amount: sale.creditApplied,
+      saleId: sale.id,
+      reason: 'Sale not saved',
+      createdAt: _clock(),
+    ));
+  }
+
+  /// Whether no bonus is tied to [sale] in its customer's ledger (the
+  /// grant at checkout, an edit's grant, or a repayment's grant, net of
+  /// take-backs).
+  Future<bool> saleHasNoBonus(Sale sale) async {
+    final customerId = sale.customerId;
+    if (customerId == null) return true;
+    var bonus = 0.0;
+    for (final e in await _creditRepo.entriesForCustomer(customerId)) {
+      if (e.type == CustomerCreditEntryType.bonus && e.saleId == sale.id) {
+        bonus += e.amount;
+      }
+    }
+    return bonus <= _epsilon;
+  }
+
+  /// A receipt moved from [oldSale]'s customer to [newSale]'s (already
+  /// saved): the purchase and its spend leave the old customer's totals
+  /// and join the new one's. Credit and bonus are not moved: the sale
+  /// ledger only allows the move for receipts without either.
+  Future<void> moveSaleCustomer(Sale oldSale, Sale newSale) async {
+    final from = oldSale.customerId;
+    final to = newSale.customerId;
+    if (from == to) return;
+    final now = _clock();
+    if (from != null) {
+      await _refreshStored(
+        from,
+        purchasesDelta: -1,
+        spendDelta: -CustomerLedger.preCreditNet(oldSale),
+        now: now,
+      );
+    }
+    if (to != null) {
+      await _refreshStored(
+        to,
+        purchasesDelta: 1,
+        spendDelta: CustomerLedger.preCreditNet(newSale),
+        now: now,
+      );
+    }
+  }
+
   /// Customer effects of a sale that was just saved: the credit it spent
   /// (`credit-<saleId>`), a bonus if the rule's threshold is crossed
   /// (`bonus-<saleId>`), and one more purchase in the lifetime totals.

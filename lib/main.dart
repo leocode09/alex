@@ -2,7 +2,9 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'models/sync_data.dart';
 import 'providers/receipt_provider.dart';
+import 'repositories/sale_repository.dart';
 import 'providers/theme_mode_provider.dart';
 import 'routes.dart';
 import 'services/admin/admin_auth_service.dart';
@@ -12,6 +14,7 @@ import 'services/admin/license_service.dart';
 import 'services/admin/usage_recorder.dart';
 import 'services/cloud/firebase_init.dart';
 import 'services/identity_label.dart';
+import 'services/sync_event_bus.dart';
 import 'services/update_service.dart';
 import 'ui/themes/app_theme.dart';
 import 'ui/widgets/sync_coordinator_scope.dart';
@@ -59,6 +62,7 @@ void main() async {
 Future<void> _bootstrapBackgroundServices() async {
   // Shop currency for money formatted outside widgets (printing).
   unawaited(ReceiptSettings.restoreMoneyFormat());
+  unawaited(_repairRepaymentRows());
   await IdentityLabel.initialize();
   await FirebaseInit.ensureInitialized();
   unawaited(AdminAuthService().clearStaleSession());
@@ -79,6 +83,23 @@ Future<void> _bootstrapBackgroundServices() async {
   // awaiting FirebaseInit.ensureInitialized() in its reattach path.
   if (FirebaseInit.available) {
     unawaited(LicenseService().refresh());
+  }
+}
+
+/// Rebuilds receipts' paid amounts from the payment log once per start,
+/// repairing a crash or failed write between a repayment's log entry and
+/// its sale rows (on a phone without sync no import would do it).
+Future<void> _repairRepaymentRows() async {
+  try {
+    final raised = await SaleRepository().reconcilePayments();
+    if (raised.isNotEmpty) {
+      SyncEventBus.instance.emit(
+        reason: 'payments_reconciled',
+        collections: {SyncCollections.sales},
+      );
+    }
+  } catch (e) {
+    debugPrint('Repayment repair skipped: $e');
   }
 }
 

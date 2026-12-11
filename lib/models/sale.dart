@@ -102,40 +102,32 @@ class Sale {
   /// * While money is still due the method is locked: a payment has to be
   ///   recorded first (the amount due belongs to the payment log, and
   ///   relabelling it as Card or Cash would hide it).
-  /// * A sale paid in full may move between the paid methods, and to Pay
-  ///   Later only when a customer is linked and no repayment was ever
-  ///   recorded for it ([hasRepayments]: the payment log would raise the
-  ///   paid amount straight back).
+  /// * A sale paid in full may move between the paid methods, never to
+  ///   Pay Later: that would book money already collected as due again.
+  ///   Whether a "paid" sale was really paid at checkout cannot be proven
+  ///   (older versions raised `amountPaid` on repayment without writing a
+  ///   payment log entry, and let any method be relabelled), so a sale
+  ///   rung up with the wrong method is deleted and rung up again.
   ///
   /// The current method is always included, so a legacy value ('Other')
   /// still shows.
-  List<String> switchablePaymentMethods({
-    required bool hasRepayments,
-    String? customerId,
-  }) {
+  List<String> switchablePaymentMethods() {
     if (!isPaidInFull) return [paymentMethod];
-    final linked = (customerId ?? this.customerId) != null;
     return <String>{
       for (final m in kPaymentMethods)
-        if (m != kPaymentPayLater ||
-            paymentMethod == kPaymentPayLater ||
-            (linked && !hasRepayments))
-          m,
+        if (m != kPaymentPayLater) m,
       paymentMethod,
     }.toList();
   }
 
   /// This sale relabelled as paid by [method] (see
-  /// [switchablePaymentMethods]). Moving a paid sale to Pay Later books
-  /// the whole total as due; leaving Cash drops the cash and change
-  /// figures. What was paid is otherwise kept.
+  /// [switchablePaymentMethods]); what was paid is kept. Leaving Cash
+  /// drops the cash and change figures.
   Sale withPaymentMethod(String method) {
     if (method == paymentMethod) return this;
-    final toPayLater = method == kPaymentPayLater;
     final keepCash = method == kPaymentCash && paymentMethod == kPaymentCash;
     return copyWith(
       paymentMethod: method,
-      amountPaid: toPayLater ? 0.0 : amountPaid,
       cashReceived: keepCash ? cashReceived : null,
       change: keepCash ? change : null,
     );

@@ -1,5 +1,30 @@
+import '../models/customer_payment_entry.dart';
 import '../models/product.dart';
 import '../models/sale.dart';
+import 'customer_ledger.dart';
+
+/// Money taken in during a period (cash basis): what the period's sales
+/// collected at checkout plus every repayment recorded in the period,
+/// whatever day its receipt was booked.
+class CollectedMetrics {
+  const CollectedMetrics({
+    required this.upFront,
+    required this.repaid,
+    required this.repayments,
+  });
+
+  /// Paid at checkout on sales booked in the period.
+  final double upFront;
+
+  /// Collected by repayments recorded in the period (store credit kept
+  /// from an overpayment included).
+  final double repaid;
+
+  /// Number of repayments recorded in the period.
+  final int repayments;
+
+  double get total => upFront + repaid;
+}
 
 /// Payment-method line of the sales report.
 class PaymentMetrics {
@@ -165,6 +190,41 @@ abstract final class ReportMetrics {
       estimatedCostItems: estimated,
       missingCostItems: missing,
       paymentBreakdown: payments,
+    );
+  }
+
+  /// Money collected in `[start, end)` ([CollectedMetrics]). [sales] may
+  /// hold sales outside the window (they are skipped); [payments] are all
+  /// known repayments (needed to tell a sale's up-front part from what was
+  /// repaid later).
+  static CollectedMetrics collected({
+    required Iterable<Sale> sales,
+    required Iterable<CustomerPaymentEntry> payments,
+    required DateTime start,
+    required DateTime end,
+  }) {
+    final paymentList = payments.toList();
+    final allocations = PaymentLedger.allocationsBySale(paymentList);
+    var upFront = 0.0;
+    for (final sale in sales) {
+      if (sale.createdAt.isBefore(start) || !sale.createdAt.isBefore(end)) {
+        continue;
+      }
+      upFront += PaymentLedger.upFrontPaid(
+          sale, allocations[sale.id] ?? const <PaymentAllocation>[]);
+    }
+    final seen = <String>{};
+    var count = 0;
+    for (final p in paymentList) {
+      if (!seen.add(p.id)) continue;
+      if (p.createdAt.isBefore(start) || !p.createdAt.isBefore(end)) continue;
+      count++;
+    }
+    return CollectedMetrics(
+      upFront: upFront,
+      repaid: PaymentLedger.collectedBetween(
+          {for (final p in paymentList) p.id: p}.values, start, end),
+      repayments: count,
     );
   }
 

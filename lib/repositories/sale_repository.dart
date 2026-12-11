@@ -549,13 +549,25 @@ class SaleRepository {
     if (!await CustomerPaymentRepository().insertEntry(payment)) {
       throw StateError('Could not save the payment.');
     }
-    // A failed row write is repaired by the next [reconcilePayments]: the
-    // payment itself is already on record.
-    final saved = <Sale>[];
+    // The payment itself is already on record: a row that could not be
+    // written is rebuilt from it straight away ([reconcilePayments]), so
+    // the receipt does not keep showing as due and get paid twice. Rows
+    // still failing are repaired by the reconcile at start-up and after
+    // each sync import.
+    final failed = <String>{};
     for (final sale in updatedSales) {
-      await updateSale(sale);
-      saved.add((await getSaleById(sale.id)) ?? sale);
+      if (!await updateSale(sale)) failed.add(sale.id);
     }
+    if (failed.isNotEmpty) {
+      try {
+        await reconcilePayments(saleIds: failed);
+      } catch (e) {
+        debugPrint('SaleRepository: payment rows not repaired yet: $e');
+      }
+    }
+    final saved = <Sale>[
+      for (final sale in updatedSales) (await getSaleById(sale.id)) ?? sale,
+    ];
     return CustomerPaymentResult(
       updatedSales: saved,
       leftover: leftover,

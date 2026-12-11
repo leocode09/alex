@@ -119,25 +119,36 @@ void main() {
       expect(await service.getPrintCount('b'), 2);
     });
 
-    test('keeps at most maxEntries counts, dropping the oldest', () async {
-      final service = ReceiptPrintService();
-      for (var i = 0; i < ReceiptPrintService.maxEntries + 3; i++) {
+    test('drops counts by age, not by number', () async {
+      var now = DateTime(2026, 1, 1);
+      final service = ReceiptPrintService(clock: () => now);
+      // A busy shop: thousands of receipts in a few days all keep their
+      // count, so none reprints as a second original.
+      for (var i = 0; i < 2100; i++) {
         await service.markPrinted('s$i', printNumber: 1);
       }
+      expect(await service.getPrintCount('s0'), 1);
+      expect(await service.getPrintCount('s2099'), 1);
+
+      now = now.add(ReceiptPrintService.maxAge + const Duration(days: 1));
+      await service.markPrinted('fresh', printNumber: 1);
       expect(await service.getPrintCount('s0'), 0);
-      expect(await service.getPrintCount('s2'), 0);
-      expect(await service.getPrintCount('s3'), 1);
-      expect(
-          await service
-              .getPrintCount('s${ReceiptPrintService.maxEntries + 2}'),
-          1);
+      expect(await service.getPrintCount('fresh'), 1);
+    });
+
+    test('reads counts saved by older versions', () async {
+      SharedPreferences.setMockInitialValues({
+        'receipt_print_counts': '{"old":2}',
+      });
+      final service = ReceiptPrintService();
+      expect(await service.getPrintCount('old'), 2);
+      await service.markPrinted('new', printNumber: 1);
+      expect(await service.getPrintCount('old'), 2);
+      expect(await service.getPrintCount('new'), 1);
     });
   });
 
-  test('chunk size follows the negotiated MTU within bounds', () {
-    expect(PrinterService.chunkSizeForMtu(23), 20);
-    expect(PrinterService.chunkSizeForMtu(10), 20);
-    expect(PrinterService.chunkSizeForMtu(80), 77);
-    expect(PrinterService.chunkSizeForMtu(512), 100);
+  test('BLE writes stay at 20 bytes', () {
+    expect(PrinterService.chunkSize, 20);
   });
 }

@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../helpers/pin_protection.dart';
 import '../../../models/customer.dart';
 import '../../../models/customer_credit_entry.dart';
+import '../../../models/customer_payment_entry.dart';
 import '../../../models/sale.dart';
 import '../../../providers/customer_provider.dart';
 import '../../../providers/sale_provider.dart';
@@ -38,6 +39,7 @@ class CustomerProfilePage extends ConsumerWidget {
     final entriesAsync = ref.watch(creditEntriesForCustomerProvider(customerId));
     final unpaidAsync = ref.watch(customerUnpaidSalesProvider(customerId));
     final amountDueAsync = ref.watch(customerAmountDueProvider(customerId));
+    final paymentsAsync = ref.watch(paymentsForCustomerProvider(customerId));
     final extras = context.appExtras;
 
     return AppPageScaffold(
@@ -132,6 +134,8 @@ class CustomerProfilePage extends ConsumerWidget {
           }
           final customerSales = salesAsync.asData?.value ?? const <Sale>[];
           final entries = entriesAsync.asData?.value ?? [];
+          final payments = paymentsAsync.asData?.value ??
+              const <CustomerPaymentEntry>[];
           return Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -213,6 +217,22 @@ class CustomerProfilePage extends ConsumerWidget {
                     defaultAmount: amountDueAsync.asData?.value ?? 0,
                   );
                 },
+              ),
+              const SizedBox(height: AppTokens.space4),
+              const AppSectionHeader(title: 'Payments'),
+              AppPanel(
+                child: payments.isEmpty
+                    ? Padding(
+                        padding: const EdgeInsets.all(AppTokens.space2),
+                        child: Text('No payments recorded yet.',
+                            style: TextStyle(color: extras.muted)),
+                      )
+                    : Column(
+                        children: payments
+                            .take(20)
+                            .map((p) => _PaymentRow(payment: p))
+                            .toList(),
+                      ),
               ),
               const SizedBox(height: AppTokens.space4),
               const AppSectionHeader(title: 'Spending History'),
@@ -544,6 +564,43 @@ class _UnpaidSaleRow extends StatelessWidget {
           ),
         ],
       ),
+    );
+  }
+}
+
+/// One recorded repayment: when, how much, and how many receipts it
+/// settled (plus any overpayment kept as store credit).
+class _PaymentRow extends StatelessWidget {
+  final CustomerPaymentEntry payment;
+  const _PaymentRow({required this.payment});
+
+  @override
+  Widget build(BuildContext context) {
+    final extras = context.appExtras;
+    final d = payment.createdAt;
+    final date =
+        '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+    final time =
+        '${d.hour.toString().padLeft(2, '0')}:${d.minute.toString().padLeft(2, '0')}';
+    final receipts = payment.allocations.length;
+    final parts = <String>[
+      if (receipts > 0) '$receipts receipt${receipts == 1 ? '' : 's'}',
+      if (payment.creditedAmount > 0.000001)
+        '${formatMoney(payment.creditedAmount)} kept as credit',
+      if ((payment.note ?? '').isNotEmpty) payment.note!,
+    ];
+    return ListTile(
+      contentPadding: EdgeInsets.zero,
+      dense: true,
+      leading: Icon(Icons.payments_outlined, color: extras.success, size: 20),
+      title: Text(formatMoney(payment.collected)),
+      subtitle: parts.isEmpty
+          ? null
+          : Text(parts.join(' · '),
+              style: TextStyle(color: extras.muted, fontSize: 12)),
+      trailing: Text('$date\n$time',
+          textAlign: TextAlign.right,
+          style: TextStyle(color: extras.muted, fontSize: 12)),
     );
   }
 }

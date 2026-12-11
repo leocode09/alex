@@ -33,49 +33,33 @@ void main() {
   group('switchablePaymentMethods', () {
     test('locked while money is due', () {
       final sale = _sale(method: kPaymentPayLater, paid: 0);
-      expect(sale.switchablePaymentMethods(hasRepayments: false),
-          [kPaymentPayLater]);
+      expect(sale.switchablePaymentMethods(), [kPaymentPayLater]);
       final partial = _sale(paid: 40);
-      expect(partial.switchablePaymentMethods(hasRepayments: false),
-          [kPaymentCash]);
+      expect(partial.switchablePaymentMethods(), [kPaymentCash]);
     });
 
-    test('a paid sale with a customer may move to Pay Later', () {
-      expect(_sale().switchablePaymentMethods(hasRepayments: false),
-          kPaymentMethods);
+    test('a paid sale moves between paid methods, never to Pay Later', () {
+      // A sale that looks paid may hold repayments an older version made
+      // without a payment log entry: Pay Later would book them due again.
+      expect(_sale().switchablePaymentMethods(),
+          [kPaymentCash, kPaymentCard, kPaymentMobileMoney]);
+      expect(_sale(cash: 40).switchablePaymentMethods(),
+          isNot(contains(kPaymentPayLater)));
     });
 
-    test('no Pay Later without a customer or after a repayment', () {
+    test('a repaid Pay Later sale may be relabelled as paid', () {
       expect(
-          _sale(customerId: null)
-              .switchablePaymentMethods(hasRepayments: false),
-          isNot(contains(kPaymentPayLater)));
-      expect(_sale().switchablePaymentMethods(hasRepayments: true),
-          isNot(contains(kPaymentPayLater)));
-      // The customer picked in the same dialog counts.
-      expect(
-          _sale(customerId: null).switchablePaymentMethods(
-              hasRepayments: false, customerId: 'c2'),
-          contains(kPaymentPayLater));
+          _sale(method: kPaymentPayLater, paid: 100).switchablePaymentMethods(),
+          containsAll([kPaymentCash, kPaymentPayLater]));
     });
 
     test('a legacy method stays listed', () {
-      expect(
-          _sale(method: 'Other').switchablePaymentMethods(hasRepayments: false),
+      expect(_sale(method: 'Other').switchablePaymentMethods(),
           contains('Other'));
     });
   });
 
   group('withPaymentMethod', () {
-    test('Pay Later books the whole total as due and drops cash', () {
-      final moved =
-          _sale(cash: 120, change: 20).withPaymentMethod(kPaymentPayLater);
-      expect(moved.amountPaid, 0);
-      expect(moved.amountDue, 100);
-      expect(moved.cashReceived, isNull);
-      expect(moved.change, isNull);
-    });
-
     test('moving between paid methods keeps it paid', () {
       final moved = _sale(cash: 120, change: 20).withPaymentMethod(kPaymentCard);
       expect(moved.paymentMethod, kPaymentCard);

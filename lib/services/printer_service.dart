@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:math' as math;
 
 import 'package:esc_pos_utils/esc_pos_utils.dart';
 import 'package:flutter/foundation.dart';
@@ -28,21 +27,11 @@ class PrinterService {
 
   StreamSubscription<BluetoothConnectionState>? _connectionSub;
 
-  /// Bytes per BLE write: from the negotiated MTU after connecting
-  /// ([chunkSizeForMtu]), back to [minChunkSize] after any failed write.
-  int _chunkSize = minChunkSize;
-
-  /// Always fits: the default BLE MTU (23) minus the 3-byte ATT header.
-  static const int minChunkSize = 20;
-
-  /// Cheap printers drop data from long bursts, so chunks stay small even
-  /// on a large MTU.
-  static const int maxChunkSize = 100;
-
-  /// Write size for a negotiated [mtu]: the payload it allows (MTU - 3),
-  /// kept between [minChunkSize] and [maxChunkSize].
-  static int chunkSizeForMtu(int mtu) =>
-      math.max(minChunkSize, math.min(mtu - 3, maxChunkSize));
+  /// Bytes per BLE write. Fixed at 20 (the default BLE MTU of 23 minus
+  /// the 3-byte ATT header): cheap thermal printers silently drop bytes
+  /// from bigger bursts sent without response, so a larger MTU-based size
+  /// stays off until it has been tested on real printers.
+  static const int chunkSize = 20;
 
   /// Print jobs run one at a time: back-to-back auto-prints, or an
   /// auto-print plus a manual reprint, must not interleave BLE writes.
@@ -117,20 +106,14 @@ class PrinterService {
       await device.connect(autoConnect: false);
       _connectedDevice = device;
 
-      // Ask for a larger MTU (Android; iOS negotiates by itself). Writes
-      // then go in bigger chunks; any failed write drops back to 20 bytes.
-      _chunkSize = minChunkSize;
+      // Request MTU for faster transmission (optional, may fail on some
+      // devices). Writes stay at [chunkSize] whatever is negotiated.
       if (Platform.isAndroid) {
         try {
           await device.requestMtu(512);
         } catch (e) {
           debugPrint('MTU request failed (non-critical): $e');
         }
-      }
-      try {
-        _chunkSize = chunkSizeForMtu(device.mtuNow);
-      } catch (_) {
-        _chunkSize = minChunkSize;
       }
 
       // Small delay to ensure connection is stable before discovering services
@@ -526,8 +509,6 @@ class PrinterService {
     } catch (e) {
       debugPrint('Print failed ($e); reconnecting and retrying once...');
       _writeCharacteristic = null;
-      // Resend in the smallest chunks: the larger size may be the cause.
-      _chunkSize = minChunkSize;
       await _ensureReady();
       await _writeAllChunks(bytes);
     }
@@ -547,8 +528,6 @@ class PrinterService {
     debugPrint('Sending ${dataToSend.length} bytes to printer...');
     debugPrint('Using characteristic: ${_writeCharacteristic!.uuid}');
     debugPrint('Write without response: $_useWriteWithoutResponse');
-
-    final chunkSize = _chunkSize;
 
     for (var i = 0; i < dataToSend.length; i += chunkSize) {
       var end = (i + chunkSize < dataToSend.length)
@@ -575,7 +554,6 @@ class PrinterService {
           await Future.delayed(const Duration(milliseconds: 50));
         } catch (e2) {
           debugPrint('Fallback write also failed: $e2');
-          _chunkSize = minChunkSize;
           throw Exception('Failed to print: $e');
         }
       }

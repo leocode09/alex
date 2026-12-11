@@ -5,7 +5,6 @@ import '../models/sync_data.dart';
 import '../repositories/product_repository.dart';
 import '../repositories/sale_repository.dart';
 import '../utils/money_format.dart';
-import '../repositories/customer_payment_repository.dart';
 import 'bonus_engine.dart';
 import 'data_sync_triggers.dart';
 import 'receipt_print_service.dart';
@@ -68,18 +67,15 @@ class SaleLedgerService {
     ProductRepository? productRepository,
     SaleRepository? saleRepository,
     BonusEngine? bonusEngine,
-    CustomerPaymentRepository? paymentRepository,
     void Function(String reason)? syncTrigger,
   })  : _products = productRepository ?? ProductRepository(),
         _sales = saleRepository ?? SaleRepository(),
-        _payments = paymentRepository ?? CustomerPaymentRepository(),
         _bonusOverride = bonusEngine,
         _syncTrigger = syncTrigger ??
             ((reason) => DataSyncTriggers.trigger(reason: reason));
 
   final ProductRepository _products;
   final SaleRepository _sales;
-  final CustomerPaymentRepository _payments;
   final BonusEngine? _bonusOverride;
   final void Function(String reason) _syncTrigger;
 
@@ -138,15 +134,43 @@ class SaleLedgerService {
       }
     }
 
-    await _writeWithStock(
-      saleId: sale.id,
-      oldItems: const <SaleItem>[],
-      newItems: sale.items,
-      reason: 'sale',
-      note: 'Stock deducted from sale',
-      write: () => _sales.insertSale(sale),
-      failure: 'Failed to save sale.',
-    );
+    // The credit spent is recorded before anything else, whether or not
+    // the customer record is on this phone: a sale saved with credit but
+    // no redeem line would let the credit be spent again, and a later
+    // edit or delete would hand back credit that was never taken.
+    final spendsCredit = customerId != null && sale.creditApplied > _epsilon;
+    if (spendsCredit) {
+      try {
+        await _withRetry(() => _bonus.recordCreditSpent(sale));
+      } catch (e) {
+        debugPrint('SaleLedgerService: credit spend not recorded: $e');
+        throw const SaleLedgerException(
+            'The store credit used could not be recorded, so the sale was '
+            'not saved. Try again.');
+      }
+    }
+
+    try {
+      await _writeWithStock(
+        saleId: sale.id,
+        oldItems: const <SaleItem>[],
+        newItems: sale.items,
+        reason: 'sale',
+        note: 'Stock deducted from sale',
+        write: () => _sales.insertSale(sale),
+        failure: 'Failed to save sale.',
+      );
+    } catch (_) {
+      if (spendsCredit) {
+        try {
+          await _withRetry(() => _bonus.returnUnbookedCredit(sale));
+          _customerChanged('customer_updated');
+        } catch (e) {
+          debugPrint('SaleLedgerService: unbooked credit not returned: $e');
+        }
+      }
+      rethrow;
+    }
 
     var saved = sale;
     String? warning;
@@ -179,11 +203,14 @@ class SaleLedgerService {
   /// the money consistent), moving stock by the difference, then adjusts
   /// the customer (credit returned, spend, bonus re-evaluated). Throws
   /// [SaleLedgerException] when nothing was changed.
+  ///
+  /// The stored row is the base, not the page's copy of [sale]: a
+  /// repayment synced in while the receipt was open must not be undone.
   Future<SaleWriteResult> updateSaleItems(
-    Sale sale,
+    Sale page,
     List<SaleItem> newItems,
   ) async {
-    await _requireLocal(sale);
+    final sale = await _requireLocal(page);
     final updated = sale.withEditedItems(newItems);
     await _writeWithStock(
       saleId: sale.id,
@@ -225,8 +252,8 @@ class SaleLedgerService {
   /// exist are skipped and counted), the row is deleted with a tombstone,
   /// and the customer's credit, bonus and totals are reversed. Throws
   /// [SaleLedgerException] when nothing was deleted.
-  Future<SaleDeleteResult> deleteSale(Sale sale) async {
-    await _requireLocal(sale);
+  Future<SaleDeleteResult> deleteSale(Sale page) async {
+    final sale = await _requireLocal(page);
     final existing = {for (final p in await _products.getAllProducts()) p.id};
     final missing = baseUnitsByProduct(sale.items)
         .keys
@@ -269,56 +296,79 @@ class SaleLedgerService {
 
   // ======================= DETAILS =======================
 
-  /// Whether a repayment was ever recorded against [saleId] (the payment
-  /// log would raise its paid amount back after a switch to Pay Later).
-  Future<bool> hasRepayments(String saleId) async {
-    for (final entry in await _payments.getAll()) {
-      if (entry.saleIds.contains(saleId)) return true;
-    }
-    return false;
-  }
+  /// Whether [sale]'s customer may be changed or cleared. Not when it used
+  /// store credit or still has money due (their balances would be left
+  /// wrong), nor when it earned a bonus (the bonus would stay with the
+  /// old customer; checked on the sale and in the customer's ledger).
+  Future<bool> canChangeCustomer(Sale sale) async =>
+      sale.creditApplied <= _epsilon &&
+      sale.amountDue <= _epsilon &&
+      sale.bonusEarned <= _epsilon &&
+      await _bonus.saleHasNoBonus(sale);
 
-  /// Saves receipt details edited without touching its lines (customer,
-  /// payment method, date). When what was paid changed (a paid sale moved
-  /// to Pay Later) the customer's bonus is re-checked, as for an edit.
-  /// Throws [SaleLedgerException] when the receipt is not on this phone
-  /// or could not be saved.
-  Future<SaleWriteResult> updateSaleDetails(Sale sale, Sale updated) async {
-    await _requireLocal(sale);
-    if (updated.paymentMethod == kPaymentPayLater &&
-        sale.paymentMethod != kPaymentPayLater &&
-        updated.customerId == null) {
-      throw const SaleLedgerException(
-          'Pay Later needs a customer on the receipt.');
+  /// Saves receipt details edited without touching its lines: customer,
+  /// payment method, date. Only the fields that differ between [page] and
+  /// [updated] are applied, onto the stored row (a repayment synced in
+  /// meanwhile is kept). The payment method may only change as
+  /// [Sale.switchablePaymentMethods] allows, so what was paid never
+  /// changes. A customer change moves the purchase out of the old
+  /// customer's totals and into the new one's.
+  /// Throws [SaleLedgerException] when the receipt is not on this phone,
+  /// the change is not allowed, or it could not be saved.
+  Future<SaleWriteResult> updateSaleDetails(Sale page, Sale updated) async {
+    final stored = await _requireLocal(page);
+
+    var next = stored;
+    if (updated.paymentMethod != page.paymentMethod &&
+        updated.paymentMethod != stored.paymentMethod) {
+      if (!stored.switchablePaymentMethods().contains(updated.paymentMethod)) {
+        throw SaleLedgerException(stored.isPaidInFull
+            ? 'A paid receipt cannot be moved to ${updated.paymentMethod}. '
+                'Delete it and ring the sale up again instead.'
+            : 'Record a payment to settle what is due first.');
+      }
+      next = next.withPaymentMethod(updated.paymentMethod);
     }
-    if (!await _sales.updateSale(updated)) {
+
+    final customerChanged = updated.customerId != page.customerId &&
+        updated.customerId != stored.customerId;
+    if (customerChanged) {
+      if (!await canChangeCustomer(stored)) {
+        throw const SaleLedgerException(
+            'This receipt used store credit, has money due or earned a '
+            'bonus, so its customer cannot be changed.');
+      }
+      next = next.copyWith(
+        customerId: updated.customerId,
+        customerNameSnapshot: updated.customerNameSnapshot,
+      );
+    } else if (updated.customerNameSnapshot != page.customerNameSnapshot &&
+        updated.customerId == stored.customerId) {
+      next = next.copyWith(customerNameSnapshot: updated.customerNameSnapshot);
+    }
+
+    if (!updated.createdAt.isAtSameMomentAs(page.createdAt)) {
+      next = next.copyWith(createdAt: updated.createdAt);
+    }
+
+    if (!await _sales.updateSale(next)) {
       throw const SaleLedgerException('Failed to update receipt.');
     }
 
-    var saved = updated;
     String? warning;
-    final paidChanged =
-        (updated.amountPaid - sale.amountPaid).abs() > _epsilon;
-    if (paidChanged && updated.customerId != null) {
+    if (customerChanged) {
       try {
-        final bonusDelta = await _bonus.adjustForEditedSale(sale, updated);
-        if (bonusDelta != null && bonusDelta.abs() > _epsilon) {
-          final earned = sale.bonusEarned + bonusDelta;
-          saved = updated.copyWith(bonusEarned: earned > 0 ? earned : 0);
-          await _sales.updateSale(saved);
-        }
+        await _withRetry(() => _bonus.moveSaleCustomer(stored, next));
       } catch (e) {
-        debugPrint('SaleLedgerService: customer details adjust failed: $e');
-        warning = 'Receipt updated, but the customer\'s rewards could not '
+        debugPrint('SaleLedgerService: customer move failed: $e');
+        warning = 'Receipt updated, but the customers\' totals could not '
             'be updated.';
       }
-    }
-    if (sale.customerId != null || updated.customerId != null) {
-      _customerChanged('customer_updated', sales: paidChanged);
+      _customerChanged('customer_updated', sales: true);
     }
     _syncTrigger('receipt_details_updated');
     return SaleWriteResult(
-      sale: (await _sales.getSaleById(sale.id)) ?? saved,
+      sale: (await _sales.getSaleById(stored.id)) ?? next,
       customerWarning: warning,
     );
   }
@@ -371,14 +421,16 @@ class SaleLedgerService {
 
   // ======================= INTERNALS =======================
 
-  /// Refuses receipts this phone does not hold (cloud-only history):
-  /// moving stock for them would corrupt the counts.
-  Future<void> _requireLocal(Sale sale) async {
-    if (await _sales.getSaleById(sale.id) == null) {
+  /// The stored row of [sale]. Refuses receipts this phone does not hold
+  /// (cloud-only history): moving stock for them would corrupt the counts.
+  Future<Sale> _requireLocal(Sale sale) async {
+    final stored = await _sales.getSaleById(sale.id);
+    if (stored == null) {
       throw const SaleLedgerException(
           'This receipt is not stored on this phone, so it cannot be '
           'changed here.');
     }
+    return stored;
   }
 
   /// Applies the stock change of [oldItems] -> [newItems],

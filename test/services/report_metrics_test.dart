@@ -1,3 +1,4 @@
+import 'package:alex/models/customer_payment_entry.dart';
 import 'package:alex/models/product.dart';
 import 'package:alex/models/sale.dart';
 import 'package:alex/services/report_metrics.dart';
@@ -118,5 +119,74 @@ void main() {
     expect(v.retail, 48);
     expect(v.cost, 24);
     expect(v.missingCostUnits, 0);
+  });
+
+  group('collected', () {
+    final start = DateTime(2026, 12, 1);
+    final end = DateTime(2026, 12, 2);
+
+    test('counts up-front payments of the period and repayments made in it',
+        () {
+      // Booked yesterday as Pay Later, repaid 30 today: counts today.
+      final old = _sale('old', [_item('p', 1, 100)],
+          paid: 30, method: 'Pay Later', at: DateTime(2026, 11, 30));
+      // Booked today, 40 cash up front, 20 repaid today.
+      final today = _sale('today', [_item('p', 1, 100)],
+          paid: 60, at: DateTime(2026, 12, 1, 9));
+      final cash = _sale('cash', [_item('p', 1, 50)],
+          at: DateTime(2026, 12, 1, 10));
+      final payments = [
+        CustomerPaymentEntry(
+          id: 'pay-1',
+          customerId: 'c1',
+          amount: 30,
+          deviceId: 'd',
+          allocations: const [
+            PaymentAllocation(saleId: 'old', amount: 30, paidBefore: 0),
+          ],
+          createdAt: DateTime(2026, 12, 1, 11),
+        ),
+        CustomerPaymentEntry(
+          id: 'pay-2',
+          customerId: 'c1',
+          amount: 20,
+          creditedAmount: 5,
+          deviceId: 'd',
+          allocations: const [
+            PaymentAllocation(saleId: 'today', amount: 20, paidBefore: 40),
+          ],
+          createdAt: DateTime(2026, 12, 1, 12),
+        ),
+      ];
+      final m = ReportMetrics.collected(
+        sales: [old, today, cash],
+        payments: payments,
+        start: start,
+        end: end,
+      );
+      expect(m.upFront, 90); // 40 + 50
+      expect(m.repaid, 55); // 30 + 20 + 5 kept as credit
+      expect(m.repayments, 2);
+      expect(m.total, 145);
+    });
+
+    test('ignores repayments outside the period', () {
+      final m = ReportMetrics.collected(
+        sales: const [],
+        payments: [
+          CustomerPaymentEntry(
+            id: 'pay-1',
+            customerId: 'c1',
+            amount: 30,
+            deviceId: 'd',
+            createdAt: DateTime(2026, 12, 2),
+          ),
+        ],
+        start: start,
+        end: end,
+      );
+      expect(m.total, 0);
+      expect(m.repayments, 0);
+    });
   });
 }
