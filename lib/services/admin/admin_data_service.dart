@@ -169,11 +169,11 @@ class AdminDataService extends ChangeNotifier {
     return [for (final d in snap.docs) AdminDoc(d.id, d.data())];
   }
 
-  /// `GET /shops/{id}/usageDaily where day >= today-(days-1)` and sums the
-  /// counters (≤ [days] doc reads).
   /// Days of usage the shop detail page shows.
   static const int usageDays = 7;
 
+  /// `GET /shops/{id}/usageDaily where day >= today-(days-1)` and sums the
+  /// counters (≤ [days] doc reads).
   Future<AdminUsageTotals> fetchShopUsage(
     String shopId, {
     int days = usageDays,

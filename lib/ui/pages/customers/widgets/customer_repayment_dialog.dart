@@ -20,7 +20,7 @@ import '../../../design_system/app_theme_extensions.dart';
 import '../../../design_system/app_tokens.dart';
 
 /// Reprints each receipt whose paid / amount-due figures changed after a
-/// repayment. Skipped when printing is disabled by the licence. Errors on
+/// repayment. Skipped when printing is disabled by the license. Errors on
 /// one receipt (printer offline, paper out) do not stop the others.
 Future<void> reprintRepaidReceipts(
   WidgetRef ref,

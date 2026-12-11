@@ -735,9 +735,13 @@ class AccountService {
   /// This is the one log-out for every page: callers just await it and
   /// let the router react to [AccountStage.signedOut] (it clears the PIN
   /// session and opens the login page). Each step is bounded by
-  /// [logoutTimeout], so a slow or offline sign-out still ends signed out.
+  /// [logoutTimeout], so a slow or offline sign-out still ends signed out,
+  /// and a wedged start-up ends with a message instead of spinning.
   Future<AccountActionResult> logoutAccount() async {
-    await _ensureStarted();
+    if (!await _bounded(_ensureStarted(), 'start')) {
+      return AccountActionResult.fail(
+          'The app is still starting. Check the connection and try again.');
+    }
     if (!FirebaseInit.available) {
       return AccountActionResult.fail(
           'Cloud is not configured on this device.');
@@ -749,11 +753,15 @@ class AccountService {
     return AccountActionResult.ok('Logged out.');
   }
 
-  static Future<void> _bounded(Future<void> work, String what) async {
+  /// Awaits [work] for at most [logoutTimeout]; false when it timed out or
+  /// failed.
+  static Future<bool> _bounded(Future<void> work, String what) async {
     try {
       await work.timeout(logoutTimeout);
+      return true;
     } catch (e) {
       if (kDebugMode) debugPrint('AccountService logout $what: $e');
+      return false;
     }
   }
 

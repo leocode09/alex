@@ -123,7 +123,7 @@ final routerProvider = Provider<GoRouter>((ref) {
     unawaited(pinService.ensurePinReady(account: next));
   });
   // One subscription re-runs the gate on every policy change, including
-  // the re-emit of an unchanged policy when a licence expiry passes.
+  // the re-emit of an unchanged policy when a license expiry passes.
   final policyTicks = LicenseService().watch().listen((_) => refreshGate());
   ref.onDispose(policyTicks.cancel);
   ref.listen<TimeTamperStatus?>(timeTamperProvider, (_, __) => refreshGate());

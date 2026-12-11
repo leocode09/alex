@@ -10,7 +10,7 @@ final licenseServiceProvider = Provider<LicenseService>(
 
 /// Live policy stream. Starts with the current policy, then emits when
 /// the policy changes (shop / device doc, account switch) and once when a
-/// known licence expiry passes.
+/// known license expiry passes.
 final licensePolicyProvider = StreamProvider<LicensePolicy>((ref) {
   final service = ref.watch(licenseServiceProvider);
   return service.watch();

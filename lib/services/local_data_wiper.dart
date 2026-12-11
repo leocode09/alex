@@ -81,8 +81,8 @@ class LocalDataWiper {
   }
 
   /// The full flow: stops cloud sync and LAN sharing, wipes, then lets
-  /// [SyncCoordinator] start them again (the cloud re-pulls, LAN peers send
-  /// a full snapshot on reconnect).
+  /// [SyncCoordinator] start them again (the cloud re-pulls; LAN peers send
+  /// their whole history, every sale included, when this phone reconnects).
   ///
   /// [acceptedUnsynced] is how many un-uploaded changes the user agreed to
   /// lose (from [prepare]). When more are found once sync has stopped (a

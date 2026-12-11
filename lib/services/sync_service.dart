@@ -216,14 +216,17 @@ class SyncService {
   // ======================= EXPORT =======================
 
   /// Full snapshot of local data, every tombstone and the shop settings.
+  /// LAN sends it when a peer connects and on "Sync now", so a new, wiped
+  /// or long-away phone gets the whole sales history back.
   Future<SyncData> exportAllData() => _export(null);
 
-  /// Full snapshot for LAN peers (sent on connect and every few minutes).
-  /// Like [exportAllData] except for sales, which are bounded the way a
-  /// cloud device's first download is: see [keepInPeerSnapshot]. A shop
-  /// without cloud backup would otherwise resend its whole sales history
-  /// every five minutes, forever. Peers already got older sales through
-  /// earlier deltas and snapshots, and imports never drop what is absent.
+  /// LAN's periodic safety-net snapshot (every few minutes, to peers that
+  /// stayed connected). Like [exportAllData] except for sales, which are
+  /// bounded the way a cloud device's first download is: see
+  /// [keepInPeerSnapshot]. A shop without cloud backup would otherwise
+  /// resend its whole sales history every five minutes, forever. Connected
+  /// peers already got older sales in the whole-history snapshot sent when
+  /// they connected, and imports never drop what is absent.
   Future<SyncData> exportPeerSnapshot({DateTime? now}) async {
     final cutoff = await LocalRetentionService.instance.localCutoff(now: now);
     Set<String>? notBackedUp;
