@@ -73,6 +73,7 @@ class PinFeatureGroup {
     required this.icon,
     required this.features,
     this.hideLabel,
+    this.legacyVisibilityKeys = const [],
   });
 
   final String title;
@@ -84,9 +85,19 @@ class PinFeatureGroup {
   /// what the router gate and the navigation bar read.
   final String? hideLabel;
 
+  /// Keys that are no longer PIN features but that earlier releases still
+  /// count when deciding whether this group's tab is visible (any visible
+  /// key keeps the tab). The visibility switch writes their `visible_*`
+  /// flag too, so hiding a tab also hides it on staff phones that have not
+  /// updated yet. This version's gate ignores them.
+  final List<String> legacyVisibilityKeys;
+
   bool get canHide => hideLabel != null;
 
   Iterable<String> get keys => features.map((f) => f.key);
+
+  /// Every key whose `visible_*` flag the visibility switch writes.
+  Iterable<String> get visibilityKeys => [...keys, ...legacyVisibilityKeys];
 }
 
 /// The single declarative list of PIN preferences: the editor, the
@@ -117,6 +128,7 @@ abstract final class PinFeatures {
       title: 'Sales',
       icon: Icons.point_of_sale_outlined,
       hideLabel: 'Show the Sales tab',
+      legacyVisibilityKeys: ['issueRefund'],
       features: [
         PinFeature(PinKeys.createSale, 'Complete a sale',
             'Ask for the PIN when tapping Pay',
@@ -139,6 +151,7 @@ abstract final class PinFeatures {
       title: 'Products',
       icon: Icons.inventory_2_outlined,
       hideLabel: 'Show the Inventory tab',
+      legacyVisibilityKeys: [PinKeys.scanBarcode],
       features: [
         PinFeature(PinKeys.addProduct, 'Add products', 'Create new products',
             forcedBy: FeatureKey.inventoryEdit),
@@ -190,6 +203,7 @@ abstract final class PinFeatures {
       title: 'Reports',
       icon: Icons.assessment_outlined,
       hideLabel: 'Show the Reports tab',
+      legacyVisibilityKeys: ['exportReports'],
       features: [
         PinFeature(PinKeys.reports, 'Open reports',
             'Ask for the PIN before opening the Reports tab',

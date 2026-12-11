@@ -34,9 +34,10 @@ class PinPreferencesEditor extends StatelessWidget {
   void _set(String key, bool value) =>
       onChanged({...values, key: value});
 
+  // Legacy keys too, so staff phones on older releases follow the switch.
   void _setGroupVisible(PinFeatureGroup g, bool visible) => onChanged({
         ...values,
-        for (final k in g.keys) PinState.visibleKey(k): visible,
+        for (final k in g.visibilityKeys) PinState.visibleKey(k): visible,
       });
 
   @override
