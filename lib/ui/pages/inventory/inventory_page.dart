@@ -1,45 +1,60 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:intl/intl.dart';
-import '../../../helpers/license_gate.dart';
-import '../../../models/license_policy.dart';
-import '../../../helpers/pin_protection.dart';
 import '../../../models/inventory_movement.dart';
 import '../../../models/product.dart';
 import '../../../providers/inventory_movement_provider.dart';
 import '../../../providers/product_provider.dart';
-import '../../../services/pin_service.dart';
+import '../../../providers/receipt_provider.dart';
+import '../../../utils/money_format.dart';
+import '../../design_system/app_theme_extensions.dart';
+import '../../design_system/app_tokens.dart';
+import '../../design_system/widgets/app_panel.dart';
+import '../../design_system/widgets/app_stat_tile.dart';
+import 'widgets/stock_adjust_dialogs.dart';
 
+/// Restock & Variance: stock alerts, bulk restock and physical counts.
+/// Opened from the Inventory (catalog) tab; every change asks the
+/// adjust-stock PIN itself, so opening the page does not.
 class InventoryPage extends ConsumerWidget {
   const InventoryPage({super.key});
 
-  static const int _lowStockThreshold = StockLevels.lowThreshold;
+  static const _emptyStats = InventoryVarianceStats(
+    totalLogs: 0,
+    matchedLogs: 0,
+    adjustedLogs: 0,
+    unitsAdded: 0,
+    unitsRemoved: 0,
+    netUnits: 0,
+    retailImpact: 0.0,
+    costImpact: 0.0,
+  );
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    ref.watch(moneyFormatProvider);
     final productsAsync = ref.watch(productsProvider);
-    final varianceStatsAsync = ref.watch(inventoryVarianceStatsProvider);
     // Derived providers keep the fold/sort/filter work out of build(): they
     // recompute once per underlying list change instead of on every frame.
-    final totalUnitsAsync = ref.watch(inventoryTotalUnitsProvider);
-    final lowStockItemsAsync = ref.watch(inventoryLowStockItemsProvider);
-    final outOfStockItemsAsync = ref.watch(inventoryOutOfStockItemsProvider);
-    final recentVarianceStatsAsync =
-        ref.watch(recentInventoryVarianceStatsProvider);
-    final recentVarianceLogsAsync =
-        ref.watch(recentInventoryVarianceLogsProvider);
-
-    const emptyStats = InventoryVarianceStats(
-      totalLogs: 0,
-      matchedLogs: 0,
-      adjustedLogs: 0,
-      unitsAdded: 0,
-      unitsRemoved: 0,
-      netUnits: 0,
-      retailImpact: 0.0,
-      costImpact: 0.0,
-    );
+    final varianceStats =
+        ref.watch(inventoryVarianceStatsProvider).asData?.value ??
+            _emptyStats;
+    final totalUnits =
+        ref.watch(inventoryTotalUnitsProvider).asData?.value ?? 0;
+    final lowStockItems =
+        ref.watch(inventoryLowStockItemsProvider).asData?.value ??
+            const <Product>[];
+    final outOfStockItems =
+        ref.watch(inventoryOutOfStockItemsProvider).asData?.value ??
+            const <Product>[];
+    final recentStats =
+        ref.watch(recentInventoryVarianceStatsProvider).asData?.value ??
+            _emptyStats;
+    final recentLogs =
+        ref.watch(recentInventoryVarianceLogsProvider).asData?.value ??
+            const <InventoryMovement>[];
 
     return Scaffold(
       // Not "Inventory": that is the catalog tab this page is opened from
@@ -50,34 +65,14 @@ class InventoryPage extends ConsumerWidget {
         centerTitle: false,
       ),
       body: productsAsync.when(
-        data: (products) => _buildContent(
-          context,
-          ref,
-          products,
-          totalUnits: totalUnitsAsync.maybeWhen(
-            data: (units) => units,
-            orElse: () => 0,
-          ),
-          lowStockItems: lowStockItemsAsync.maybeWhen(
-            data: (items) => items,
-            orElse: () => const <Product>[],
-          ),
-          outOfStockItems: outOfStockItemsAsync.maybeWhen(
-            data: (items) => items,
-            orElse: () => const <Product>[],
-          ),
-          recentVarianceStats: recentVarianceStatsAsync.maybeWhen(
-            data: (stats) => stats,
-            orElse: () => emptyStats,
-          ),
-          recentVarianceLogs: recentVarianceLogsAsync.maybeWhen(
-            data: (movements) => movements,
-            orElse: () => const <InventoryMovement>[],
-          ),
-          varianceStats: varianceStatsAsync.maybeWhen(
-            data: (stats) => stats,
-            orElse: () => emptyStats,
-          ),
+        data: (products) => _Content(
+          products: products,
+          totalUnits: totalUnits,
+          lowStockItems: lowStockItems,
+          outOfStockItems: outOfStockItems,
+          recentStats: recentStats,
+          recentLogs: recentLogs,
+          varianceStats: varianceStats,
         ),
         loading: () => const Center(child: CircularProgressIndicator()),
         error: (err, _) => Center(child: Text('Error: $err')),
@@ -86,846 +81,442 @@ class InventoryPage extends ConsumerWidget {
       ),
     );
   }
+}
 
-  Widget _buildContent(
-    BuildContext context,
-    WidgetRef ref,
-    List<Product> products, {
-    required int totalUnits,
-    required List<Product> lowStockItems,
-    required List<Product> outOfStockItems,
-    required InventoryVarianceStats recentVarianceStats,
-    required List<InventoryMovement> recentVarianceLogs,
-    required InventoryVarianceStats varianceStats,
-  }) {
-    final totalProducts = products.length;
-    final alertItems = [...outOfStockItems, ...lowStockItems];
+class _Content extends ConsumerWidget {
+  const _Content({
+    required this.products,
+    required this.totalUnits,
+    required this.lowStockItems,
+    required this.outOfStockItems,
+    required this.recentStats,
+    required this.recentLogs,
+    required this.varianceStats,
+  });
+
+  final List<Product> products;
+  final int totalUnits;
+  final List<Product> lowStockItems;
+  final List<Product> outOfStockItems;
+  final InventoryVarianceStats recentStats;
+  final List<InventoryMovement> recentLogs;
+  final InventoryVarianceStats varianceStats;
+
+  static String _signed(int value) => value > 0 ? '+$value' : '$value';
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final extras = context.appExtras;
+    final alertItems = [...outOfStockItems, ...lowStockItems].take(12).toList();
     final dateFormatter = DateFormat('MMM d, h:mm a');
 
+    Widget pair(Widget a, Widget b) => Row(
+          children: [
+            Expanded(child: a),
+            const SizedBox(width: AppTokens.space2),
+            Expanded(child: b),
+          ],
+        );
+
     return ListView(
-      padding: const EdgeInsets.all(16.0),
+      padding: const EdgeInsets.all(AppTokens.space3),
       children: [
-        Row(
-          children: [
-            Expanded(
-              child: _buildSummaryCard(
-                context,
-                'Products',
-                '$totalProducts',
-                Icons.inventory_2_outlined,
-              ),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: _buildSummaryCard(
-                context,
-                'Units',
-                '$totalUnits',
-                Icons.layers_outlined,
-              ),
-            ),
-          ],
+        pair(
+          AppStatTile(
+            label: 'Products',
+            value: '${products.length}',
+            icon: Icons.inventory_2_outlined,
+          ),
+          AppStatTile(
+            label: 'Units',
+            value: '$totalUnits',
+            icon: Icons.layers_outlined,
+          ),
         ),
-        const SizedBox(height: 12),
-        Row(
-          children: [
-            Expanded(
-              child: _buildSummaryCard(
-                context,
-                'Low Stock',
-                '${lowStockItems.length}',
-                Icons.warning_amber_rounded,
-                isWarning: lowStockItems.isNotEmpty,
-              ),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: _buildSummaryCard(
-                context,
-                'Out of Stock',
-                '${outOfStockItems.length}',
-                Icons.remove_shopping_cart_outlined,
-                isWarning: outOfStockItems.isNotEmpty,
-              ),
-            ),
-          ],
+        const SizedBox(height: AppTokens.space2),
+        pair(
+          AppStatTile(
+            label: 'Low Stock',
+            value: '${lowStockItems.length}',
+            icon: Icons.warning_amber_rounded,
+            tone: lowStockItems.isNotEmpty ? extras.warning : null,
+          ),
+          AppStatTile(
+            label: 'Out of Stock',
+            value: '${outOfStockItems.length}',
+            icon: Icons.remove_shopping_cart_outlined,
+            tone: outOfStockItems.isNotEmpty ? extras.danger : null,
+          ),
         ),
-        const SizedBox(height: 12),
-        Row(
-          children: [
-            Expanded(
-              child: _buildSummaryCard(
-                context,
-                'Variance (7d)',
-                '${recentVarianceStats.totalLogs}',
-                Icons.fact_check_outlined,
-                isWarning: recentVarianceStats.adjustedLogs > 0,
-              ),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: _buildSummaryCard(
-                context,
-                'Net Units (7d)',
-                '${recentVarianceStats.netUnits > 0 ? '+' : ''}${recentVarianceStats.netUnits}',
-                Icons.balance_outlined,
-                isWarning: recentVarianceStats.netUnits < 0,
-              ),
-            ),
-          ],
+        const SizedBox(height: AppTokens.space2),
+        pair(
+          AppStatTile(
+            label: 'Variance (7d)',
+            value: '${recentStats.totalLogs}',
+            icon: Icons.fact_check_outlined,
+            tone: recentStats.adjustedLogs > 0 ? extras.warning : null,
+          ),
+          AppStatTile(
+            label: 'Net Units (7d)',
+            value: _signed(recentStats.netUnits),
+            icon: Icons.balance_outlined,
+            tone: recentStats.netUnits < 0 ? extras.danger : null,
+          ),
         ),
-        const SizedBox(height: 24),
-        const Text('Stock Alerts',
-            style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
-        const SizedBox(height: 12),
+        const SizedBox(height: AppTokens.space4),
+        const _SectionTitle('Stock Alerts'),
         if (alertItems.isEmpty)
-          Container(
-            padding: const EdgeInsets.all(16),
-            decoration: BoxDecoration(
-              border: Border.all(color: Colors.grey[200]!),
-              borderRadius: BorderRadius.circular(8),
-            ),
-            child: const Text('All products are sufficiently stocked.'),
+          const AppPanel(
+            child: Text('All products are sufficiently stocked.'),
           )
         else
-          Container(
-            decoration: BoxDecoration(
-              border: Border.all(color: Colors.grey[200]!),
-              borderRadius: BorderRadius.circular(8),
-            ),
+          AppPanel(
+            padding: EdgeInsets.zero,
             child: Column(
-              children: alertItems.take(12).map((product) {
-                final isOutOfStock = product.stock == 0;
-                return Column(
-                  children: [
-                    ListTile(
-                      leading: Container(
-                        padding: const EdgeInsets.all(8),
-                        decoration: BoxDecoration(
-                          color:
-                              isOutOfStock ? Colors.red[50] : Colors.orange[50],
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                        child: Icon(
-                          isOutOfStock
-                              ? Icons.error_outline
-                              : Icons.warning_amber_rounded,
-                          color: isOutOfStock
-                              ? Colors.red[700]
-                              : Colors.orange[700],
-                          size: 20,
-                        ),
-                      ),
-                      title: Text(product.name,
-                          style: const TextStyle(fontWeight: FontWeight.w500)),
-                      subtitle: Text(
-                        isOutOfStock
-                            ? 'Out of stock'
-                            : '${product.stock} left (reorder <= $_lowStockThreshold)',
-                        style: TextStyle(color: Colors.grey[500], fontSize: 12),
-                      ),
-                      trailing: TextButton(
-                        onPressed: () =>
-                            _showAdjustStockDialog(context, ref, product),
-                        child: const Text('Adjust'),
-                      ),
-                    ),
-                    if (product != alertItems.take(12).last)
-                      const Divider(height: 1, indent: 16, endIndent: 16),
-                  ],
-                );
-              }).toList(),
+              children: [
+                for (var i = 0; i < alertItems.length; i++) ...[
+                  if (i > 0) const Divider(height: 1),
+                  _AlertRow(product: alertItems[i]),
+                ],
+              ],
             ),
           ),
-        const SizedBox(height: 24),
-        const Text('Actions',
-            style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
-        const SizedBox(height: 12),
-        _buildActionTile(
-          context,
-          'Daily Stock Sheet',
-          Icons.table_chart_outlined,
-          () => context.push('/inventory/stock-sheet'),
+        const SizedBox(height: AppTokens.space4),
+        const _SectionTitle('Actions'),
+        _ActionTile(
+          title: 'Daily Stock Sheet',
+          icon: Icons.table_chart_outlined,
+          onTap: () => context.push('/inventory/stock-sheet'),
         ),
-        const SizedBox(height: 8),
-        _buildActionTile(
-          context,
-          'View All Products',
-          Icons.inventory_2_outlined,
-          () => context.push('/products'),
-        ),
-        const SizedBox(height: 8),
-        _buildActionTile(
-          context,
-          'Restock Low Stock',
-          Icons.add_shopping_cart_outlined,
-          () => _showBulkRestockDialog(
+        const SizedBox(height: AppTokens.space1),
+        _ActionTile(
+          title: 'Restock Low Stock',
+          icon: Icons.add_shopping_cart_outlined,
+          onTap: () => _showBulkRestockDialog(
             context,
             ref,
-            lowStockItems: [...lowStockItems, ...outOfStockItems],
+            [...lowStockItems, ...outOfStockItems],
           ),
         ),
-        const SizedBox(height: 8),
-        _buildActionTile(
-          context,
-          'Record Variance',
-          Icons.fact_check_outlined,
-          () => _showRecordVarianceDialog(
-            context,
-            ref,
-            products: products,
-          ),
+        const SizedBox(height: AppTokens.space1),
+        _ActionTile(
+          title: 'Record Variance',
+          icon: Icons.fact_check_outlined,
+          onTap: () =>
+              showRecordVarianceDialog(context, ref, products: products),
         ),
-        const SizedBox(height: 24),
-        Text('Variance Overview',
-            style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
-        const SizedBox(height: 8),
-        _buildVarianceOverviewCard(context, varianceStats),
-        const SizedBox(height: 24),
-        const Text('Recent Variances',
-            style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
-        const SizedBox(height: 12),
-        if (recentVarianceLogs.isEmpty)
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.all(16),
-            decoration: BoxDecoration(
-              border: Border.all(color: Colors.grey[200]!),
-              borderRadius: BorderRadius.circular(8),
-            ),
-            child: const Text(
-              'No variance records yet. Use "Record Variance" to start tracking inventory discrepancies.',
+        const SizedBox(height: AppTokens.space4),
+        const _SectionTitle('Variance Overview'),
+        _VarianceOverview(stats: varianceStats),
+        const SizedBox(height: AppTokens.space4),
+        const _SectionTitle('Recent Variances'),
+        if (recentLogs.isEmpty)
+          const AppPanel(
+            child: Text(
+              'No variance records yet. Use "Record Variance" to start '
+              'tracking inventory discrepancies.',
             ),
           )
         else
-          Container(
-            decoration: BoxDecoration(
-              border: Border.all(color: Colors.grey[200]!),
-              borderRadius: BorderRadius.circular(8),
-            ),
+          AppPanel(
+            padding: EdgeInsets.zero,
             child: Column(
-              children: recentVarianceLogs.asMap().entries.map((entry) {
-                final index = entry.key;
-                final movement = entry.value;
-                final delta = movement.delta;
-                final deltaLabel = delta > 0 ? '+$delta' : '$delta';
-                final deltaColor = delta > 0
-                    ? Colors.green[700]
-                    : delta < 0
-                        ? Colors.red[700]
-                        : Colors.grey[700];
-                final reasonLabel = _formatVarianceReason(movement.reason);
-                return Column(
-                  children: [
-                    ListTile(
-                      dense: true,
-                      leading: CircleAvatar(
-                        radius: 16,
-                        backgroundColor: delta > 0
-                            ? Colors.green[50]
-                            : delta < 0
-                                ? Colors.red[50]
-                                : Colors.grey[100],
-                        child: Icon(
-                          delta > 0
-                              ? Icons.arrow_upward
-                              : delta < 0
-                                  ? Icons.arrow_downward
-                                  : Icons.horizontal_rule,
-                          size: 16,
-                          color: deltaColor,
-                        ),
-                      ),
-                      title: Text(
-                        movement.productName,
-                        style: const TextStyle(fontWeight: FontWeight.w500),
-                      ),
-                      subtitle: Text(
-                        '$reasonLabel - ${dateFormatter.format(movement.createdAt.toLocal())}\nStock: ${movement.stockBefore} -> ${movement.stockAfter}',
-                        style: TextStyle(color: Colors.grey[600], fontSize: 12),
-                      ),
-                      trailing: Text(
-                        delta == 0 ? 'OK' : deltaLabel,
-                        style: TextStyle(
-                          fontWeight: FontWeight.bold,
-                          color: deltaColor,
-                        ),
-                      ),
-                    ),
-                    if (index != recentVarianceLogs.length - 1)
-                      const Divider(height: 1, indent: 16, endIndent: 16),
-                  ],
-                );
-              }).toList(),
+              children: [
+                for (var i = 0; i < recentLogs.length; i++) ...[
+                  if (i > 0) const Divider(height: 1),
+                  _VarianceRow(
+                    movement: recentLogs[i],
+                    dateFormatter: dateFormatter,
+                  ),
+                ],
+              ],
             ),
           ),
       ],
     );
   }
 
-  Future<void> _showAdjustStockDialog(
-    BuildContext context,
-    WidgetRef ref,
-    Product product,
-  ) async {
-    if (!await LicenseGate.ensure(context, FeatureKey.inventoryEdit)) return;
-    if (!context.mounted) return;
-    final allowed = await PinProtection.requirePinIfNeeded(
-      context,
-      isRequired: () => PinService().isPinRequired(PinKeys.adjustStock),
-      title: 'Adjust Stock',
-      subtitle: 'Enter PIN to adjust stock levels',
-    );
-    if (!allowed || !context.mounted) {
-      return;
-    }
-
-    final valueController = TextEditingController();
-
-    await showDialog<void>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: Text('Adjust ${product.name}'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text('Current stock: ${product.stock}'),
-            const SizedBox(height: 12),
-            TextField(
-              controller: valueController,
-              keyboardType: TextInputType.number,
-              decoration: const InputDecoration(
-                labelText: 'Quantity',
-                border: OutlineInputBorder(),
-              ),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext),
-            child: const Text('Cancel'),
-          ),
-          TextButton(
-            onPressed: () async {
-              final addAmount = int.tryParse(valueController.text.trim());
-              if (addAmount == null || addAmount <= 0) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(
-                      content: Text('Enter a valid quantity to add')),
-                );
-                return;
-              }
-
-              final updated =
-                  await ref.read(productNotifierProvider.notifier).updateStock(
-                        product.id,
-                        product.stock + addAmount,
-                        reason: 'restock',
-                        note: 'Added $addAmount units from inventory page',
-                      );
-              if (!context.mounted) {
-                return;
-              }
-
-              if (updated) {
-                Navigator.pop(dialogContext);
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(
-                      content:
-                          Text('Added $addAmount units to ${product.name}')),
-                );
-              } else {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Failed to add stock')),
-                );
-              }
-            },
-            child: const Text('Add'),
-          ),
-          ElevatedButton(
-            onPressed: () async {
-              final newStock = int.tryParse(valueController.text.trim());
-              if (newStock == null || newStock < 0) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Enter a valid stock value')),
-                );
-                return;
-              }
-
-              final updated =
-                  await ref.read(productNotifierProvider.notifier).updateStock(
-                        product.id,
-                        newStock,
-                        reason: 'stock_set',
-                        note: 'Set stock to $newStock from inventory page',
-                      );
-              if (!context.mounted) {
-                return;
-              }
-
-              if (updated) {
-                Navigator.pop(dialogContext);
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(
-                      content:
-                          Text('Stock for ${product.name} set to $newStock')),
-                );
-              } else {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Failed to update stock')),
-                );
-              }
-            },
-            child: const Text('Set'),
-          ),
-        ],
-      ),
-    );
-  }
-
   Future<void> _showBulkRestockDialog(
     BuildContext context,
-    WidgetRef ref, {
-    required List<Product> lowStockItems,
-  }) async {
-    if (lowStockItems.isEmpty) {
+    WidgetRef ref,
+    List<Product> items,
+  ) async {
+    if (items.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('No low-stock products to restock')),
       );
       return;
     }
-
-    if (!await LicenseGate.ensure(context, FeatureKey.inventoryEdit)) return;
-    if (!context.mounted) return;
-    final allowed = await PinProtection.requirePinIfNeeded(
+    if (!await ensureCanAdjustStock(
       context,
-      isRequired: () => PinService().isPinRequired(PinKeys.adjustStock),
       title: 'Bulk Restock',
       subtitle: 'Enter PIN to restock low-stock products',
-    );
-    if (!allowed || !context.mounted) {
+    )) {
       return;
     }
-
-    final quantityController = TextEditingController();
-
-    await showDialog<void>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('Restock Low Stock'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text('Products affected: ${lowStockItems.length}'),
-            const SizedBox(height: 12),
-            TextField(
-              controller: quantityController,
-              keyboardType: TextInputType.number,
-              decoration: const InputDecoration(
-                labelText: 'Add units per product',
-                border: OutlineInputBorder(),
-              ),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext),
-            child: const Text('Cancel'),
-          ),
-          ElevatedButton(
-            onPressed: () async {
-              final quantity = int.tryParse(quantityController.text.trim());
-              if (quantity == null || quantity <= 0) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Enter a valid quantity')),
-                );
-                return;
-              }
-
-              final deltas = <String, int>{
-                for (final item in lowStockItems) item.id: quantity,
-              };
-              final success = await ref
-                  .read(productNotifierProvider.notifier)
-                  .applyStockChanges(
-                    deltas,
-                    syncReason: 'product_bulk_restocked',
-                    movementReason: 'bulk_restock',
-                    note: 'Bulk restock of $quantity units from inventory page',
-                  );
-
-              if (!context.mounted) {
-                return;
-              }
-
-              if (success) {
-                Navigator.pop(dialogContext);
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(
-                    content: Text(
-                      'Restocked ${lowStockItems.length} products by $quantity units',
-                    ),
-                  ),
-                );
-              } else {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Bulk restock failed')),
-                );
-              }
-            },
-            child: const Text('Restock'),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Future<void> _showRecordVarianceDialog(
-    BuildContext context,
-    WidgetRef ref, {
-    required List<Product> products,
-    Product? initialProduct,
-  }) async {
-    if (products.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('No products available')),
-      );
-      return;
-    }
-
-    if (!await LicenseGate.ensure(context, FeatureKey.inventoryEdit)) return;
     if (!context.mounted) return;
-    final allowed = await PinProtection.requirePinIfNeeded(
-      context,
-      isRequired: () => PinService().isPinRequired(PinKeys.adjustStock),
-      title: 'Record Variance',
-      subtitle: 'Enter PIN to record product variance',
-    );
-    if (!allowed || !context.mounted) {
-      return;
-    }
-
-    final sortedProducts = [...products]
-      ..sort((a, b) => a.name.compareTo(b.name));
-    var selectedProduct = initialProduct ?? sortedProducts.first;
-    final countedStockController =
-        TextEditingController(text: selectedProduct.stock.toString());
-    final noteController = TextEditingController();
-    final reasons = <MapEntry<String, String>>[
-      const MapEntry('count', 'Cycle Count'),
-      const MapEntry('damage', 'Damage'),
-      const MapEntry('theft', 'Theft'),
-      const MapEntry('expired', 'Expired'),
-      const MapEntry('found', 'Found Stock'),
-      const MapEntry('correction', 'Correction'),
-      const MapEntry('other', 'Other'),
-    ];
-    var selectedReason = reasons.first.key;
-
-    await showDialog<void>(
+    final quantity = await showDialog<int>(
       context: context,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (dialogContext, setDialogState) => AlertDialog(
-          title: const Text('Record Product Variance'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                DropdownButtonFormField<String>(
-                  value: selectedProduct.id,
-                  decoration: const InputDecoration(
-                    labelText: 'Product',
-                    border: OutlineInputBorder(),
-                  ),
-                  items: sortedProducts
-                      .map(
-                        (product) => DropdownMenuItem<String>(
-                          value: product.id,
-                          child: Text(product.name),
-                        ),
-                      )
-                      .toList(),
-                  onChanged: (value) {
-                    if (value == null) {
-                      return;
-                    }
-                    final nextProduct = sortedProducts.firstWhere(
-                      (product) => product.id == value,
-                    );
-                    setDialogState(() {
-                      selectedProduct = nextProduct;
-                      countedStockController.text =
-                          nextProduct.stock.toString();
-                    });
-                  },
-                ),
-                const SizedBox(height: 12),
-                Text('Expected stock: ${selectedProduct.stock}'),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: countedStockController,
-                  keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(
-                    labelText: 'Counted stock',
-                    border: OutlineInputBorder(),
-                  ),
-                ),
-                const SizedBox(height: 12),
-                DropdownButtonFormField<String>(
-                  value: selectedReason,
-                  decoration: const InputDecoration(
-                    labelText: 'Reason',
-                    border: OutlineInputBorder(),
-                  ),
-                  items: reasons
-                      .map(
-                        (entry) => DropdownMenuItem<String>(
-                          value: entry.key,
-                          child: Text(entry.value),
-                        ),
-                      )
-                      .toList(),
-                  onChanged: (value) {
-                    if (value == null) {
-                      return;
-                    }
-                    setDialogState(() => selectedReason = value);
-                  },
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: noteController,
-                  maxLines: 2,
-                  decoration: const InputDecoration(
-                    labelText: 'Note (optional)',
-                    border: OutlineInputBorder(),
-                  ),
-                ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialogContext),
-              child: const Text('Cancel'),
-            ),
-            ElevatedButton(
-              onPressed: () async {
-                final countedStock =
-                    int.tryParse(countedStockController.text.trim());
-                if (countedStock == null || countedStock < 0) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('Enter a valid stock count')),
-                  );
-                  return;
-                }
+      builder: (_) => _BulkRestockDialog(count: items.length),
+    );
+    if (quantity == null || !context.mounted) return;
 
-                final delta = countedStock - selectedProduct.stock;
-                final success = await ref
-                    .read(productNotifierProvider.notifier)
-                    .recordProductVariance(
-                      selectedProduct.id,
-                      countedStock: countedStock,
-                      reasonCode: selectedReason,
-                      referenceId:
-                          'variance_${DateTime.now().millisecondsSinceEpoch}',
-                      note: noteController.text.trim().isEmpty
-                          ? null
-                          : noteController.text.trim(),
-                    );
-
-                if (!context.mounted) {
-                  return;
-                }
-
-                if (success) {
-                  Navigator.pop(dialogContext);
-                  final sign = delta > 0 ? '+' : '';
-                  final suffix = delta == 0
-                      ? 'No stock change'
-                      : 'Stock change: $sign$delta';
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(
-                        content: Text(
-                            'Variance saved for ${selectedProduct.name}. $suffix')),
-                  );
-                } else {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('Failed to record variance')),
-                  );
-                }
-              },
-              child: const Text('Save'),
-            ),
-          ],
-        ),
+    final success =
+        await ref.read(productNotifierProvider.notifier).applyStockChanges(
+      {for (final item in items) item.id: quantity},
+      syncReason: 'product_bulk_restocked',
+      movementReason: 'bulk_restock',
+      note: 'Bulk restock of $quantity units from inventory page',
+    );
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(success
+            ? 'Restocked ${items.length} products by $quantity units'
+            : 'Bulk restock failed'),
       ),
     );
   }
+}
 
-  Widget _buildVarianceOverviewCard(
-    BuildContext context,
-    InventoryVarianceStats stats,
-  ) {
-    final netColor = stats.netUnits > 0
-        ? Colors.green[700]
-        : stats.netUnits < 0
-            ? Colors.red[700]
-            : Colors.grey[700];
+class _SectionTitle extends StatelessWidget {
+  const _SectionTitle(this.text);
 
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        border: Border.all(color: Colors.grey[200]!),
-        borderRadius: BorderRadius.circular(8),
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: AppTokens.space2),
+      child: Text(
+        text,
+        style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 16),
       ),
+    );
+  }
+}
+
+class _AlertRow extends ConsumerWidget {
+  const _AlertRow({required this.product});
+
+  final Product product;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final extras = context.appExtras;
+    final isOut = StockLevels.isOut(product.stock);
+    final tone = isOut ? extras.danger : extras.warning;
+    return ListTile(
+      leading: Icon(
+        isOut ? Icons.error_outline : Icons.warning_amber_rounded,
+        color: tone,
+      ),
+      title: Text(product.name,
+          style: const TextStyle(fontWeight: FontWeight.w500)),
+      subtitle: Text(
+        isOut
+            ? 'Out of stock'
+            : '${product.stock} left (reorder <= ${StockLevels.lowThreshold})',
+        style: TextStyle(color: extras.muted, fontSize: 12),
+      ),
+      trailing: TextButton(
+        onPressed: () => showStockAdjustDialog(
+          context,
+          ref,
+          product,
+          source: 'inventory page',
+        ),
+        child: const Text('Adjust'),
+      ),
+    );
+  }
+}
+
+class _VarianceRow extends StatelessWidget {
+  const _VarianceRow({required this.movement, required this.dateFormatter});
+
+  final InventoryMovement movement;
+  final DateFormat dateFormatter;
+
+  @override
+  Widget build(BuildContext context) {
+    final extras = context.appExtras;
+    final delta = movement.delta;
+    final tone = delta > 0
+        ? extras.success
+        : delta < 0
+            ? extras.danger
+            : extras.muted;
+    return ListTile(
+      dense: true,
+      leading: Icon(
+        delta > 0
+            ? Icons.arrow_upward
+            : delta < 0
+                ? Icons.arrow_downward
+                : Icons.horizontal_rule,
+        size: 18,
+        color: tone,
+      ),
+      title: Text(
+        movement.productName,
+        style: const TextStyle(fontWeight: FontWeight.w500),
+      ),
+      subtitle: Text(
+        '${movement.reasonText} - '
+        '${dateFormatter.format(movement.createdAt.toLocal())}\n'
+        'Stock: ${movement.stockBefore} -> ${movement.stockAfter}',
+        style: TextStyle(color: extras.muted, fontSize: 12),
+      ),
+      trailing: Text(
+        delta == 0 ? 'OK' : _Content._signed(delta),
+        style: TextStyle(fontWeight: FontWeight.w700, color: tone),
+      ),
+    );
+  }
+}
+
+class _VarianceOverview extends StatelessWidget {
+  const _VarianceOverview({required this.stats});
+
+  final InventoryVarianceStats stats;
+
+  @override
+  Widget build(BuildContext context) {
+    final extras = context.appExtras;
+    final netTone = stats.netUnits > 0
+        ? extras.success
+        : stats.netUnits < 0
+            ? extras.danger
+            : extras.muted;
+    final small = TextStyle(color: extras.muted, fontSize: 12);
+    return AppPanel(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            'Logs: ${stats.totalLogs} (${stats.adjustedLogs} adjusted, ${stats.matchedLogs} matched)',
-            style: TextStyle(color: Colors.grey[700], fontSize: 12),
+            'Logs: ${stats.totalLogs} (${stats.adjustedLogs} adjusted, '
+            '${stats.matchedLogs} matched)',
+            style: small,
           ),
-          const SizedBox(height: 8),
+          const SizedBox(height: AppTokens.space1),
           Row(
             children: [
               Expanded(
                 child: Text(
                   'Added: +${stats.unitsAdded}',
                   style: TextStyle(
-                    fontWeight: FontWeight.w600,
-                    color: Colors.green[700],
-                  ),
+                      fontWeight: FontWeight.w600, color: extras.success),
                 ),
               ),
               Expanded(
                 child: Text(
                   'Removed: -${stats.unitsRemoved}',
                   style: TextStyle(
-                    fontWeight: FontWeight.w600,
-                    color: Colors.red[700],
-                  ),
+                      fontWeight: FontWeight.w600, color: extras.danger),
                 ),
               ),
             ],
           ),
-          const SizedBox(height: 6),
+          const SizedBox(height: AppTokens.space1),
           Text(
-            'Net units: ${stats.netUnits > 0 ? '+' : ''}${stats.netUnits}',
-            style: TextStyle(fontWeight: FontWeight.bold, color: netColor),
+            'Net units: ${_Content._signed(stats.netUnits)}',
+            style: TextStyle(fontWeight: FontWeight.w700, color: netTone),
           ),
           const SizedBox(height: 4),
-          Text(
-            'Cost impact: \$${stats.costImpact.toStringAsFixed(2)}',
-            style: TextStyle(color: Colors.grey[600], fontSize: 12),
-          ),
-          Text(
-            'Retail impact: \$${stats.retailImpact.toStringAsFixed(2)}',
-            style: TextStyle(color: Colors.grey[600], fontSize: 12),
-          ),
+          Text('Cost impact: ${formatMoney(stats.costImpact)}', style: small),
+          Text('Retail impact: ${formatMoney(stats.retailImpact)}',
+              style: small),
         ],
       ),
     );
   }
+}
 
-  String _formatVarianceReason(String reason) {
-    if (!InventoryMovement.isVarianceReason(reason)) {
-      return reason;
-    }
+class _ActionTile extends StatelessWidget {
+  const _ActionTile({
+    required this.title,
+    required this.icon,
+    required this.onTap,
+  });
 
-    final code =
-        reason.substring(InventoryMovement.varianceReasonPrefix.length);
-    switch (code) {
-      case 'count':
-        return 'Cycle Count';
-      case 'damage':
-        return 'Damage';
-      case 'theft':
-        return 'Theft';
-      case 'expired':
-        return 'Expired';
-      case 'found':
-        return 'Found Stock';
-      case 'correction':
-        return 'Correction';
-      case 'other':
-        return 'Other';
-      default:
-        return code
-            .split('_')
-            .map((word) => word.isEmpty
-                ? word
-                : '${word[0].toUpperCase()}${word.substring(1)}')
-            .join(' ');
-    }
+  final String title;
+  final IconData icon;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return AppPanel(
+      padding: EdgeInsets.zero,
+      onTap: onTap,
+      child: ListTile(
+        leading: Icon(icon, color: Theme.of(context).colorScheme.primary),
+        title:
+            Text(title, style: const TextStyle(fontWeight: FontWeight.w500)),
+        trailing: Icon(Icons.chevron_right, color: context.appExtras.muted),
+      ),
+    );
+  }
+}
+
+class _BulkRestockDialog extends StatefulWidget {
+  const _BulkRestockDialog({required this.count});
+
+  final int count;
+
+  @override
+  State<_BulkRestockDialog> createState() => _BulkRestockDialogState();
+}
+
+class _BulkRestockDialogState extends State<_BulkRestockDialog> {
+  final _controller = TextEditingController();
+  String? _error;
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
   }
 
-  Widget _buildSummaryCard(
-    BuildContext context,
-    String title,
-    String value,
-    IconData icon, {
-    bool isWarning = false,
-  }) {
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: isWarning ? Colors.orange[50] : Colors.grey[50],
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(
-            color: isWarning ? Colors.orange[100]! : Colors.grey[200]!),
-      ),
-      child: Column(
+  void _save() {
+    final quantity = int.tryParse(_controller.text.trim());
+    if (quantity == null || quantity <= 0) {
+      setState(() => _error = 'Enter a valid quantity');
+      return;
+    }
+    Navigator.of(context).pop(quantity);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Restock Low Stock'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Icon(icon,
-              color: isWarning
-                  ? Colors.orange[700]
-                  : Theme.of(context).colorScheme.primary,
-              size: 24),
-          const SizedBox(height: 12),
-          Text(
-            value,
-            style: TextStyle(
-              fontSize: 24,
-              fontWeight: FontWeight.bold,
-              color: isWarning ? Colors.orange[900] : Colors.black87,
-            ),
-          ),
-          Text(
-            title,
-            style: TextStyle(
-              color: isWarning ? Colors.orange[800] : Colors.grey[600],
-              fontSize: 12,
+          Text('Products affected: ${widget.count}'),
+          const SizedBox(height: AppTokens.space2),
+          TextField(
+            controller: _controller,
+            autofocus: true,
+            keyboardType: TextInputType.number,
+            inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+            onSubmitted: (_) => _save(),
+            decoration: InputDecoration(
+              labelText: 'Add units per product',
+              errorText: _error,
             ),
           ),
         ],
       ),
-    );
-  }
-
-  Widget _buildActionTile(
-    BuildContext context,
-    String title,
-    IconData icon,
-    VoidCallback onTap,
-  ) {
-    return ListTile(
-      onTap: onTap,
-      shape: RoundedRectangleBorder(
-        side: BorderSide(color: Colors.grey[200]!),
-        borderRadius: BorderRadius.circular(8),
-      ),
-      leading: Icon(icon, color: Theme.of(context).colorScheme.primary),
-      title: Text(title, style: const TextStyle(fontWeight: FontWeight.w500)),
-      trailing:
-          const Icon(Icons.arrow_forward_ios, size: 14, color: Colors.grey),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(onPressed: _save, child: const Text('Restock')),
+      ],
     );
   }
 }

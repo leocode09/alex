@@ -12,7 +12,9 @@ import 'package:alex/ui/pages/customers/customers_page.dart';
 import 'package:alex/ui/pages/customers/customer_profile_page.dart';
 import 'package:alex/ui/pages/hardware/printer_page.dart';
 import 'package:alex/ui/pages/inventory/inventory_page.dart';
+import 'package:alex/ui/pages/products/add_edit_product_page.dart';
 import 'package:alex/ui/pages/products/product_catalog_page.dart';
+import 'package:alex/ui/pages/products/product_details_page.dart';
 import 'package:alex/ui/pages/reports/reports_page.dart';
 import 'package:alex/ui/pages/security/time_lock_page.dart';
 import 'package:alex/ui/pages/settings/bonus_rule_page.dart';
@@ -31,6 +33,8 @@ void main() {
   final pages = <String, Widget Function()>{
     'Settings': () => const SettingsPage(),
     'Product catalog': () => const ProductCatalogPage(),
+    'Add product': () => const AddEditProductPage(),
+    'Product details': () => const ProductDetailsPage(productId: 'missing'),
     'Restock & Variance': () => const InventoryPage(),
     'Categories': () => const CategoryManagementPage(),
     'Customers': () => const CustomersPage(),
