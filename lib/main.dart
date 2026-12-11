@@ -15,6 +15,7 @@ import 'services/admin/usage_recorder.dart';
 import 'services/cloud/firebase_init.dart';
 import 'services/identity_label.dart';
 import 'services/sync_event_bus.dart';
+import 'services/sync_service.dart';
 import 'services/update_service.dart';
 import 'ui/themes/app_theme.dart';
 import 'ui/widgets/sync_coordinator_scope.dart';
@@ -62,7 +63,6 @@ void main() async {
 Future<void> _bootstrapBackgroundServices() async {
   // Shop currency for money formatted outside widgets (printing).
   unawaited(ReceiptSettings.restoreMoneyFormat());
-  unawaited(_repairRepaymentRows());
   await IdentityLabel.initialize();
   await FirebaseInit.ensureInitialized();
   unawaited(AdminAuthService().clearStaleSession());
@@ -70,6 +70,9 @@ Future<void> _bootstrapBackgroundServices() async {
   // Assign a stable install id and begin heartbeating / usage tracking.
   // All three are best-effort and never block UI.
   await InstallIdService.ensure();
+  // After the install id exists (the repair tells this phone's own
+  // payments apart by it).
+  unawaited(_repairRepaymentRows());
   unawaited(DeviceHeartbeatService().start());
   unawaited(UsageRecorder().start());
   unawaited(UsageRecorder().recordAppOpen());
@@ -88,10 +91,15 @@ Future<void> _bootstrapBackgroundServices() async {
 
 /// Rebuilds receipts' paid amounts from the payment log once per start,
 /// repairing a crash or failed write between a repayment's log entry and
-/// its sale rows (on a phone without sync no import would do it).
+/// its sale rows (on a phone without sync no import would do it). Runs in
+/// the import queue, so an import landing meanwhile is never overwritten;
+/// only rows of this phone's own payments get a new timestamp.
 Future<void> _repairRepaymentRows() async {
   try {
-    final raised = await SaleRepository().reconcilePayments();
+    final deviceId = await InstallIdService.ensure();
+    final raised = await SyncService.runExclusive(
+      () => SaleRepository().repairPaymentRows(deviceId: deviceId),
+    );
     if (raised.isNotEmpty) {
       SyncEventBus.instance.emit(
         reason: 'payments_reconciled',

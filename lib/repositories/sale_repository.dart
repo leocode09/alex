@@ -579,9 +579,25 @@ class SaleRepository {
   /// Raises each local sale's `amountPaid` to what its payment entries
   /// show ([PaymentLedger.effectiveAmountPaid]), so concurrent repayments
   /// from several phones all count. Only [saleIds] are checked when given.
-  /// Raised rows get a new `updatedAt`, so they sync on to every phone
-  /// (older versions included). Returns the raised sales.
-  Future<List<Sale>> reconcilePayments({Set<String>? saleIds}) async {
+  ///
+  /// Every raise re-reads the row inside its write, so a newer version
+  /// stored meanwhile (an import, a receipt edit) is never overwritten: the
+  /// paid amount is only ever raised on the row as it is now.
+  ///
+  /// * [bump] (default): the raised row gets a new `updatedAt` and is
+  ///   pushed, so it syncs on to every phone (older versions included).
+  ///   Only for rows known to be the newest version: rows just imported,
+  ///   and this phone's own repayments.
+  /// * `bump: false`: a local repair. The stored `updatedAt` and backed-up
+  ///   flag are kept, so a stale copy of a receipt reached only through a
+  ///   newly synced payment never outranks the newer version the paying
+  ///   phone pushes (which carries the payment already).
+  ///
+  /// Returns the raised sales.
+  Future<List<Sale>> reconcilePayments({
+    Set<String>? saleIds,
+    bool bump = true,
+  }) async {
     if (saleIds != null && saleIds.isEmpty) return const <Sale>[];
     final allocations = PaymentLedger.allocationsBySale(
       await CustomerPaymentRepository().getAll(),
@@ -594,10 +610,96 @@ class SaleRepository {
       if (mine == null) continue;
       final effective = PaymentLedger.effectiveAmountPaid(sale, mine);
       if (effective <= sale.amountPaid + _epsilon) continue;
-      final updated = sale.copyWith(amountPaid: effective);
-      if (await updateSale(updated)) raised.add(updated);
+      final updated = await _raisePaid(sale.id, mine, bump: bump);
+      if (updated != null) raised.add(updated);
     }
     return raised;
+  }
+
+  /// Start-up repair of a crash or failed write between a repayment's log
+  /// entry and its sale rows. Rows reached by this phone's own payments
+  /// ([deviceId]) are stamped and pushed (this phone recorded them, so its
+  /// row is the one the others need); every other row is repaired locally
+  /// only (`bump: false`). Returns the raised sales.
+  Future<List<Sale>> repairPaymentRows({required String deviceId}) async {
+    final own = <String>{
+      for (final e in await CustomerPaymentRepository().getAll())
+        if (e.deviceId == deviceId) ...e.saleIds,
+    };
+    if (own.isEmpty) return reconcilePayments(bump: false);
+    final raised = await reconcilePayments(saleIds: own);
+    final others = <String>{
+      for (final s in await _ledger())
+        if (!own.contains(s.id)) s.id,
+    };
+    return [
+      ...raised,
+      ...await reconcilePayments(saleIds: others, bump: false)
+    ];
+  }
+
+  /// Raises sale [id]'s paid amount to what [allocations] show, on the row
+  /// as stored right now (read inside the write). With [bump] the row is
+  /// stamped and marked for upload like [updateSale]; otherwise its
+  /// `updatedAt` and backed-up flag are kept. Null when the row is gone,
+  /// already paid that much, or could not be written.
+  Future<Sale?> _raisePaid(
+    String id,
+    List<PaymentAllocation> allocations, {
+    required bool bump,
+  }) async {
+    Sale? raise(Sale current) {
+      final effective = PaymentLedger.effectiveAmountPaid(current, allocations);
+      if (effective <= current.amountPaid + _epsilon) return null;
+      return current.copyWith(
+        amountPaid: effective,
+        updatedAt: bump ? DateTime.now() : current.updatedAt,
+      );
+    }
+
+    try {
+      if (await _useSqlite()) {
+        final db = await _appDb.database;
+        Sale? written;
+        await db.transaction((txn) async {
+          final rows = await txn.query(
+            AppDatabase.tableSales,
+            columns: ['data', 'backed_up'],
+            where: 'id = ?',
+            whereArgs: [id],
+            limit: 1,
+          );
+          if (rows.isEmpty) return;
+          final current = Sale.fromMap(Map<String, dynamic>.from(
+              jsonDecode(rows.first['data'] as String) as Map));
+          final next = raise(current);
+          if (next == null) return;
+          final backedUp =
+              !bump && ((rows.first['backed_up'] as int?) ?? 0) == 1;
+          final batch = txn.batch();
+          _appDb.writeSaleMapToBatch(batch, next.toMap(), backedUp: backedUp);
+          await batch.commit(noResult: true);
+          written = next;
+        });
+        final result = written;
+        if (result != null) _cacheUpsert([result]);
+        return result;
+      }
+      Sale? written;
+      final saved = await _fallbackSales.mutate((sales) {
+        final index = sales.indexWhere((s) => s.id == id);
+        if (index == -1) return false;
+        final next = raise(sales[index]);
+        if (next == null) return false;
+        sales[index] = next;
+        written = next;
+        return true;
+      });
+      return saved ? written : null;
+    } catch (e) {
+      debugPrint('SaleRepository: paid amount not raised for $id: $e');
+      return null;
+    }
   }
 
   // ======================= TOMBSTONES =======================

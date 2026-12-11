@@ -492,13 +492,23 @@ class SyncService {
         // Repayments converge through the payment log: a sale row from
         // another phone (last writer wins) may lack a payment recorded
         // here, and a new payment entry may raise a sale's paid amount.
-        final raised = await _saleRepo.reconcilePayments(
-          saleIds: {
-            ...sales,
-            for (final e in data.customerPayments)
-              if (payments.contains(e.id)) ...e.saleIds,
-          },
-        );
+        // A row imported now is the newest version known, so its raise is
+        // stamped and pushed on. A row reached only through a new payment
+        // may be a stale copy (cloud collections arrive independently):
+        // it is repaired locally without a new timestamp, so the paying
+        // phone's newer version (an edit, say) still wins when it lands.
+        final importedSales = sales.toSet();
+        final paymentOnly = <String>{
+          for (final e in data.customerPayments)
+            if (payments.contains(e.id))
+              for (final id in e.saleIds)
+                if (!importedSales.contains(id)) id,
+        };
+        final raised = [
+          ...await _saleRepo.reconcilePayments(saleIds: importedSales),
+          ...await _saleRepo.reconcilePayments(
+              saleIds: paymentOnly, bump: false),
+        ];
         if (raised.isNotEmpty) changedCollections.add(SyncCollections.sales);
       }
 
