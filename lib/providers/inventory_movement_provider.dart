@@ -31,8 +31,9 @@ final productInventoryMovementsProvider = FutureProvider.autoDispose
   return _take(movements.where((m) => m.productId == productId), 50);
 });
 
-/// Every variance (stock count) movement, newest first.
-final _allVariancesProvider =
+/// Every variance (stock count) movement in the log, newest first (no
+/// count limit; the Daily Stock Sheet logs one per counted cell).
+final allInventoryVariancesProvider =
     FutureProvider<List<InventoryMovement>>((ref) async {
   final movements = await ref.watch(inventoryMovementsProvider.future);
   return movements.where((m) => m.isVariance).toList();
@@ -42,7 +43,7 @@ final _allVariancesProvider =
 /// [inventoryVariancesInRangeProvider], which has no limit.
 final inventoryVariancesProvider =
     FutureProvider<List<InventoryMovement>>((ref) async {
-  final variances = await ref.watch(_allVariancesProvider.future);
+  final variances = await ref.watch(allInventoryVariancesProvider.future);
   return _take(variances, 200);
 });
 
@@ -62,7 +63,7 @@ final inventoryVariancesInRangeProvider = FutureProvider.autoDispose
 
 final inventoryVarianceStatsProvider =
     FutureProvider<InventoryVarianceStats>((ref) async {
-  final variances = await ref.watch(_allVariancesProvider.future);
+  final variances = await ref.watch(allInventoryVariancesProvider.future);
   return InventoryVarianceStats.fromMovements(variances);
 });
 

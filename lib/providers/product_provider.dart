@@ -126,10 +126,11 @@ final inventoryOutOfStockItemsProvider =
   return outOfStock;
 });
 
-/// Variance stats over the last 7 days of variance movements.
+/// Variance stats over every variance of the last 7 days (not just the
+/// newest 200: a shop counting its whole shelf daily logs far more).
 final recentInventoryVarianceStatsProvider =
     FutureProvider<InventoryVarianceStats>((ref) async {
-  final movements = await ref.watch(inventoryVariancesProvider.future);
+  final movements = await ref.watch(allInventoryVariancesProvider.future);
   final sevenDaysAgo = DateTime.now().subtract(const Duration(days: 7));
   final recent = movements
       .where((movement) => !movement.createdAt.isBefore(sevenDaysAgo))
