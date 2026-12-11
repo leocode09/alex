@@ -295,9 +295,36 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
       return;
     }
 
-    final existing = ref.read(categoryChoicesProvider).where(
-        (c) => c.toLowerCase() == name.toLowerCase());
-    var chosen = existing.isEmpty ? null : existing.first;
+    // Ask the repository, not the provider: the provider may not have
+    // loaded yet, and inserting a second entity with the same name would
+    // leave a duplicate category.
+    final lower = name.toLowerCase();
+    String? chosen;
+    try {
+      final stored =
+          await ref.read(categoryRepositoryProvider).getAllCategories();
+      for (final c in stored) {
+        if (c.name.toLowerCase() == lower) {
+          chosen = c.name;
+          break;
+        }
+      }
+    } catch (_) {
+      if (!mounted) return;
+      _showError('Categories could not be read. Try again.');
+      restore();
+      return;
+    }
+    if (!mounted) return;
+    // A name only used on products is picked as it is.
+    if (chosen == null) {
+      for (final c in ref.read(categoryChoicesProvider)) {
+        if (c.toLowerCase() == lower) {
+          chosen = c;
+          break;
+        }
+      }
+    }
     if (chosen == null) {
       final now = DateTime.now();
       final saved = await ref.read(categoriesListProvider.notifier).addCategory(

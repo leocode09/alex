@@ -212,7 +212,13 @@ class SyncService {
   // ======================= EXPORT =======================
 
   /// Full snapshot of local data, every tombstone and the shop settings.
-  Future<SyncData> exportAllData() => _export(null);
+  ///
+  /// The movement log is capped to its newest
+  /// [InventoryMovementRepository.minEntries]: that is what every phone
+  /// (including older builds with a 2000-entry log) keeps, so a periodic
+  /// snapshot does not make peers re-insert and re-prune thousands of old
+  /// movements each time. Recent movements still flow through deltas.
+  Future<SyncData> exportAllData() => _export(null, capMovements: true);
 
   /// Records changed since [since] (plus all tombstones, which are tiny id
   /// lists). One sale puts a few KB on the wire, not the whole dataset.
@@ -235,7 +241,11 @@ class SyncService {
         (createdAt != null && !createdAt.isBefore(since));
   }
 
-  Future<SyncData> _export(DateTime? since, {bool includeSales = true}) async {
+  Future<SyncData> _export(
+    DateTime? since, {
+    bool includeSales = true,
+    bool capMovements = false,
+  }) async {
     try {
       final deviceId = await getDeviceId();
       bool keep(DateTime? updatedAt, [DateTime? createdAt]) =>
@@ -264,9 +274,15 @@ class SyncService {
       final stores = (await _storeRepo.getAllStores())
           .where((s) => keep(s.updatedAt, s.createdAt))
           .toList();
-      final movements = (await _movementRepo.getAllMovements())
+      var movements = (await _movementRepo.getAllMovements())
           .where((m) => keep(null, m.createdAt))
           .toList();
+      if (capMovements &&
+          movements.length > InventoryMovementRepository.minEntries) {
+        // The repository returns the log newest first.
+        movements =
+            movements.sublist(0, InventoryMovementRepository.minEntries);
+      }
       final creditEntries = (await _creditRepo.getAll())
           .where((e) => keep(null, e.createdAt))
           .toList();

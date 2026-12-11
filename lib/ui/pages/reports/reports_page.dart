@@ -1022,7 +1022,7 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
                 ...periodVariances.take(5).map((movement) {
                   final sign = movement.delta > 0 ? '+' : '';
                   final subtitle =
-                      '${_formatVarianceReason(movement.reason)} | Stock ${movement.stockBefore} -> ${movement.stockAfter}';
+                      '${InventoryMovement.reasonLabel(movement.reason)} | Stock ${movement.stockBefore} -> ${movement.stockAfter}';
                   return _buildListRow(
                     movement.productName,
                     movement.delta == 0
@@ -1451,7 +1451,7 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
       }
       return _matchesQuery([
         m.productName,
-        _formatVarianceReason(m.reason),
+        InventoryMovement.reasonLabel(m.reason),
         m.reason,
       ]);
     }).toList();
@@ -1657,7 +1657,7 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
         label: 'Variance',
         value: _invVarianceReasonFilter,
         options: sortedReasons,
-        displayLabel: _formatVarianceReason,
+        displayLabel: InventoryMovement.reasonLabel,
         onSelected: (v) => setState(() => _invVarianceReasonFilter = v),
       ));
     }
@@ -1813,38 +1813,6 @@ class _ReportsPageState extends ConsumerState<ReportsPage>
       case 'This Year':
       default:
         return 'This Year';
-    }
-  }
-
-  String _formatVarianceReason(String reason) {
-    if (!InventoryMovement.isVarianceReason(reason)) {
-      return reason;
-    }
-
-    final code =
-        reason.substring(InventoryMovement.varianceReasonPrefix.length);
-    switch (code) {
-      case 'count':
-        return 'Cycle Count';
-      case 'damage':
-        return 'Damage';
-      case 'theft':
-        return 'Theft';
-      case 'expired':
-        return 'Expired';
-      case 'found':
-        return 'Found Stock';
-      case 'correction':
-        return 'Correction';
-      case 'other':
-        return 'Other';
-      default:
-        return code
-            .split('_')
-            .map((word) => word.isEmpty
-                ? word
-                : '${word[0].toUpperCase()}${word.substring(1)}')
-            .join(' ');
     }
   }
 

@@ -10,6 +10,11 @@ import 'json_blob_store.dart';
 /// entries), and older ones only while the log holds fewer than
 /// [minEntries]. [maxEntries] is a hard ceiling that bounds the blob.
 ///
+/// The log is one JSON blob rewritten on every sale, so [maxEntries] is kept
+/// close to the old 2000-entry size (about 1.3 MB at ~330 bytes a movement):
+/// the 30-day sheet stays complete for shops up to ~130 movements a day,
+/// and busier shops fall back to [historyStart] marking older days unknown.
+///
 /// Pruning always drops the oldest entries, so the kept log is the newest
 /// part of the history: anything older than the oldest kept movement may be
 /// incomplete once the log has reached [minEntries] (see [historyStart]).
@@ -21,8 +26,9 @@ class InventoryMovementRepository {
   /// keeps a long history.
   static const int minEntries = 2000;
 
-  /// Hard ceiling on the log size, whatever the age of the entries.
-  static const int maxEntries = 10000;
+  /// Hard ceiling on the log size, whatever the age of the entries. Bounds
+  /// the per-sale write cost (see the class doc).
+  static const int maxEntries = 4000;
 
   static final JsonBlobStore<InventoryMovement> _store =
       JsonBlobStore.records<InventoryMovement>(
@@ -77,9 +83,16 @@ class InventoryMovementRepository {
     return guardBlobWrite(
       'Inventory movement insert',
       () => _store.mutate((items) {
-        items
-          ..insertAll(0, newMovements)
+        final fresh = List<InventoryMovement>.of(newMovements)
           ..sort(_newestFirst);
+        items.insertAll(0, fresh);
+        // New movements are nearly always the newest, so the log is already
+        // in order; only re-sort when one is older than the previous head.
+        // (The store's own normalize pass sorts once more before caching.)
+        if (items.length > fresh.length &&
+            _newestFirst(fresh.last, items[fresh.length]) > 0) {
+          items.sort(_newestFirst);
+        }
         prune(items, DateTime.now());
         return true;
       }),

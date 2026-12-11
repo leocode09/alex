@@ -278,8 +278,8 @@ class _SalesPageState extends ConsumerState<SalesPage>
     final filtered = allProducts.where((product) {
       final matchesCategory =
           _selectedCategory == 'All' || product.category == _selectedCategory;
-      final matchesSearch =
-          query.isEmpty || product.name.toLowerCase().contains(query);
+      // Same search as the Inventory tab: name, barcode, SKU, category.
+      final matchesSearch = productMatchesQuery(product, query);
       return matchesCategory && matchesSearch;
     });
     final entries = <_CatalogEntry>[];
@@ -1661,11 +1661,12 @@ class _SalesPageState extends ConsumerState<SalesPage>
                             pkg?.id == productPackageSingleItemId;
                         final isPackageEntry =
                             pkg != null && !isSingleEntry;
+                        // What can be sold: sales open packs as needed, so a
+                        // pack card shows how many packs the stock can make
+                        // and a Single card the whole base-unit stock.
                         final stockCount = isPackageEntry
-                            ? pkg.packageCount
-                            : isSingleEntry
-                                ? product.looseStock
-                                : product.stock;
+                            ? packsAvailable(product, pkg)
+                            : product.stock;
 
                         return InkWell(
                           onTap: () =>

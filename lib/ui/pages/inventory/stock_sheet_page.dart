@@ -19,6 +19,9 @@ const double _rowHeight = 48;
 const double _headingHeight = 52;
 const double _cellWidth = 68;
 
+/// Below this body height the header collapses to just the search field.
+const double _compactBelowHeight = 480;
+
 /// Daily stock sheet (ported from Leonidas): one row per product, one column
 /// per day. Past days are read from the movement log; today's column can be
 /// typed into to record a physical count, and the bar at the bottom records
@@ -174,12 +177,12 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
     if (!_unlocked && !await _ensureUnlocked()) return false;
     final previous = product.stock;
     final saved = await notifier.recordProductVariance(
-          product.id,
-          countedStock: count,
-          reasonCode: stockSheetCountReason,
-          referenceId: 'stock_sheet_${DateTime.now().millisecondsSinceEpoch}',
-          note: 'Daily stock sheet',
-        );
+      product.id,
+      countedStock: count,
+      reasonCode: stockSheetCountReason,
+      referenceId: 'stock_sheet_${DateTime.now().millisecondsSinceEpoch}',
+      note: 'Daily stock sheet',
+    );
     if (!saved) {
       _showMessage('Could not save the count for ${product.name}.');
     } else if (count != previous) {
@@ -297,56 +300,82 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
     final rows = _filter(sheet.rows);
     final low = _lowStock(sheet);
     final extras = context.appExtras;
+    // With the keyboard open (typing a count or a delivery) or on a short
+    // screen, the stats, low-stock notice and hint give their room to the
+    // table so the row being edited stays visible.
+    final keyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
 
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final compact =
+            keyboardOpen || constraints.maxHeight < _compactBelowHeight;
+        return _buildColumn(sheet, rows, low, selected, extras, compact);
+      },
+    );
+  }
+
+  Widget _buildColumn(
+    StockSheet sheet,
+    List<StockSheetRow> rows,
+    List<Product> low,
+    StockSheetRow? selected,
+    AppThemeExtras extras,
+    bool compact,
+  ) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Padding(
-          padding: const EdgeInsets.all(AppTokens.space3),
-          child: Row(
-            children: [
-              _StatPanel(
-                icon: Icons.sell_outlined,
-                label: 'Sold today',
-                value: '${sheet.soldToday}',
-              ),
-              const SizedBox(width: AppTokens.space2),
-              _StatPanel(
-                icon: Icons.local_shipping_outlined,
-                label: 'Delivered today',
-                value: '${sheet.deliveredToday}',
-              ),
-              const SizedBox(width: AppTokens.space2),
-              _StatPanel(
-                icon: Icons.warning_amber_rounded,
-                label: 'Low or out',
-                value: '${low.length}',
-                isWarning: low.isNotEmpty,
-              ),
-            ],
+        if (!compact)
+          Padding(
+            padding: const EdgeInsets.all(AppTokens.space3),
+            child: Row(
+              children: [
+                _StatPanel(
+                  icon: Icons.sell_outlined,
+                  label: 'Sold today',
+                  value: '${sheet.soldToday}',
+                ),
+                const SizedBox(width: AppTokens.space2),
+                _StatPanel(
+                  icon: Icons.local_shipping_outlined,
+                  label: 'Delivered today',
+                  value: '${sheet.deliveredToday}',
+                ),
+                const SizedBox(width: AppTokens.space2),
+                _StatPanel(
+                  icon: Icons.warning_amber_rounded,
+                  label: 'Low or out',
+                  value: '${low.length}',
+                  isWarning: low.isNotEmpty,
+                ),
+              ],
+            ),
           ),
-        ),
-        if (low.isNotEmpty) _LowStockNotice(products: low),
+        if (!compact && low.isNotEmpty) _LowStockNotice(products: low),
         Padding(
-          padding: const EdgeInsets.fromLTRB(
-              AppTokens.space3, 0, AppTokens.space3, AppTokens.space1),
+          padding: EdgeInsets.fromLTRB(
+              AppTokens.space3,
+              compact ? AppTokens.space2 : 0,
+              AppTokens.space3,
+              AppTokens.space1),
           child: AppSearchField(
             controller: _searchController,
             hintText: 'Search products…',
             onChanged: _onSearchChanged,
           ),
         ),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(
-              AppTokens.space3, 0, AppTokens.space3, AppTokens.space2),
-          child: Text(
-            'Type into Today to record a physical count. Earlier days show '
-            'end-of-day stock from sales, deliveries and counts.',
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(color: extras.muted, fontSize: 12),
+        if (!compact)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(
+                AppTokens.space3, 0, AppTokens.space3, AppTokens.space2),
+            child: Text(
+              'Type into Today to record a physical count. Earlier days show '
+              'end-of-day stock from sales, deliveries and counts.',
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(color: extras.muted, fontSize: 12),
+            ),
           ),
-        ),
         Expanded(
           child: rows.isEmpty
               ? Padding(
@@ -470,8 +499,7 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
                                         ? _buildTodayCell(rows, i)
                                         : _PastCell(
                                             cell: row.cells[d],
-                                            onTap: () =>
-                                                select(row.product.id),
+                                            onTap: () => select(row.product.id),
                                           ),
                                 ],
                               ),

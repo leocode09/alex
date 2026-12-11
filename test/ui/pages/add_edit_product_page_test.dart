@@ -34,6 +34,14 @@ class _RecordingProductRepository extends ProductRepository {
   }
 }
 
+/// Never finishes loading, like a slow first read of the categories blob.
+class _StuckCategoriesNotifier extends CategoriesNotifier {
+  _StuckCategoriesNotifier(super.ref);
+
+  @override
+  Future<void> loadCategories() async {}
+}
+
 final _soap = Product(
   id: 'soap',
   name: 'Soap',
@@ -70,8 +78,9 @@ GoRouter _router() => GoRouter(
 
 Future<ProviderContainer> _openForm(
   WidgetTester tester,
-  _RecordingProductRepository repo,
-) async {
+  _RecordingProductRepository repo, {
+  bool categoriesStuck = false,
+}) async {
   // Storage work runs for real (outside the test's fake clock).
   await tester.runAsync(() async {
     await CategoryRepository().replaceAllCategories(const []);
@@ -82,7 +91,12 @@ Future<ProviderContainer> _openForm(
   await tester.binding.setSurfaceSize(const Size(500, 1400));
   addTearDown(() => tester.binding.setSurfaceSize(null));
   final container = ProviderContainer(
-    overrides: [productRepositoryProvider.overrideWithValue(repo)],
+    overrides: [
+      productRepositoryProvider.overrideWithValue(repo),
+      if (categoriesStuck)
+        categoriesListProvider
+            .overrideWith((ref) => _StuckCategoriesNotifier(ref)),
+    ],
   );
   addTearDown(container.dispose);
   await tester.pumpWidget(
@@ -104,8 +118,8 @@ Future<ProviderContainer> _openForm(
 Future<void> _save(WidgetTester tester) async {
   await tester.tap(find.text('Save'));
   for (var i = 0; i < 5; i++) {
-    await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 50)));
+    await tester
+        .runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
     await tester.pump(const Duration(milliseconds: 100));
   }
   await tester.pumpAndSettle();
@@ -174,6 +188,34 @@ void main() {
     await tester.tap(find.text('Tools').last);
     await tester.pumpAndSettle();
 
+    await _save(tester);
+    expect(repo.saved!.category, 'Tools');
+  });
+
+  testWidgets(
+      '"New category…" picks a stored category of that name even before '
+      'the list has loaded', (tester) async {
+    final repo = _RecordingProductRepository();
+    await _openForm(tester, repo, categoriesStuck: true);
+    await tester.runAsync(() => CategoryRepository()
+        .insertCategory(Category(id: 'cat_tools', name: 'Tools')));
+
+    await tester.tap(find.text('Household'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('New category…').last);
+    await tester.pumpAndSettle();
+    await tester.enterText(find.widgetWithText(TextField, 'Name'), 'tools');
+    await tester.tap(find.widgetWithText(FilledButton, 'Add'));
+    for (var i = 0; i < 5; i++) {
+      await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)));
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    await tester.pumpAndSettle();
+
+    final stored =
+        await tester.runAsync(() => CategoryRepository().getAllCategories());
+    expect(stored!.map((c) => c.name), ['Tools']);
     await _save(tester);
     expect(repo.saved!.category, 'Tools');
   });

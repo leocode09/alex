@@ -1513,11 +1513,12 @@ class _AddItemDialogState extends ConsumerState<_AddItemDialog> {
                           ? sellingPriceForPackage(
                               unitPrice: product.price, pkg: pkg)
                           : product.price;
+                      // What can be sold: sales open packs as needed, so a
+                      // pack card shows how many packs the stock can make
+                      // and a Single card the whole base-unit stock.
                       final stockCount = isPackageEntry
-                          ? pkg.packageCount
-                          : isSingleEntry
-                              ? product.looseStock
-                              : product.stock;
+                          ? packsAvailable(product, pkg)
+                          : product.stock;
                       final displayName = pkg != null
                           ? '${product.name} (${pkg.name})'
                           : product.name;

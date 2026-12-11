@@ -24,8 +24,8 @@ class _CategoryManagementPageState
   Widget build(BuildContext context) {
     final categoriesAsync = ref.watch(categoriesListProvider);
     // Counts follow the live product list (local edits and sync alike).
-    final counts = ref.watch(categoryProductCountsProvider).asData?.value ??
-        const <String, int>{};
+    // Null until the products have loaded (or when they cannot be read).
+    final counts = ref.watch(categoryProductCountsProvider).asData?.value;
 
     return Scaffold(
       appBar: AppBar(
@@ -67,7 +67,8 @@ class _CategoryManagementPageState
                 const Divider(height: 1, indent: 16, endIndent: 16),
             itemBuilder: (context, index) {
               final category = categories[index];
-              final productCount = counts[category.name] ?? 0;
+              final productCount =
+                  counts == null ? null : (counts[category.name] ?? 0);
               return ListTile(
                 leading: Container(
                   width: 40,
@@ -82,8 +83,13 @@ class _CategoryManagementPageState
                 title: Text(category.name,
                     style: const TextStyle(fontWeight: FontWeight.w500)),
                 subtitle: Text(
-                  productCount == 1 ? '1 product' : '$productCount products',
-                  style: TextStyle(color: context.appExtras.muted, fontSize: 12),
+                  productCount == null
+                      ? '…'
+                      : productCount == 1
+                          ? '1 product'
+                          : '$productCount products',
+                  style:
+                      TextStyle(color: context.appExtras.muted, fontSize: 12),
                 ),
                 trailing: PopupMenuButton(
                   icon: const Icon(Icons.more_vert),
@@ -92,8 +98,7 @@ class _CategoryManagementPageState
                     PopupMenuItem(
                         value: 'delete',
                         child: Text('Delete',
-                            style: TextStyle(
-                                color: context.appExtras.danger))),
+                            style: TextStyle(color: context.appExtras.danger))),
                   ],
                   onSelected: (value) async {
                     if (!await LicenseGate.ensure(
@@ -121,7 +126,7 @@ class _CategoryManagementPageState
                         subtitle: 'Enter PIN to delete a category',
                       );
                       if (allowed && mounted) {
-                        _confirmDelete(category, productCount);
+                        await _confirmDelete(category);
                       }
                     }
                   },
@@ -184,7 +189,8 @@ class _CategoryManagementPageState
                 const SizedBox(height: 16),
                 TextField(
                   controller: descController,
-                  decoration: const InputDecoration(labelText: 'Description (Optional)'),
+                  decoration: const InputDecoration(
+                      labelText: 'Description (Optional)'),
                   maxLines: 2,
                 ),
                 const SizedBox(height: 16),
@@ -303,9 +309,22 @@ class _CategoryManagementPageState
     );
   }
 
-  /// [productCount] comes from the live product list, so the guard never
-  /// acts on a stale count.
-  void _confirmDelete(Category category, int productCount) {
+  /// Reads the product count fresh from the live product list after the
+  /// licence and PIN prompts, so the guard never acts on a stale count or on
+  /// products that have not loaded; it refuses when they cannot be read.
+  Future<void> _confirmDelete(Category category) async {
+    int productCount;
+    try {
+      final counts = await ref.read(categoryProductCountsProvider.future);
+      productCount = counts[category.name] ?? 0;
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('Products could not be read, so the category was '
+              'not deleted. Try again.')));
+      return;
+    }
+    if (!mounted) return;
     if (productCount > 0) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -340,8 +359,8 @@ class _CategoryManagementPageState
                     : 'The category could not be deleted',
               );
             },
-            style: TextButton.styleFrom(
-                foregroundColor: context.appExtras.danger),
+            style:
+                TextButton.styleFrom(foregroundColor: context.appExtras.danger),
             child: const Text('Delete'),
           ),
         ],
