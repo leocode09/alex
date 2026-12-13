@@ -4,22 +4,25 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
-import '../../../helpers/identity_labels.dart';
+import '../../../helpers/display_format.dart';
 import '../../../helpers/license_gate.dart';
 import '../../../models/account_state.dart';
 import '../../../models/license_policy.dart';
 import '../../../services/admin/admin_auth_service.dart';
 import '../../../services/admin/admin_data_service.dart';
+import '../../../services/pin_service.dart';
 import '../../design_system/app_theme_extensions.dart';
 import '../../design_system/app_tokens.dart';
 import '../../design_system/widgets/app_badge.dart';
 import '../../design_system/widgets/app_panel.dart';
 import '../../design_system/widgets/app_section_header.dart';
+import '../../design_system/widgets/app_stat_tile.dart';
 import 'admin_devices_page.dart';
 import 'admin_heuristics.dart';
+import 'widgets/admin_info_row.dart';
 import 'widgets/admin_status_badge.dart';
 
-/// One shop: business approval, licence (enabled, expiry, feature flags,
+/// One shop: business approval, license (enabled, expiry, feature flags,
 /// forced PINs, notice), members, devices and last-7-days usage.
 ///
 /// Everything is read with one-shot `get()`s on open and on pull-to-
@@ -225,7 +228,7 @@ class _AdminShopDetailPageState extends State<AdminShopDetailPage> {
   }
 
   Future<void> _extend(int days) => _write(
-        'Licence extended by $days days',
+        'License extended by $days days',
         () => _service.extendShopLicense(_id, days: days),
         queuesOffline: false,
       );
@@ -319,8 +322,8 @@ class _AdminShopDetailPageState extends State<AdminShopDetailPage> {
             const AppSectionHeader(title: 'Owner'),
             _ownerPanel(data),
             const SizedBox(height: AppTokens.space3),
-            const AppSectionHeader(title: 'Licence'),
-            _licencePanel(data),
+            const AppSectionHeader(title: 'License'),
+            _licensePanel(data),
             const SizedBox(height: AppTokens.space3),
             const AppSectionHeader(title: 'Features'),
             _featuresPanel(data),
@@ -328,7 +331,10 @@ class _AdminShopDetailPageState extends State<AdminShopDetailPage> {
             const AppSectionHeader(title: 'Notice on the lock screen'),
             _noticePanel(),
             const SizedBox(height: AppTokens.space3),
-            const AppSectionHeader(title: 'Usage, last 7 days'),
+            AppSectionHeader(
+              title: 'Usage, last ${_usage?.days ?? AdminDataService.usageDays} '
+                  'days',
+            ),
             _usagePanel(),
             const SizedBox(height: AppTokens.space3),
             AppSectionHeader(
@@ -454,32 +460,32 @@ class _AdminShopDetailPageState extends State<AdminShopDetailPage> {
     return AppPanel(
       child: Column(
         children: [
-          _InfoRow('Name', AdminHeuristics.str(data['ownerName']) ?? '—'),
-          _InfoRow(
+          AdminInfoRow('Name', AdminHeuristics.str(data['ownerName']) ?? '—'),
+          AdminInfoRow(
             'Phone',
             ownerPhone == null
                 ? '—'
-                : IdentityLabels.formatPhoneForDisplay(ownerPhone),
+                : DisplayFormat.phone(ownerPhone),
           ),
           if (businessPhone != null && businessPhone != ownerPhone)
-            _InfoRow(
+            AdminInfoRow(
               'Business phone',
-              IdentityLabels.formatPhoneForDisplay(businessPhone),
+              DisplayFormat.phone(businessPhone),
             ),
           if (AdminHeuristics.str(data['address']) case final address?)
-            _InfoRow('Address', address),
+            AdminInfoRow('Address', address),
           if (requested != null)
-            _InfoRow('Requested', AdminHeuristics.fmtDate(requested)),
+            AdminInfoRow('Requested', AdminHeuristics.fmtDate(requested)),
           if (approved != null)
-            _InfoRow('Approved', AdminHeuristics.fmtDate(approved)),
-          _InfoRow('Owner uid', AdminHeuristics.str(data['ownerUid']) ?? '—',
+            AdminInfoRow('Approved', AdminHeuristics.fmtDate(approved)),
+          AdminInfoRow('Owner uid', AdminHeuristics.str(data['ownerUid']) ?? '—',
               mono: true),
         ],
       ),
     );
   }
 
-  Widget _licencePanel(Map<String, dynamic> data) {
+  Widget _licensePanel(Map<String, dynamic> data) {
     final extras = context.appExtras;
     final enabled = data['enabled'] != false;
     final expiry = AdminHeuristics.parseTs(data['licenseExpiresAt']);
@@ -580,7 +586,10 @@ class _AdminShopDetailPageState extends State<AdminShopDetailPage> {
                 Expanded(child: Text(LicenseGate.featureLabel(f))),
                 SizedBox(
                   width: 72,
-                  child: Checkbox(
+                  // Only features with PIN-guarded actions can be forced.
+                  child: !PinService.forceableFeatures.contains(f)
+                      ? null
+                      : Checkbox(
                     value: policy.isPinForced(f),
                     onChanged: (v) => _write(
                       v == true
@@ -642,23 +651,28 @@ class _AdminShopDetailPageState extends State<AdminShopDetailPage> {
     if (usage == null) {
       return _placeholder(error);
     }
-    return AppPanel(
-      child: Wrap(
-        spacing: AppTokens.space4,
-        runSpacing: AppTokens.space2,
-        children: [
-          _Stat('Sales', '${usage.salesCount}'),
-          _Stat(
-            'Revenue',
-            AdminHeuristics.fmtMoneyFromCents(usage.salesAmountCents),
+    final stats = <(String, String)>[
+      ('Sales', '${usage.salesCount}'),
+      // In the shop's own currency (not loaded here).
+      ('Sales amount', AdminHeuristics.fmtAmountFromCents(usage.salesAmountCents)),
+      ('Receipts printed', '${usage.receiptsPrinted}'),
+      ('Products edited', '${usage.productsEdited}'),
+      ('App opens', '${usage.appOpens}'),
+    ];
+    return Wrap(
+      spacing: AppTokens.space2,
+      runSpacing: AppTokens.space2,
+      children: [
+        for (final (label, value) in stats)
+          SizedBox(
+            width: _statWidth,
+            child: AppStatTile(label: label, value: value),
           ),
-          _Stat('Receipts printed', '${usage.receiptsPrinted}'),
-          _Stat('Products edited', '${usage.productsEdited}'),
-          _Stat('App opens', '${usage.appOpens}'),
-        ],
-      ),
+      ],
     );
   }
+
+  static const double _statWidth = 168;
 
   Widget _membersPanel() {
     final members = _members;
@@ -668,9 +682,9 @@ class _AdminShopDetailPageState extends State<AdminShopDetailPage> {
         final ar = _memberRank(a.data);
         final br = _memberRank(b.data);
         if (ar != br) return ar.compareTo(br);
-        return IdentityLabels.memberDisplayName(a.data, uid: a.id)
+        return DisplayFormat.memberName(a.data, uid: a.id)
             .toLowerCase()
-            .compareTo(IdentityLabels.memberDisplayName(b.data, uid: b.id)
+            .compareTo(DisplayFormat.memberName(b.data, uid: b.id)
                 .toLowerCase());
       });
     final extras = context.appExtras;
@@ -681,14 +695,14 @@ class _AdminShopDetailPageState extends State<AdminShopDetailPage> {
           for (final m in sorted)
             ListTile(
               dense: true,
-              title: Text(IdentityLabels.memberDisplayName(m.data, uid: m.id)),
+              title: Text(DisplayFormat.memberName(m.data, uid: m.id)),
               subtitle: Text(
                 [
                   m.data['role'] == AccountApproval.roleOwner
                       ? 'Owner'
                       : 'Staff',
                   if (AdminHeuristics.str(m.data['phone']) case final phone?)
-                    IdentityLabels.formatPhoneForDisplay(phone),
+                    DisplayFormat.phone(phone),
                 ].join('  ·  '),
                 style: TextStyle(color: extras.muted),
               ),
@@ -759,68 +773,6 @@ class _AdminShopDetailPageState extends State<AdminShopDetailPage> {
                     child: CircularProgressIndicator(strokeWidth: 2),
                   ),
                 ),
-    );
-  }
-}
-
-class _InfoRow extends StatelessWidget {
-  final String label;
-  final String value;
-  final bool mono;
-
-  const _InfoRow(this.label, this.value, {this.mono = false});
-
-  @override
-  Widget build(BuildContext context) {
-    final extras = context.appExtras;
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 2),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          SizedBox(
-            width: 120,
-            child: Text(label, style: TextStyle(color: extras.muted)),
-          ),
-          Expanded(
-            child: SelectableText(
-              value,
-              style:
-                  mono ? const TextStyle(fontFamily: AppTokens.fontMono) : null,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _Stat extends StatelessWidget {
-  final String label;
-  final String value;
-
-  const _Stat(this.label, this.value);
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Text(
-          label,
-          style: theme.textTheme.labelSmall
-              ?.copyWith(color: context.appExtras.muted),
-        ),
-        Text(
-          value,
-          style: theme.textTheme.titleMedium?.copyWith(
-            fontFamily: AppTokens.fontMono,
-            fontWeight: FontWeight.w700,
-          ),
-        ),
-      ],
     );
   }
 }

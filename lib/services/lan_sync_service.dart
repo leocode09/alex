@@ -15,6 +15,7 @@ import 'cloud/account_service.dart';
 import 'cloud/cloud_sync_service.dart';
 import 'cloud/shop_lan_key_service.dart';
 import 'identity_label.dart';
+import 'lan_known_peers.dart';
 import 'shop_peer_gate.dart';
 import 'sync_frame_codec.dart';
 import 'sync_message_utils.dart';
@@ -78,9 +79,13 @@ typedef LanAccessResolver = Future<LanAccess> Function(AccountState? account);
 ///   a counter nonce ([LanFrameCipher]). A tampered, replayed or reordered
 ///   frame drops the connection, and a device relaying the handshake
 ///   without the key only ever forwards ciphertext.
-/// * Data: deltas (`exportChangedSince`) for ordinary triggers, a full
-///   snapshot on connect and every [_fullSnapshotInterval]; large snapshots
-///   are split into several messages by [SyncFrameCodec].
+/// * Data: deltas (`exportChangedSince`) for ordinary triggers; the whole
+///   history (`exportAllData`) when a peer connects, on "Sync now" and on
+///   the first send, so a new, replaced, wiped or long-away phone gets
+///   every sale back; and every [_fullSnapshotInterval] a bounded safety-net
+///   snapshot (`exportPeerSnapshot`: sales in the retention window plus
+///   unpaid / not-yet-backed-up ones) for peers that stayed connected.
+///   Large snapshots are split into several messages by [SyncFrameCodec].
 ///
 /// Only `SyncCoordinator` calls [start] / [stop]. [triggerSync] never starts
 /// the service; it is a cheap no-op while stopped.
@@ -89,21 +94,25 @@ class LanSyncService extends ChangeNotifier {
       : _listenPort = tcpPort,
         _discoveryListenPort = discoveryPort,
         _accessResolver = resolveAccess,
-        _deviceIdSource = InstallIdService.ensure;
+        _deviceIdSource = InstallIdService.ensure,
+        _rememberPeers = true;
 
   /// An independent instance for tests: injected access (shop + key) and
   /// device id, its own TCP port (0 = any free port, see [listenPort]), and
-  /// UDP discovery off unless [discoveryPort] is given.
+  /// UDP discovery off unless [discoveryPort] is given, and remembered
+  /// peers ([LanKnownPeersStore]) off unless [rememberPeers].
   @visibleForTesting
   LanSyncService.forTesting({
     required LanAccessResolver access,
     required Future<String> Function() deviceId,
     int listenPort = tcpPort,
     int? discoveryPort,
+    bool rememberPeers = false,
   })  : _listenPort = listenPort,
         _discoveryListenPort = discoveryPort,
         _accessResolver = access,
-        _deviceIdSource = deviceId;
+        _deviceIdSource = deviceId,
+        _rememberPeers = rememberPeers;
 
   static final LanSyncService _instance = LanSyncService._internal();
 
@@ -170,6 +179,12 @@ class LanSyncService extends ChangeNotifier {
   final LanAccessResolver _accessResolver;
   final Future<String> Function() _deviceIdSource;
 
+  /// Persist verified peers and redial them on start (see [_seedKnownPeers]).
+  final bool _rememberPeers;
+  final LanKnownPeersStore _knownPeersStore = const LanKnownPeersStore();
+  Future<void> _knownPeersWrites = Future.value();
+  String? _shopId;
+
   final SyncService _syncService = SyncService();
   final RecentMessageCache _messageCache =
       RecentMessageCache(ttl: const Duration(minutes: 3));
@@ -229,7 +244,11 @@ class LanSyncService extends ChangeNotifier {
   DateTime? _lastSentAt;
   DateTime? _lastFullSentAt;
   int _lastSentTombstoneCount = -1;
-  bool _forceFullSync = false;
+  // A connected peer or "Sync now" asks for the whole history. Counted, not
+  // a flag, so a request made while a send is in flight is not cleared by
+  // that send finishing.
+  int _fullHistoryRequestSeq = 0;
+  int _fullHistorySentSeq = 0;
 
   String? _deviceId;
   String? _deviceName;
@@ -259,6 +278,12 @@ class LanSyncService extends ChangeNotifier {
   Set<String> get connectedPeerIds => Set.unmodifiable(_connections.keys);
   List<String> get connectedPeers =>
       _connections.values.map((connection) => connection.displayName).toList();
+
+  /// Connected peer id -> display name.
+  Map<String, String> get connectedPeerNames => {
+        for (final entry in _connections.entries)
+          entry.key: entry.value.displayName,
+      };
 
   Stream<LanConnectionEvent> get connectionEvents =>
       _connectionEventController.stream;
@@ -345,6 +370,7 @@ class LanSyncService extends ChangeNotifier {
     await _ensureDeviceInfo();
     if (gen != _generation) return;
     _key = access.key;
+    _shopId = access.shopId;
     _tag = ShopLanKeyService.tagFor(access.key!);
 
     try {
@@ -388,6 +414,8 @@ class LanSyncService extends ChangeNotifier {
       _addLog('LAN sharing on (TCP $_listenPort).');
       notifyListeners();
       await refreshLocalAddresses();
+      if (gen != _generation) return;
+      await _seedKnownPeers(gen);
       if (gen == _generation) _sendLanAnnounce();
     } catch (e) {
       if (gen != _generation) return;
@@ -461,11 +489,12 @@ class LanSyncService extends ChangeNotifier {
     _lastFullSentAt = null;
     _lastSentTombstoneCount = -1;
     _lastSentSettingsMs = 0;
-    _forceFullSync = false;
+    _fullHistorySentSeq = _fullHistoryRequestSeq;
     _messageCache.clear();
     _chunkAssembler.clear();
     _key = null;
     _tag = null;
+    _shopId = null;
     final releaseLock = _multicastLockHeld;
     _multicastLockHeld = false;
 
@@ -491,15 +520,48 @@ class LanSyncService extends ChangeNotifier {
     final gen = _generation;
     await refreshLocalAddresses();
     if (gen != _generation) return;
+    _redialNow();
+  }
+
+  /// Announces now and dials every remembered peer without waiting out its
+  /// backoff (app resumed, or this phone's Wi-Fi address changed).
+  void _redialNow() {
     _sendLanAnnounce();
+    final now = DateTime.now();
     for (final peer in _reconnectTargets.values.toList()) {
-      _dialStates[peer.id]?.notBefore = DateTime.now();
+      final state = _dialStates[peer.id];
+      if (state != null) {
+        state.notBefore = now;
+        state.failures = 0;
+      }
       _maybeConnectToLanPeer(peer);
     }
   }
 
-  Future<void> refreshLocalAddresses() async {
-    if (kIsWeb) return;
+  /// This phone's IPv4 addresses changed while sharing (joined another
+  /// Wi-Fi, hotspot restarted): drop sockets bound to an address it no
+  /// longer has, which would otherwise sit idle until the idle timeout,
+  /// and reconnect to known peers straight away.
+  void _onLocalAddressesChanged() {
+    if (!_running || _localAddresses.isEmpty) return;
+    _addLog('Network changed. Reconnecting to shop devices.');
+    final current = _localAddresses.toSet();
+    for (final connection in _connections.values.toList()) {
+      InternetAddress local;
+      try {
+        local = connection.socket.address;
+      } catch (_) {
+        continue;
+      }
+      if (local.isLoopback || current.contains(local.address)) continue;
+      _removeLanConnection(connection, error: 'Network changed.');
+    }
+    _redialNow();
+  }
+
+  /// Re-reads this phone's IPv4 addresses. Returns true when they changed.
+  Future<bool> refreshLocalAddresses() async {
+    if (kIsWeb) return false;
     try {
       final interfaces = await NetworkInterface.list(
         type: InternetAddressType.IPv4,
@@ -515,10 +577,69 @@ class LanSyncService extends ChangeNotifier {
       if (!listEquals(next, _localAddresses)) {
         _localAddresses = next;
         notifyListeners();
+        return true;
       }
     } catch (e) {
       _addLog('Failed to read IPs: $e');
     }
+    return false;
+  }
+
+  /// Puts the peers this phone last connected to (for this shop) on the
+  /// reconnect list and dials them now, so sharing comes back right after a
+  /// restart even where broadcasts never arrive. Each is kept until
+  /// [_maxDialFailures] failed dials, like a dropped connection.
+  Future<void> _seedKnownPeers(int gen) async {
+    final shopId = _shopId;
+    if (!_rememberPeers || shopId == null) return;
+    List<LanKnownPeer> known;
+    try {
+      known = await _knownPeersStore.load(shopId);
+    } catch (e) {
+      _addLog('Could not load known LAN devices: $e');
+      return;
+    }
+    if (gen != _generation) return;
+    final now = DateTime.now();
+    for (final entry in known) {
+      if (entry.id == _deviceId || _reconnectTargets.containsKey(entry.id)) {
+        continue;
+      }
+      final address = InternetAddress.tryParse(entry.address);
+      if (address == null || address.type != InternetAddressType.IPv4) {
+        continue;
+      }
+      final peer = LanPeer(
+        id: entry.id,
+        name: entry.name,
+        address: address,
+        port: entry.port,
+        lastSeen: now,
+      );
+      _reconnectTargets[peer.id] = peer;
+      _dialStates[peer.id] = _DialState(notBefore: now, reconnecting: true);
+      _maybeConnectToLanPeer(peer);
+    }
+  }
+
+  void _rememberPeer(LanPeer peer) {
+    final shopId = _shopId;
+    if (!_rememberPeers || shopId == null) return;
+    final entry = LanKnownPeer(
+      id: peer.id,
+      name: peer.name,
+      address: peer.address.address,
+      port: peer.port,
+      lastConnectedAt: DateTime.now(),
+    );
+    // Serialized: each write reads the list the previous one stored.
+    _knownPeersWrites = _knownPeersWrites.then((_) async {
+      try {
+        await _knownPeersStore.remember(shopId, entry);
+      } catch (e) {
+        _addLog('Could not save known LAN device: $e');
+      }
+    });
   }
 
   /// Manual connect (advanced). Only works while sharing is on; the peer
@@ -555,10 +676,10 @@ class LanSyncService extends ChangeNotifier {
   void triggerSync({String reason = 'update'}) {
     if (kIsWeb || !_running) return;
     if (reason == 'lan_connected' || reason == 'manual') {
-      // A (re)connected peer may have missed any number of deltas — give it
-      // a full snapshot. "Sync now" does the same so a user who thinks
-      // something is missing gets everything.
-      _forceFullSync = true;
+      // A (re)connected peer may have missed any number of deltas, or be a
+      // new / wiped phone with no history — give it everything. "Sync now"
+      // does the same so a user who thinks something is missing gets it.
+      _fullHistoryRequestSeq++;
     }
     _syncRequestSeq++;
     _pendingSync = true;
@@ -739,6 +860,12 @@ class LanSyncService extends ChangeNotifier {
         final existing = _peers[peerId];
         _peers[peerId] = peer;
         _reconnectTargets[peerId] = peer;
+        if (existing == null) {
+          // Answer straight back so the newcomer learns about us now rather
+          // than at our next periodic announce (or never, where it cannot
+          // receive broadcasts but can receive unicast).
+          _sendAnnounceTo(<String>{datagram.address.address});
+        }
         if (existing == null ||
             existing.name != peer.name ||
             existing.address.address != peer.address.address ||
@@ -753,21 +880,12 @@ class LanSyncService extends ChangeNotifier {
   }
 
   void _sendLanAnnounce() {
-    final socket = _discoverySocket;
-    final port = _discoveryListenPort;
-    if (socket == null || port == null || _tag == null) {
+    if (_discoverySocket == null ||
+        _discoveryListenPort == null ||
+        _tag == null) {
       _pruneLanPeers();
       return;
     }
-
-    final bytes = utf8.encode(jsonEncode(<String, dynamic>{
-      'type': 'lan_announce',
-      'id': _deviceId,
-      'name': _deviceName,
-      'port': _listenPort,
-      'protocolVersion': protocolVersion,
-      'tag': _tag,
-    }));
 
     // Announce to the limited broadcast address AND to every local subnet's
     // directed-broadcast address. Mobile hotspots commonly drop limited
@@ -779,6 +897,33 @@ class LanSyncService extends ChangeNotifier {
       final subnetBroadcast = _subnetBroadcastFor(address);
       if (subnetBroadcast != null) targets.add(subnetBroadcast);
     }
+    // Plus unicast to every known peer that is not connected: many routers
+    // and hotspots filter broadcasts (or drop them while a phone sleeps) but
+    // still deliver unicast, so a remembered peer keeps hearing from us.
+    for (final peer in _reconnectTargets.values) {
+      if (!_connections.containsKey(peer.id)) {
+        targets.add(peer.address.address);
+      }
+    }
+    _sendAnnounceTo(targets);
+
+    _pruneLanPeers();
+  }
+
+  void _sendAnnounceTo(Set<String> targets) {
+    final socket = _discoverySocket;
+    final port = _discoveryListenPort;
+    if (socket == null || port == null || _tag == null || targets.isEmpty) {
+      return;
+    }
+    final bytes = utf8.encode(jsonEncode(<String, dynamic>{
+      'type': 'lan_announce',
+      'id': _deviceId,
+      'name': _deviceName,
+      'port': _listenPort,
+      'protocolVersion': protocolVersion,
+      'tag': _tag,
+    }));
     for (final target in targets) {
       try {
         socket.send(bytes, InternetAddress(target), port);
@@ -786,8 +931,6 @@ class LanSyncService extends ChangeNotifier {
         _addLog('LAN announce failed to $target: $e');
       }
     }
-
-    _pruneLanPeers();
   }
 
   /// Derives the IPv4 /24 directed-broadcast address for [address]
@@ -1241,6 +1384,7 @@ class LanSyncService extends ChangeNotifier {
     _peers[peerId] = peer;
     _reconnectTargets[peerId] = peer;
     _lastError = null;
+    _rememberPeer(peer);
 
     if (existing == null) {
       _addLog('LAN connected.', deviceId: peerId, deviceName: peerName);
@@ -1460,15 +1604,12 @@ class LanSyncService extends ChangeNotifier {
     if (!data.hasContent) return;
     _importQueue = _importQueue.then((_) async {
       try {
-        final result = await _syncService.importData(
-          data,
-          strategy: SyncStrategy.merge,
-        );
+        final result = await _syncService.importData(data);
         if (result.success && result.changed) {
           // Relay what peers sent to the cloud (no-op unless cloud sync
           // runs). Records older than the push watermark are queued by
           // SyncService.pendingCloudRelay.
-          unawaited(CloudSyncService().triggerSync(reason: 'lan_import'));
+          CloudSyncService().triggerSync(reason: 'lan_import');
         }
         _addLog(
           result.success
@@ -1555,17 +1696,23 @@ class LanSyncService extends ChangeNotifier {
       await _ensureDeviceInfo();
       // Delta by default: one sale puts a few KB on the wire instead of the
       // full dataset, which is what keeps sync realtime on slow hotspot
-      // Wi-Fi. Fulls go out on peer connect and every _fullSnapshotInterval.
+      // Wi-Fi. The whole history goes out on peer connect / "Sync now" /
+      // the first send; a bounded safety-net snapshot every
+      // _fullSnapshotInterval.
       final exportStartedAt = DateTime.now();
       final since = _lastSentAt?.subtract(_deltaGrace);
       final lastFull = _lastFullSentAt;
-      final sendFull = _forceFullSync ||
+      final historySeq = _fullHistoryRequestSeq;
+      final fullHistory = historySeq != _fullHistorySentSeq ||
           since == null ||
-          lastFull == null ||
+          lastFull == null;
+      final sendFull = fullHistory ||
           exportStartedAt.difference(lastFull) >= _fullSnapshotInterval;
-      final exported = sendFull
+      final exported = fullHistory
           ? await _syncService.exportAllData()
-          : await _syncService.exportChangedSince(since);
+          : sendFull
+              ? await _syncService.exportPeerSnapshot()
+              : await _syncService.exportChangedSince(since);
       if (gen != _generation) return false;
       // Always stamp the LAN install id as the origin so peers never
       // mistake our data for their own.
@@ -1583,7 +1730,10 @@ class LanSyncService extends ChangeNotifier {
         // Nothing new to share (an item-less delta still goes out when the
         // tombstone total moved, so deletions propagate immediately).
         _markSent(exportStartedAt,
-            full: sendFull, tombstones: tombstoneCount, settingsMs: settingsMs);
+            full: sendFull,
+            historySeq: fullHistory ? historySeq : null,
+            tombstones: tombstoneCount,
+            settingsMs: settingsMs);
         return true;
       }
 
@@ -1611,7 +1761,10 @@ class LanSyncService extends ChangeNotifier {
         _lastError = result.error;
         _addLog(result.error!);
         _markSent(exportStartedAt,
-            full: sendFull, tombstones: tombstoneCount, settingsMs: settingsMs);
+            full: sendFull,
+            historySeq: fullHistory ? historySeq : null,
+            tombstones: tombstoneCount,
+            settingsMs: settingsMs);
         return true;
       }
       if (result.skippedItems > 0) {
@@ -1634,7 +1787,10 @@ class LanSyncService extends ChangeNotifier {
         );
       }
       _markSent(exportStartedAt,
-          full: sendFull, tombstones: tombstoneCount, settingsMs: settingsMs);
+          full: sendFull,
+          historySeq: fullHistory ? historySeq : null,
+          tombstones: tombstoneCount,
+          settingsMs: settingsMs);
       _lastError = null;
       final details = [
         _formatSyncDataSummary(data),
@@ -1642,7 +1798,7 @@ class LanSyncService extends ChangeNotifier {
         if (result.chunkCount > result.partCount) '${result.chunkCount} frames',
       ].join(', ');
       _addLog(
-        'Shared ${sendFull ? 'full' : 'delta'} sync data ($details) to '
+        'Shared ${fullHistory ? 'full' : sendFull ? 'recent' : 'delta'} sync data ($details) to '
         '$delivered device(s).',
       );
       return true;
@@ -1659,14 +1815,14 @@ class LanSyncService extends ChangeNotifier {
   void _markSent(
     DateTime exportStartedAt, {
     required bool full,
+    required int? historySeq,
     required int tombstones,
     required int settingsMs,
   }) {
     _lastSentAt = exportStartedAt;
-    if (full) {
-      _lastFullSentAt = exportStartedAt;
-      _forceFullSync = false;
-    }
+    if (full) _lastFullSentAt = exportStartedAt;
+    // Only the requests this send answered: one made meanwhile still waits.
+    if (historySeq != null) _fullHistorySentSeq = historySeq;
     _lastSentTombstoneCount = tombstones;
     if (settingsMs > _lastSentSettingsMs) _lastSentSettingsMs = settingsMs;
   }
@@ -1679,6 +1835,7 @@ class LanSyncService extends ChangeNotifier {
         data.deletedExpenseIds.length +
         data.deletedStoreIds.length +
         data.deletedCustomerCreditEntryIds.length +
+        data.deletedCustomerPaymentIds.length +
         data.deletedSaleIds.length;
   }
 
@@ -1713,7 +1870,10 @@ class LanSyncService extends ChangeNotifier {
 
   void _runConnectionHealthCheck() {
     if (!_running) return;
-    unawaited(refreshLocalAddresses());
+    final gen = _generation;
+    unawaited(refreshLocalAddresses().then((changed) {
+      if (changed && gen == _generation) _onLocalAddressesChanged();
+    }));
 
     final now = DateTime.now();
     _messageCache.prune(now);

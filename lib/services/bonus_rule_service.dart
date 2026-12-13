@@ -3,6 +3,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'data_sync_triggers.dart';
 import 'shop_app_settings_service.dart';
 import '../providers/sync_events_provider.dart';
+import 'sync_event_bus.dart';
 
 class BonusRule {
   final bool enabled;
@@ -67,7 +68,7 @@ class BonusRuleService {
 
 class BonusRuleNotifier extends StateNotifier<BonusRule> {
   BonusRuleNotifier(this._ref, this._service) : super(BonusRule.defaults) {
-    _ref.listen(syncEventsProvider, (previous, next) {
+    _ref.listen(syncChangesProvider(SyncEvent.settings), (previous, next) {
       if (next.hasValue) {
         refresh();
       }
@@ -82,14 +83,18 @@ class BonusRuleNotifier extends StateNotifier<BonusRule> {
     state = await _service.load();
   }
 
-  Future<void> update(BonusRule rule) async {
+  /// Saves the rule. Returns false (and changes nothing) when this account
+  /// may not edit shop settings: only the owner publishes them, staff
+  /// phones receive the owner's copy through sync.
+  Future<bool> update(BonusRule rule) async {
     if (!await ShopAppSettingsService().canEditShopSettings()) {
-      return;
+      return false;
     }
     await _service.save(rule);
     state = rule;
     await ShopAppSettingsService().touchLocal();
-    await DataSyncTriggers.trigger(reason: 'bonus_rule_updated');
+    DataSyncTriggers.trigger(reason: 'bonus_rule_updated');
+    return true;
   }
 
   Future<void> refresh() => _load();

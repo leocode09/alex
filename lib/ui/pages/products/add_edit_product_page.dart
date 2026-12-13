@@ -2,12 +2,22 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:uuid/uuid.dart';
+import '../../../models/category.dart';
 import '../../../models/license_policy.dart';
 import '../../../models/product.dart';
+import '../../../providers/category_provider.dart';
 import '../../../providers/product_provider.dart';
+import '../../../providers/receipt_provider.dart';
 import '../../../helpers/license_gate.dart';
 import '../../../helpers/pin_protection.dart';
+import '../../../repositories/product_repository.dart';
 import '../../../services/pin_service.dart';
+import '../../../utils/money_format.dart';
+import '../../design_system/app_theme_extensions.dart';
+import '../../design_system/app_tokens.dart';
+
+/// Dropdown value of the "New category…" item (never saved).
+const String _newCategoryValue = '\u0000new-category';
 
 class AddEditProductPage extends ConsumerStatefulWidget {
   final String? productId;
@@ -33,25 +43,41 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
   final _supplierController = TextEditingController();
 
   String? _selectedCategory;
+
+  /// Bumped when the category is changed from code (a category created
+  /// here, or the "New category…" item cancelled) so the dropdown shows it.
+  int _categoryFieldRev = 0;
   List<ProductPackage> _packages = [];
   int _computedLoose = 0;
   bool _isLoading = false;
-  bool _pinVerified = false;
+  bool _loaded = false;
+
+  /// The stored product being edited; fields the form does not show
+  /// (SKU, description, creation date) are carried over from it.
+  Product? _original;
+
+  /// Stock shown when the form opened. When the field still holds it on
+  /// save, the stored stock is kept (it may have changed since).
+  int? _loadedStock;
 
   bool get isEditing => widget.productId != null;
 
   @override
   void initState() {
     super.initState();
-    _checkPinAndLoadData();
+    _loadData();
   }
 
-  void _onStockChanged(String _) {
-    if (_hasPackages) {
-      setState(() {
+  void _onStockChanged(String text) {
+    setState(() {
+      if (_hasPackages) {
         _autoDistribute();
-      });
-    }
+      } else {
+        // Without packages every unit is loose, so a package added next
+        // counts on top of what was typed.
+        _computedLoose = int.tryParse(text.trim()) ?? 0;
+      }
+    });
   }
 
   void _onPriceFieldChanged(String _) {
@@ -69,37 +95,14 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
     _stockController.text = '$total';
   }
 
-  Future<void> _checkPinAndLoadData() async {
-    // Check if PIN is required for this action
-    final pinService = PinService();
-    final requirePin = isEditing
-        ? await pinService.isPinRequiredForEditProduct()
-        : await pinService.isPinRequiredForAddProduct();
-
-    if (requirePin) {
-      final pinValid = await PinProtection.requirePin(
-        context,
-        title: isEditing ? 'Edit Product' : 'Add Product',
-        subtitle: 'Enter PIN to ${isEditing ? 'edit' : 'add'} product',
-      );
-
-      if (!pinValid) {
-        if (mounted) {
-          Navigator.of(context).pop();
-        }
-        return;
-      }
-    }
-
-    setState(() {
-      _pinVerified = true;
-    });
-
+  /// Callers ask for the add/edit PIN before opening this page.
+  Future<void> _loadData() async {
     if (isEditing) {
-      _loadProductData();
+      await _loadProductData();
     } else if (widget.initialName != null && widget.initialName!.isNotEmpty) {
       _nameController.text = widget.initialName!;
     }
+    if (mounted) setState(() => _loaded = true);
   }
 
   Future<void> _loadProductData() async {
@@ -107,8 +110,10 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
         .read(productRepositoryProvider)
         .getProductById(widget.productId!);
 
-    if (product != null) {
+    if (product != null && mounted) {
       setState(() {
+        _original = product;
+        _loadedStock = product.stock;
         _nameController.text = product.name;
         _priceController.text =
             product.price > 0 ? product.price.toString() : '';
@@ -118,31 +123,30 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
         _selectedCategory = product.category;
         _supplierController.text = product.supplier ?? '';
         _packages = List.from(product.packages);
-        _autoDistribute();
+        _computedLoose = product.looseStock;
+        // Counts that do not add up to the stock (saved by an older app
+        // version) are refitted first, so editing a package can never turn
+        // them into extra stock.
+        if (totalBaseUnitsStock(product) != product.stock) _autoDistribute();
       });
     }
   }
 
   bool get _hasPackages => _packages.isNotEmpty;
 
-  /// Independently calculates how many of each package the total stock
-  /// can yield: each package gets floor(total / unitsPerPackage).
+  /// Fits the package counts to the total in the stock field: loose units
+  /// make up the difference, and when the counted packages exceed the
+  /// total the smallest are opened. `loose + Σ packages = stock` always.
+  /// The distribution preview shows how many of each size the total
+  /// could make; that figure is display only.
   void _autoDistribute() {
     final total = int.tryParse(_stockController.text.trim()) ?? 0;
-    if (!_hasPackages || total <= 0) {
-      _computedLoose = total.clamp(0, 1 << 30);
-      _packages = _packages.map((p) => p.copyWith(packageCount: 0)).toList();
-      return;
-    }
-
-    _computedLoose = 0;
-    _packages = [
-      for (final p in _packages)
-        p.copyWith(
-          packageCount:
-              p.unitsPerPackage > 0 ? total ~/ p.unitsPerPackage : 0,
-        ),
-    ];
+    final fitted = ProductRepository.withStock(
+      Product(id: '', name: '', price: 0, stock: 0, packages: _packages),
+      total,
+    );
+    _packages = fitted.packages;
+    _computedLoose = fitted.looseStock;
   }
 
   Future<void> _saveProduct() async {
@@ -162,11 +166,11 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
           if (p.packagePrice == null) {
             if (mounted) {
               ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(
-                  content: Text(
+                SnackBar(
+                  content: const Text(
                     'Enter a unit price, or set a fixed price on every package.',
                   ),
-                  backgroundColor: Colors.red,
+                  backgroundColor: context.appExtras.danger,
                 ),
               );
             }
@@ -186,9 +190,9 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
       if (barcodeExists) {
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text('A product with this barcode already exists'),
-              backgroundColor: Colors.red,
+            SnackBar(
+              content: const Text('A product with this barcode already exists'),
+              backgroundColor: context.appExtras.danger,
             ),
           );
         }
@@ -208,8 +212,9 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
           ? (parsedSelling != null && parsedSelling > 0 ? parsedSelling : 0.0)
           : (parsedSelling ?? 0);
 
+      final original = _original;
       final product = Product(
-        id: widget.productId ?? const Uuid().v4(),
+        id: original?.id ?? widget.productId ?? const Uuid().v4(),
         name: _nameController.text.trim(),
         price: sellingPrice,
         stock: totalStock,
@@ -222,31 +227,35 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
             : double.parse(_costPriceController.text),
         supplier:
             _supplierController.text.isEmpty ? null : _supplierController.text,
-        sku: '',
+        sku: original?.sku,
+        description: original?.description,
         packages: _packages,
+        createdAt: original?.createdAt,
       );
 
-      if (isEditing) {
-        await ref.read(productNotifierProvider.notifier).updateProduct(product);
-      } else {
-        await ref.read(productNotifierProvider.notifier).addProduct(product);
-      }
+      final notifier = ref.read(productNotifierProvider.notifier);
+      final ok = isEditing
+          ? await notifier.updateProduct(
+              product,
+              keepStock: totalStock == _loadedStock,
+            )
+          : await notifier.addProduct(product);
 
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(isEditing ? 'Product updated' : 'Product added'),
-            backgroundColor: Colors.green,
-          ),
-        );
-        context.pop();
+      if (!mounted) return;
+      if (!ok) {
+        _showError(isEditing
+            ? 'The product could not be saved. Try again.'
+            : 'The product could not be added. Try again.');
+        return;
       }
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(isEditing ? 'Product updated' : 'Product added'),
+        ),
+      );
+      context.pop();
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Error: $e'), backgroundColor: Colors.red),
-        );
-      }
+      if (mounted) _showError('Error: $e');
     } finally {
       if (mounted) {
         setState(() {
@@ -256,18 +265,127 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
     }
   }
 
-  @override
-  Widget build(BuildContext context) {
-    // Show loading while verifying PIN
-    if (!_pinVerified) {
-      return const Scaffold(
-        body: Center(
-          child: CircularProgressIndicator(),
-        ),
-      );
+  /// "New category…": asks for a name, creates the category (the same
+  /// licence gate and PIN as the Categories page) and selects it. A name
+  /// that already exists is simply selected.
+  Future<void> _createCategory() async {
+    final previous = _selectedCategory;
+    void restore() {
+      if (mounted) {
+        setState(() {
+          _selectedCategory = previous;
+          _categoryFieldRev++;
+        });
+      }
     }
 
-    final categoriesAsync = ref.watch(categoriesProvider);
+    if (!await LicenseGate.ensure(context, FeatureKey.inventoryEdit) ||
+        !mounted) {
+      restore();
+      return;
+    }
+    final allowed = await PinProtection.requirePinIfNeeded(
+      context,
+      isRequired: () => PinService().isPinRequired(PinKeys.addCategory),
+      title: 'Add Category',
+      subtitle: 'Enter PIN to add a category',
+    );
+    if (!allowed || !mounted) {
+      restore();
+      return;
+    }
+    final name = await showDialog<String>(
+      context: context,
+      builder: (_) => const _NewCategoryDialog(),
+    );
+    if (name == null || name.isEmpty || !mounted) {
+      restore();
+      return;
+    }
+
+    // Ask the repository, not the provider: the provider may not have
+    // loaded yet, and inserting a second entity with the same name would
+    // leave a duplicate category.
+    final lower = name.toLowerCase();
+    String? chosen;
+    try {
+      final stored =
+          await ref.read(categoryRepositoryProvider).getAllCategories();
+      for (final c in stored) {
+        if (c.name.toLowerCase() == lower) {
+          chosen = c.name;
+          break;
+        }
+      }
+    } catch (_) {
+      if (!mounted) return;
+      _showError('Categories could not be read. Try again.');
+      restore();
+      return;
+    }
+    if (!mounted) return;
+    // A name only used on products is picked as it is.
+    if (chosen == null) {
+      for (final c in ref.read(categoryChoicesProvider)) {
+        if (c.toLowerCase() == lower) {
+          chosen = c;
+          break;
+        }
+      }
+    }
+    if (chosen == null) {
+      final now = DateTime.now();
+      final saved = await ref.read(categoriesListProvider.notifier).addCategory(
+            Category(
+              id: 'cat_${const Uuid().v4()}',
+              name: name,
+              icon: 'category',
+              createdAt: now,
+              updatedAt: now,
+            ),
+          );
+      if (!mounted) return;
+      if (!saved) {
+        _showError('The category could not be added. Try again.');
+        restore();
+        return;
+      }
+      chosen = name;
+    }
+    setState(() {
+      _selectedCategory = chosen;
+      _categoryFieldRev++;
+    });
+  }
+
+  void _showError(String message) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(message),
+        backgroundColor: context.appExtras.danger,
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!_loaded) {
+      return const Scaffold(
+        body: Center(child: CircularProgressIndicator()),
+      );
+    }
+    ref.watch(moneyFormatProvider);
+
+    // Categories from the Categories page (live, so one added there shows
+    // at once) plus any still only named on products, so older values stay
+    // selectable.
+    final categories = mergeCategoryNames(
+      ref.watch(categoryChoicesProvider),
+      [
+        if (_selectedCategory != null && _selectedCategory!.isNotEmpty)
+          _selectedCategory!,
+      ],
+    );
 
     return Scaffold(
       appBar: AppBar(
@@ -373,45 +491,44 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
             ],
             const SizedBox(height: 24),
             _buildSectionTitle('Category'),
-            categoriesAsync.when(
-              data: (categories) => DropdownButtonFormField<String>(
+            DropdownButtonFormField<String>(
+                key: ValueKey('category-$_categoryFieldRev'),
                 initialValue: _selectedCategory,
-                decoration: InputDecoration(
-                  labelText: 'Category',
-                  border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(8)),
-                  contentPadding:
-                      const EdgeInsets.symmetric(horizontal: 12, vertical: 16),
-                ),
-                items: categories
-                    .map((c) => DropdownMenuItem(value: c, child: Text(c)))
-                    .toList(),
-                onChanged: (v) => setState(() => _selectedCategory = v),
-              ),
-              loading: () => const LinearProgressIndicator(),
-              error: (_, __) => const Text('Error loading categories'),
+                decoration: const InputDecoration(labelText: 'Category'),
+                hint: Text(
+                    categories.isEmpty ? 'No categories yet' : 'No category'),
+                items: [
+                  if (_selectedCategory != null)
+                    const DropdownMenuItem<String>(
+                      value: null,
+                      child: Text('No category'),
+                    ),
+                  for (final c in categories)
+                    DropdownMenuItem(value: c, child: Text(c)),
+                  const DropdownMenuItem<String>(
+                    value: _newCategoryValue,
+                    child: Row(
+                      children: [
+                        Icon(Icons.add, size: 18),
+                        SizedBox(width: AppTokens.space1),
+                        Text('New category…'),
+                      ],
+                    ),
+                  ),
+                ],
+                onChanged: (v) {
+                  if (v == _newCategoryValue) {
+                    _createCategory();
+                  } else {
+                    setState(() => _selectedCategory = v);
+                  }
+                },
             ),
             const SizedBox(height: 24),
             _buildSectionTitle('Additional Details'),
             _buildTextField(
               controller: _barcodeController,
               label: 'Barcode (Optional)',
-              suffixIcon: IconButton(
-                icon: const Icon(Icons.qr_code_scanner),
-                onPressed: () async {
-                  final allowed = await PinProtection.requirePinIfNeeded(
-                    context,
-                    isRequired: () =>
-                        PinService().isPinRequiredForScanBarcode(),
-                    title: 'Scan Barcode',
-                    subtitle: 'Enter PIN to scan barcode',
-                  );
-                  if (!allowed) {
-                    return;
-                  }
-                  // TODO: Implement scanner
-                },
-              ),
             ),
             const SizedBox(height: 16),
             _buildTextField(
@@ -431,7 +548,7 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
     return DecoratedBox(
       decoration: BoxDecoration(
         color: cs.surfaceContainerLow,
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(AppTokens.radiusM),
         border: Border.all(color: cs.outlineVariant),
       ),
       child: Padding(
@@ -447,7 +564,7 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
             ),
             const SizedBox(height: 6),
             Text(
-              'Define alternate sell units. Package counts follow total stock unless you enter counts manually.',
+              'Define alternate sell units. Units not counted in packages are kept as single units.',
               style: theme.textTheme.bodySmall?.copyWith(
                 color: cs.onSurfaceVariant,
                 height: 1.4,
@@ -489,7 +606,7 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
     return DecoratedBox(
       decoration: BoxDecoration(
         color: cs.surface,
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(AppTokens.radiusS),
         border: Border.all(color: cs.outlineVariant),
       ),
       child: Padding(
@@ -521,11 +638,11 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
       color: Colors.transparent,
       child: InkWell(
         onTap: () => _showPackageEditorDialog(existing: package),
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(AppTokens.radiusS),
         child: Ink(
           decoration: BoxDecoration(
             color: index.isEven ? cs.surface : cs.surfaceContainerHighest,
-            borderRadius: BorderRadius.circular(8),
+            borderRadius: BorderRadius.circular(AppTokens.radiusS),
             border: Border.all(color: cs.outlineVariant),
           ),
           child: Padding(
@@ -597,16 +714,13 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
                   icon: Icon(Icons.delete_outline, color: cs.onSurfaceVariant),
                   tooltip: 'Remove',
                   onPressed: () {
-                    final hadManualCounts = _packages.any(
-                      (pkg) => pkg.packageCount > 0 && pkg.id != package.id,
-                    );
+                    // Removing a package size keeps the stock: its packages
+                    // become loose units.
                     setState(() {
                       _packages.removeWhere((x) => x.id == package.id);
-                      if (hadManualCounts) {
-                        _recomputeTotalFromPackages();
-                      } else {
-                        _autoDistribute();
-                      }
+                      _computedLoose +=
+                          package.packageCount * package.unitsPerPackage;
+                      _recomputeTotalFromPackages();
                     });
                   },
                 ),
@@ -632,23 +746,23 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
     );
     final spans = <InlineSpan>[
       TextSpan(
-        text: sell != null ? 'Sell \$${sell.toStringAsFixed(2)}' : 'Sell —',
+        text: sell != null ? 'Sell ${formatMoney(sell)}' : 'Sell —',
         style: baseStyle,
       ),
     ];
     if (cost != null) {
       spans.add(TextSpan(text: ' · ', style: baseStyle));
       spans.add(TextSpan(
-        text: 'Cost \$${cost.toStringAsFixed(2)}',
+        text: 'Cost ${formatMoney(cost)}',
         style: baseStyle,
       ));
     }
     if (margin != null) {
       spans.add(TextSpan(text: ' · ', style: baseStyle));
       spans.add(TextSpan(
-        text: '\$${margin.toStringAsFixed(2)}',
+        text: formatMoney(margin),
         style: baseStyle?.copyWith(
-          color: margin < 0 ? cs.error : const Color(0xFF059669),
+          color: margin < 0 ? cs.error : context.appExtras.success,
           fontWeight: FontWeight.w500,
         ),
       ));
@@ -682,7 +796,7 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
     if (total <= 0) {
       return DecoratedBox(
         decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(8),
+          borderRadius: BorderRadius.circular(AppTokens.radiusS),
           color: cs.surfaceContainerLow,
           border: Border.all(color: cs.outlineVariant),
         ),
@@ -701,7 +815,7 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
 
     return DecoratedBox(
       decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(AppTokens.radiusS),
         color: cs.surfaceContainerLow,
         border: Border.all(color: cs.outlineVariant),
       ),
@@ -753,7 +867,7 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
                 child: DecoratedBox(
                   decoration: BoxDecoration(
                     color: rowBg,
-                    borderRadius: BorderRadius.circular(6),
+                    borderRadius: BorderRadius.circular(AppTokens.radiusS),
                     border: Border.all(color: cs.outlineVariant),
                   ),
                   child: Padding(
@@ -827,18 +941,18 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
     );
     final parts = <InlineSpan>[];
     if (sell != null) {
-      parts.add(TextSpan(text: 'Sell \$${sell.toStringAsFixed(2)}', style: style));
+      parts.add(TextSpan(text: 'Sell ${formatMoney(sell)}', style: style));
     }
     if (cost != null) {
       if (parts.isNotEmpty) parts.add(TextSpan(text: ' · ', style: style));
-      parts.add(TextSpan(text: 'Cost \$${cost.toStringAsFixed(2)}', style: style));
+      parts.add(TextSpan(text: 'Cost ${formatMoney(cost)}', style: style));
     }
     if (margin != null) {
       if (parts.isNotEmpty) parts.add(TextSpan(text: ' · ', style: style));
       parts.add(TextSpan(
-        text: '\$${margin.toStringAsFixed(2)} margin',
+        text: '${formatMoney(margin)} margin',
         style: style?.copyWith(
-          color: margin < 0 ? cs.error : const Color(0xFF059669),
+          color: margin < 0 ? cs.error : context.appExtras.success,
           fontWeight: FontWeight.w500,
         ),
       ));
@@ -867,6 +981,7 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
       text: existing != null ? '${existing.packageCount}' : '0',
     );
     final isEdit = existing != null;
+    final currencyPrefix = ref.read(moneyFormatProvider).symbol;
     await showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -896,11 +1011,11 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
                 controller: packagePriceController,
                 keyboardType:
                     const TextInputType.numberWithOptions(decimal: true),
-                decoration: const InputDecoration(
+                decoration: InputDecoration(
                   labelText: 'Selling price (optional)',
                   helperText: 'Leave empty = unit price × units',
-                  prefixText: '\$ ',
-                  border: OutlineInputBorder(),
+                  prefixText: '$currencyPrefix ',
+                  border: const OutlineInputBorder(),
                 ),
               ),
               const SizedBox(height: 16),
@@ -908,11 +1023,11 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
                 controller: packageCostPriceController,
                 keyboardType:
                     const TextInputType.numberWithOptions(decimal: true),
-                decoration: const InputDecoration(
+                decoration: InputDecoration(
                   labelText: 'Cost price (optional)',
                   helperText: 'What you pay for this package',
-                  prefixText: '\$ ',
-                  border: OutlineInputBorder(),
+                  prefixText: '$currencyPrefix ',
+                  border: const OutlineInputBorder(),
                 ),
               ),
               const SizedBox(height: 16),
@@ -939,9 +1054,9 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
               final units = int.tryParse(unitsController.text.trim());
               if (name.isEmpty || units == null || units < 1) {
                 ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(
-                    content: Text('Enter a valid name and units (≥ 1)'),
-                    backgroundColor: Colors.red,
+                  SnackBar(
+                    content: const Text('Enter a valid name and units (≥ 1)'),
+                    backgroundColor: context.appExtras.danger,
                   ),
                 );
                 return;
@@ -952,9 +1067,9 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
                 pkgPrice = double.tryParse(priceRaw);
                 if (pkgPrice == null || pkgPrice <= 0) {
                   ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(
-                      content: Text('Enter a valid package price or leave empty'),
-                      backgroundColor: Colors.red,
+                    SnackBar(
+                      content: const Text('Enter a valid package price or leave empty'),
+                      backgroundColor: context.appExtras.danger,
                     ),
                   );
                   return;
@@ -966,9 +1081,9 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
                 pkgCostPrice = double.tryParse(costRaw);
                 if (pkgCostPrice == null || pkgCostPrice < 0) {
                   ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(
-                      content: Text('Enter a valid cost price or leave empty'),
-                      backgroundColor: Colors.red,
+                    SnackBar(
+                      content: const Text('Enter a valid cost price or leave empty'),
+                      backgroundColor: context.appExtras.danger,
                     ),
                   );
                   return;
@@ -979,9 +1094,9 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
               );
               if (pkgCount != null && pkgCount < 0) {
                 ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(
-                    content: Text('Package count cannot be negative'),
-                    backgroundColor: Colors.red,
+                  SnackBar(
+                    content: const Text('Package count cannot be negative'),
+                    backgroundColor: context.appExtras.danger,
                   ),
                 );
                 return;
@@ -1005,7 +1120,11 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
                 } else {
                   _packages.add(pkg);
                 }
-                if (hasManualCount) {
+                // A typed count (0 included) changes the total by the
+                // difference against the old count; loose units stay. With
+                // the count left empty the total stays and the buckets are
+                // refitted to it.
+                if (pkgCount != null) {
                   _recomputeTotalFromPackages();
                 } else {
                   _autoDistribute();
@@ -1045,11 +1164,52 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
       onChanged: onChanged,
       decoration: InputDecoration(
         labelText: label,
-        border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
-        contentPadding:
-            const EdgeInsets.symmetric(horizontal: 12, vertical: 16),
         suffixIcon: suffixIcon,
       ),
+    );
+  }
+}
+
+class _NewCategoryDialog extends StatefulWidget {
+  const _NewCategoryDialog();
+
+  @override
+  State<_NewCategoryDialog> createState() => _NewCategoryDialogState();
+}
+
+class _NewCategoryDialogState extends State<_NewCategoryDialog> {
+  final _controller = TextEditingController();
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _save() {
+    final name = _controller.text.trim();
+    if (name.isEmpty) return;
+    Navigator.of(context).pop(name);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('New category'),
+      content: TextField(
+        controller: _controller,
+        autofocus: true,
+        textCapitalization: TextCapitalization.words,
+        onSubmitted: (_) => _save(),
+        decoration: const InputDecoration(labelText: 'Name'),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(onPressed: _save, child: const Text('Add')),
+      ],
     );
   }
 }

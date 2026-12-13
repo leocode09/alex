@@ -2,16 +2,21 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'models/sync_data.dart';
+import 'providers/receipt_provider.dart';
+import 'repositories/sale_repository.dart';
 import 'providers/theme_mode_provider.dart';
 import 'routes.dart';
+import 'services/admin/admin_auth_service.dart';
 import 'services/admin/device_heartbeat_service.dart';
 import 'services/admin/install_id_service.dart';
 import 'services/admin/license_service.dart';
 import 'services/admin/usage_recorder.dart';
 import 'services/cloud/firebase_init.dart';
 import 'services/identity_label.dart';
+import 'services/sync_event_bus.dart';
+import 'services/sync_service.dart';
 import 'services/update_service.dart';
-import 'ui/design_system/glass/glass_background.dart';
 import 'ui/themes/app_theme.dart';
 import 'ui/widgets/sync_coordinator_scope.dart';
 import 'ui/widgets/time_tamper_watcher.dart';
@@ -38,6 +43,9 @@ void main() async {
   // deciding availability, and heartbeat/usage are chained below).
   unawaited(_bootstrapBackgroundServices());
 
+  // One quick local read so the first frame already has the saved theme.
+  await ThemeModeNotifier.preload();
+
   runApp(
     const ProviderScope(
       child: POSApp(),
@@ -53,12 +61,18 @@ void main() async {
 /// Sync transports are not started here: [SyncCoordinatorScope] starts
 /// and stops them from the account / license state.
 Future<void> _bootstrapBackgroundServices() async {
+  // Shop currency for money formatted outside widgets (printing).
+  unawaited(ReceiptSettings.restoreMoneyFormat());
   await IdentityLabel.initialize();
   await FirebaseInit.ensureInitialized();
+  unawaited(AdminAuthService().clearStaleSession());
 
   // Assign a stable install id and begin heartbeating / usage tracking.
   // All three are best-effort and never block UI.
   await InstallIdService.ensure();
+  // After the install id exists (the repair tells this phone's own
+  // payments apart by it).
+  unawaited(_repairRepaymentRows());
   unawaited(DeviceHeartbeatService().start());
   unawaited(UsageRecorder().start());
   unawaited(UsageRecorder().recordAppOpen());
@@ -72,6 +86,28 @@ Future<void> _bootstrapBackgroundServices() async {
   // awaiting FirebaseInit.ensureInitialized() in its reattach path.
   if (FirebaseInit.available) {
     unawaited(LicenseService().refresh());
+  }
+}
+
+/// Rebuilds receipts' paid amounts from the payment log once per start,
+/// repairing a crash or failed write between a repayment's log entry and
+/// its sale rows (on a phone without sync no import would do it). Runs in
+/// the import queue, so an import landing meanwhile is never overwritten;
+/// only rows of this phone's own payments get a new timestamp.
+Future<void> _repairRepaymentRows() async {
+  try {
+    final deviceId = await InstallIdService.ensure();
+    final raised = await SyncService.runExclusive(
+      () => SaleRepository().repairPaymentRows(deviceId: deviceId),
+    );
+    if (raised.isNotEmpty) {
+      SyncEventBus.instance.emit(
+        reason: 'payments_reconciled',
+        collections: {SyncCollections.sales},
+      );
+    }
+  } catch (e) {
+    debugPrint('Repayment repair skipped: $e');
   }
 }
 
@@ -95,17 +131,8 @@ class POSApp extends ConsumerWidget {
         routerConfig: router,
         builder: (context, child) {
           return SyncCoordinatorScope(
-            child: Stack(
-              children: [
-                const Positioned.fill(child: GlassBackground()),
-                child ?? const SizedBox.shrink(),
-                const Positioned(
-                  top: 0,
-                  left: 0,
-                  right: 0,
-                  child: UpdateBanner(),
-                ),
-              ],
+            child: UpdateBannerHost(
+              child: child ?? const SizedBox.shrink(),
             ),
           );
         },

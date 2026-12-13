@@ -8,11 +8,24 @@ final themeModeProvider =
 });
 
 class ThemeModeNotifier extends StateNotifier<ThemeMode> {
-  ThemeModeNotifier() : super(ThemeMode.light) {
-    _loadSavedThemeMode();
+  ThemeModeNotifier() : super(_preloaded ?? ThemeMode.light) {
+    if (_preloaded == null) _loadSavedThemeMode();
   }
 
   static const _themeModePrefsKey = 'theme_mode';
+
+  static ThemeMode? _preloaded;
+
+  /// Reads the saved theme before the first frame, so a dark-mode user
+  /// never sees a light flash at start.
+  static Future<void> preload() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      _preloaded = _parseThemeMode(prefs.getString(_themeModePrefsKey));
+    } catch (_) {
+      // Falls back to loading after the first frame.
+    }
+  }
 
   Future<void> _loadSavedThemeMode() async {
     try {
@@ -38,7 +51,7 @@ class ThemeModeNotifier extends StateNotifier<ThemeMode> {
     }
   }
 
-  ThemeMode _parseThemeMode(String? value) {
+  static ThemeMode _parseThemeMode(String? value) {
     switch (value) {
       case 'dark':
         return ThemeMode.dark;

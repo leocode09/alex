@@ -11,24 +11,59 @@ import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-/// OTA-style self-updates (MarkEase / DimeSchool protocol): on cold start the
-/// app silently checks a published manifest for a newer build, downloads it in
-/// the background, verifies its SHA-256 against the manifest, and surfaces an
-/// Install banner when ready. Failures at any step are swallowed — the app
-/// always keeps running the current build.
+/// OTA-style self-updates: the app checks a published manifest for a newer
+/// build, downloads it in the background, verifies its SHA-256 against the
+/// manifest, and surfaces an Install banner when ready. Failures never stop
+/// the app; it always keeps running the current build.
 ///
 /// Android only. The manifest is served by the `alex-pos` Cloudflare Worker
 /// at `/updates/manifest.json` from R2 (see cloudflare/ and
 /// scripts/publish_release.mjs).
+///
+/// State for the UI:
+/// * [ready]: a downloaded, verified build waiting for Install.
+/// * [activity]: what the service is doing right now (checking, downloading
+///   with progress). The banner shows the download only when the user asked
+///   for the check ([UpdateActivity.userInitiated]); cold-start checks stay
+///   silent.
 class UpdateService {
-  UpdateService._();
+  UpdateService._({
+    Future<Directory> Function()? updatesDir,
+    Future<String> Function()? currentVersion,
+    http.Client Function()? httpClient,
+    bool? supported,
+    bool? enabled,
+  })  : _updatesDirOverride = updatesDir,
+        _currentVersionOverride = currentVersion,
+        _httpClientFactory = httpClient ?? http.Client.new,
+        _supportedOverride = supported,
+        _enabledOverride = enabled;
+
   static final UpdateService instance = UpdateService._();
 
+  /// A service with injected I/O for tests.
+  @visibleForTesting
+  factory UpdateService.forTesting({
+    required Future<Directory> Function() updatesDir,
+    required Future<String> Function() currentVersion,
+    required http.Client Function() httpClient,
+  }) =>
+      UpdateService._(
+        updatesDir: updatesDir,
+        currentVersion: currentVersion,
+        httpClient: httpClient,
+        supported: true,
+        enabled: true,
+      );
+
   static const _stagedMetaName = 'staged.json';
-  static const _appliedMetaName = 'applied.json';
   static const _manifestUrlPrefKey = 'ota.manifest_url';
   static const _lastCheckPrefKey = 'ota.last_check_ms';
   static const _legacyManifestUrlPrefKey = 'apk_updater.manifest_url';
+
+  /// Silent cold-start checks run at most this often; a manual check always
+  /// runs.
+  static const silentCheckInterval = Duration(hours: 6);
 
   static const String defaultManifestUrl =
       'https://alex-pos.dimerw.workers.dev/updates/manifest.json';
@@ -39,15 +74,26 @@ class UpdateService {
     'https://github.com/leocode09/alex/releases/latest/download/manifest.json',
   };
 
-  static const _reapplyCooldown = Duration(hours: 24);
+  final Future<Directory> Function()? _updatesDirOverride;
+  final Future<String> Function()? _currentVersionOverride;
+  final http.Client Function() _httpClientFactory;
+  final bool? _supportedOverride;
+  final bool? _enabledOverride;
 
   final ValueNotifier<ReadyUpdate?> ready = ValueNotifier<ReadyUpdate?>(null);
 
-  bool _busy = false;
+  final ValueNotifier<UpdateActivity> activity =
+      ValueNotifier<UpdateActivity>(UpdateActivity.idle);
 
-  bool get _supported => !kIsWeb && Platform.isAndroid;
+  /// The download running now, if any. A second check joins it.
+  Future<void>? _download;
 
-  bool get _enabled => kReleaseMode;
+  @visibleForTesting
+  Future<void>? get pendingDownload => _download;
+
+  bool get _supported => _supportedOverride ?? (!kIsWeb && Platform.isAndroid);
+
+  bool get _enabled => _enabledOverride ?? kReleaseMode;
 
   Future<String?> getManifestUrl() async {
     final prefs = await SharedPreferences.getInstance();
@@ -69,12 +115,6 @@ class UpdateService {
     await prefs.setString(_manifestUrlPrefKey, url.trim());
   }
 
-  Future<DateTime?> lastCheck() async {
-    final prefs = await SharedPreferences.getInstance();
-    final ms = prefs.getInt(_lastCheckPrefKey);
-    return ms == null ? null : DateTime.fromMillisecondsSinceEpoch(ms);
-  }
-
   Future<void> _markChecked() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setInt(
@@ -83,70 +123,67 @@ class UpdateService {
     );
   }
 
-  /// Silently check the manifest and stage a newer build if one is published.
-  Future<void> start() async {
-    if (kIsWeb || !_supported || !_enabled || _busy) return;
-    await _runCheck();
+  Future<bool> _silentCheckDue() async {
+    final prefs = await SharedPreferences.getInstance();
+    final ms = prefs.getInt(_lastCheckPrefKey);
+    if (ms == null) return true;
+    final elapsed = DateTime.now()
+        .difference(DateTime.fromMillisecondsSinceEpoch(ms));
+    // A clock set backwards makes elapsed negative: check again.
+    return elapsed.isNegative || elapsed >= silentCheckInterval;
   }
 
-  /// Manual check from Settings — allowed in debug builds too.
-  ///
-  /// Always re-fetches the manifest when [force] is true, even if an older
-  /// APK is already staged, so a phone stuck on e.g. 1.0.6 can pick up 1.0.7.
-  Future<UpdateCheckResult> checkForUpdate({bool force = true}) async {
-    if (kIsWeb || !_supported) {
+  /// Cold start: bring back a build staged by an earlier session, then (at
+  /// most every [silentCheckInterval]) check the manifest and download a
+  /// newer build silently.
+  Future<void> start() async {
+    if (!_supported || !_enabled) return;
+    try {
+      await _restoreStagedBanner();
+      if (!await _silentCheckDue()) return;
+      await _check(userInitiated: false);
+    } catch (e) {
+      debugPrint('[update] silent check failed: $e');
+    }
+  }
+
+  /// Manual check from Settings (debug builds too). Fetches the manifest
+  /// and returns at once; a newer build downloads in the background with
+  /// progress in [activity], and [ready] fills when it has verified.
+  Future<UpdateCheckResult> checkForUpdate() async {
+    if (!_supported) {
       return const UpdateCheckResult(status: UpdateCheckStatus.unsupported);
     }
     final url = await getManifestUrl();
     if (url == null || url.isEmpty) {
       return const UpdateCheckResult(status: UpdateCheckStatus.notConfigured);
     }
-
+    if (_download != null) {
+      // Already downloading (e.g. the cold-start check): show its progress.
+      final current = activity.value;
+      activity.value = current.copyWith(userInitiated: true);
+      return UpdateCheckResult(
+        status: UpdateCheckStatus.downloading,
+        version: current.version,
+      );
+    }
     try {
-      if (!force && ready.value != null) {
-        await _markChecked();
-        return UpdateCheckResult(
-          status: UpdateCheckStatus.updateReady,
-          version: ready.value!.version,
-        );
-      }
-
-      if (_busy) {
-        // A cold-start check may already be downloading; surface whatever is
-        // staged so Settings isn't a hard error mid-download.
-        if (ready.value != null) {
-          return UpdateCheckResult(
-            status: UpdateCheckStatus.updateReady,
-            version: ready.value!.version,
-          );
-        }
-        return const UpdateCheckResult(
-          status: UpdateCheckStatus.error,
-          errorMessage: 'Update check already in progress',
-        );
-      }
-
-      await _runCheck(force: force);
-      await _markChecked();
-
-      final staged = ready.value;
-      if (staged != null) {
-        return UpdateCheckResult(
-          status: UpdateCheckStatus.updateReady,
-          version: staged.version,
-        );
-      }
-
-      return const UpdateCheckResult(status: UpdateCheckStatus.upToDate);
+      await _restoreStagedBanner();
+      return await _check(userInitiated: true);
     } on TimeoutException {
       return const UpdateCheckResult(
         status: UpdateCheckStatus.error,
-        errorMessage: 'Timed out while fetching update manifest',
+        errorMessage: 'The update server did not answer in time.',
       );
-    } on SocketException catch (e) {
-      return UpdateCheckResult(
+    } on SocketException {
+      return const UpdateCheckResult(
         status: UpdateCheckStatus.error,
-        errorMessage: 'Network error: ${e.message}',
+        errorMessage: 'No connection to the update server.',
+      );
+    } on FormatException {
+      return const UpdateCheckResult(
+        status: UpdateCheckStatus.error,
+        errorMessage: 'The update server returned an invalid manifest.',
       );
     } on Object catch (e) {
       return UpdateCheckResult(
@@ -156,41 +193,144 @@ class UpdateService {
     }
   }
 
-  Future<void> _runCheck({bool force = false}) async {
-    if (!_supported || _busy) return;
-    if (!force && !_enabled) return;
-
-    _busy = true;
+  /// Fetches the manifest and decides; starts the download unawaited.
+  Future<UpdateCheckResult> _check({required bool userInitiated}) async {
+    activity.value = UpdateActivity(
+      phase: UpdatePhase.checking,
+      userInitiated: userInitiated,
+    );
     try {
-      await _restoreStagedBanner();
-      await _checkAndStage();
-    } catch (e) {
-      debugPrint('[update] check failed: $e');
-      if (force) rethrow;
-    } finally {
-      _busy = false;
+      final current = await _currentVersion();
+      final manifest = await _fetchManifest(current);
+      await _markChecked();
+      final dir = await _updatesDir();
+
+      if (compareVersions(manifest.version, current) <= 0) {
+        await _deleteStagedFiles(dir);
+        ready.value = null;
+        activity.value = UpdateActivity.idle;
+        return const UpdateCheckResult(status: UpdateCheckStatus.upToDate);
+      }
+
+      final staged = ready.value;
+      if (staged != null &&
+          compareVersions(staged.version, manifest.version) >= 0) {
+        activity.value = UpdateActivity.idle;
+        return UpdateCheckResult(
+          status: UpdateCheckStatus.updateReady,
+          version: staged.version,
+        );
+      }
+
+      // Keep showing an older staged build's banner until the newer
+      // download verifies: never wipe the old file first.
+      activity.value = UpdateActivity(
+        phase: UpdatePhase.downloading,
+        userInitiated: userInitiated,
+        version: manifest.version,
+      );
+      final download = _stage(manifest, dir);
+      _download = download;
+      unawaited(download.whenComplete(() {
+        _download = null;
+        if (activity.value.phase == UpdatePhase.downloading) {
+          activity.value = UpdateActivity.idle;
+        }
+      }));
+      return UpdateCheckResult(
+        status: UpdateCheckStatus.downloading,
+        version: manifest.version,
+      );
+    } catch (_) {
+      activity.value = UpdateActivity.idle;
+      rethrow;
     }
   }
 
-  Future<void> applyNow() async {
-    final update = ready.value;
-    if (update == null) return;
+  /// Downloads (unless already on disk), verifies and stages [manifest].
+  /// Never throws: a failure shows in [activity] for a manual check.
+  Future<void> _stage(UpdateManifest manifest, Directory dir) async {
+    final asset = manifest.asset;
+    final target = File('${dir.path}/ALEX-${asset.key}.apk');
     try {
-      final granted = await _ensureInstallPermission();
-      if (!granted) {
-        debugPrint('[update] install permission not granted');
-        return;
+      final alreadyStaged =
+          target.existsSync() && await _verified(target, asset.hash);
+      if (!alreadyStaged) {
+        final part = File('${target.path}.part');
+        if (part.existsSync()) await part.delete();
+        debugPrint('[update] downloading ${manifest.version}');
+        await _downloadTo(asset.url, part, manifest.version);
+        if (await _hashFile(part.path) != asset.hash) {
+          await part.delete();
+          throw const FormatException('Downloaded update failed verification');
+        }
+        // Swap only after the hash is OK, keeping the verified .part while
+        // older staged APKs are cleared.
+        await _deleteStagedFiles(dir, keep: part);
+        await part.rename(target.path);
       }
-      await OpenFilex.open(
+      final stat = target.statSync();
+      await File('${dir.path}/$_stagedMetaName').writeAsString(
+        jsonEncode({
+          'id': manifest.id,
+          'version': manifest.version,
+          'file': target.uri.pathSegments.last,
+          'sha256': asset.hash,
+          'size': stat.size,
+          'modifiedMs': stat.modified.millisecondsSinceEpoch,
+        }),
+      );
+      _remember(target, asset.hash);
+      ready.value =
+          ReadyUpdate(version: manifest.version, filePath: target.path);
+      activity.value = UpdateActivity.idle;
+      debugPrint('[update] ${manifest.version} staged');
+    } catch (e) {
+      debugPrint('[update] download failed: $e');
+      final wasManual = activity.value.userInitiated;
+      activity.value = wasManual
+          ? UpdateActivity(
+              phase: UpdatePhase.failed,
+              userInitiated: true,
+              version: manifest.version,
+              message: e is FormatException
+                  ? 'The downloaded update was damaged. Try again.'
+                  : 'The download stopped. Check the connection and try again.',
+            )
+          : UpdateActivity.idle;
+    }
+  }
+
+  /// Clears a failed-download message.
+  void dismissActivity() {
+    if (activity.value.phase == UpdatePhase.failed) {
+      activity.value = UpdateActivity.idle;
+    }
+  }
+
+  /// Opens the Android installer for the staged build.
+  Future<ApplyResult> applyNow() async {
+    final update = ready.value;
+    if (update == null) return ApplyResult.nothingStaged;
+    try {
+      if (!await _ensureInstallPermission()) {
+        return ApplyResult.permissionNeeded;
+      }
+      final result = await OpenFilex.open(
         update.filePath,
         type: 'application/vnd.android.package-archive',
       );
+      return result.type == ResultType.done
+          ? ApplyResult.opened
+          : ApplyResult.failed;
     } catch (e) {
       debugPrint('[update] apply failed: $e');
+      return ApplyResult.failed;
     }
   }
 
   Future<void> _restoreStagedBanner() async {
+    if (ready.value != null) return;
     try {
       final dir = await _updatesDir();
       final metaFile = File('${dir.path}/$_stagedMetaName');
@@ -203,8 +343,21 @@ class UpdateService {
       if (version is! String || fileName is! String || hash is! String) return;
       final file = File('${dir.path}/$fileName');
       if (!file.existsSync()) return;
-      if (compareVersions(version, await _currentVersion()) <= 0) return;
-      if (await _sha256Base64Url(file.path) != hash) return;
+      if (compareVersions(version, await _currentVersion()) <= 0) {
+        await _deleteStagedFiles(dir);
+        return;
+      }
+      // The file was hashed when it was staged; trust it while its size
+      // and modification time are unchanged, so a ~70 MB APK is not read
+      // again on every launch.
+      final stat = file.statSync();
+      final unchanged = meta['size'] == stat.size &&
+          meta['modifiedMs'] == stat.modified.millisecondsSinceEpoch;
+      if (unchanged) {
+        _remember(file, hash);
+      } else if (!await _verified(file, hash)) {
+        return;
+      }
       ready.value = ReadyUpdate(version: version, filePath: file.path);
       debugPrint('[update] restored staged $version from a previous session');
     } catch (e) {
@@ -212,96 +365,60 @@ class UpdateService {
     }
   }
 
-  Future<void> _checkAndStage() async {
-    final current = await _currentVersion();
-    final manifest = await _fetchManifest(current);
-    if (manifest == null) return;
+  // In-memory record of the last file whose hash was verified.
+  String? _verifiedKey;
 
-    final dir = await _updatesDir();
-    if (compareVersions(manifest.version, current) <= 0) {
-      await _deleteStagedFiles(dir, alsoApplied: true);
-      ready.value = null;
-      return;
-    }
-
-    if (await _recentlyApplied(dir, manifest.version)) {
-      debugPrint(
-        '[update] ${manifest.version} was already applied but the app still '
-        'reports $current — skipping until cooldown expires',
-      );
-      return;
-    }
-
-    final asset = manifest.asset;
-    final target = File('${dir.path}/ALEX-${asset.key}.apk');
-
-    // If a newer release is published while an older APK is still staged,
-    // keep showing the older Install banner until the newer download verifies.
-    // Never wipe the old file before the new one is ready — a failed ~70 MB
-    // download used to leave phones stuck with a dead banner path.
-    final staged = ready.value;
-    if (staged != null &&
-        compareVersions(manifest.version, staged.version) > 0) {
-      debugPrint(
-        '[update] newer ${manifest.version} available; keeping staged '
-        '${staged.version} until download finishes',
-      );
-    }
-
-    final alreadyStaged = target.existsSync() &&
-        await _sha256Base64Url(target.path) == asset.hash;
-    if (!alreadyStaged) {
-      final part = File('${target.path}.part');
-      if (part.existsSync()) {
-        await part.delete();
-      }
-      debugPrint('[update] downloading ${manifest.version} from ${asset.url}');
-      await _download(asset.url, part.path);
-      if (await _sha256Base64Url(part.path) != asset.hash) {
-        debugPrint('[update] download failed hash check — discarding');
-        await part.delete();
-        return;
-      }
-      // Swap only after hash OK. Keep the verified .part (and applied.json)
-      // while clearing older staged APKs — wiping .part here would lose the
-      // download we just finished.
-      await _deleteStagedFiles(dir, keepPaths: {part.path});
-      await part.rename(target.path);
-    }
-
-    await File('${dir.path}/$_stagedMetaName').writeAsString(
-      jsonEncode({
-        'id': manifest.id,
-        'version': manifest.version,
-        'file': target.path.split(Platform.pathSeparator).last,
-        'sha256': asset.hash,
-      }),
-    );
-    ready.value = ReadyUpdate(version: manifest.version, filePath: target.path);
-    debugPrint('[update] ${manifest.version} staged');
+  String _keyFor(File file, String hash) {
+    final stat = file.statSync();
+    return '${file.path}|${stat.size}|'
+        '${stat.modified.millisecondsSinceEpoch}|$hash';
   }
 
-  Future<void> _download(String url, String path) async {
-    final client = http.Client();
+  void _remember(File file, String hash) => _verifiedKey = _keyFor(file, hash);
+
+  Future<bool> _verified(File file, String hash) async {
+    if (_verifiedKey == _keyFor(file, hash)) return true;
+    final ok = await _hashFile(file.path) == hash;
+    if (ok) _remember(file, hash);
+    return ok;
+  }
+
+  Future<void> _downloadTo(String url, File part, String version) async {
+    final client = _httpClientFactory();
     try {
       final request = http.Request('GET', Uri.parse(url));
       request.headers['user-agent'] = 'ALEX-Updater';
-      // Full APK is ~70 MB; 60s was too short on many mobile networks and left
-      // phones stuck on an older staged build forever.
-      final response = await client
-          .send(request)
-          .timeout(const Duration(minutes: 10));
+      // The APK is ~70 MB; allow slow mobile networks.
+      final response =
+          await client.send(request).timeout(const Duration(minutes: 2));
       if (response.statusCode != 200) {
         throw HttpException(
           'Failed to download APK: HTTP ${response.statusCode}',
           uri: Uri.parse(url),
         );
       }
-      final sink = File(path).openWrite();
+      final total = response.contentLength;
+      var received = 0;
+      var lastReported = -1;
+      final sink = part.openWrite();
       try {
-        // Bound the whole body transfer, not just the response headers.
-        await response.stream.pipe(sink).timeout(const Duration(minutes: 10));
-        await sink.flush();
+        await response.stream
+            .map((chunk) {
+              received += chunk.length;
+              if (total != null && total > 0) {
+                final percent = received * 100 ~/ total;
+                if (percent != lastReported) {
+                  lastReported = percent;
+                  activity.value = activity.value.copyWith(
+                    progress: received / total,
+                  );
+                }
+              }
+              return chunk;
+            })
+            // A stalled transfer fails instead of hanging for ever.
+            .timeout(const Duration(minutes: 1))
+            .pipe(sink);
       } finally {
         await sink.close();
       }
@@ -310,31 +427,40 @@ class UpdateService {
     }
   }
 
-  Future<UpdateManifest?> _fetchManifest(String currentVersion) async {
+  Future<UpdateManifest> _fetchManifest(String currentVersion) async {
     final url = await getManifestUrl();
-    if (url == null || url.isEmpty) return null;
-
-    final response = await http
-        .get(
-          Uri.parse(url),
-          headers: {
-            'user-agent': 'ALEX-Updater',
-            'alex-platform': 'android',
-            'alex-current-version': currentVersion,
-          },
-        )
-        .timeout(const Duration(seconds: 20));
-
-    if (response.statusCode != 200) {
-      throw HttpException(
-        'Failed to fetch manifest: HTTP ${response.statusCode}',
-        uri: Uri.parse(url),
-      );
+    if (url == null || url.isEmpty) {
+      throw StateError('No update server configured');
     }
-    return UpdateManifest.parse(response.body, platform: 'android');
+    final client = _httpClientFactory();
+    try {
+      final response = await client.get(
+        Uri.parse(url),
+        headers: {
+          'user-agent': 'ALEX-Updater',
+          'alex-platform': 'android',
+          'alex-current-version': currentVersion,
+        },
+      ).timeout(const Duration(seconds: 20));
+      if (response.statusCode != 200) {
+        throw HttpException(
+          'Failed to fetch manifest: HTTP ${response.statusCode}',
+          uri: Uri.parse(url),
+        );
+      }
+      final manifest = UpdateManifest.parse(response.body, platform: 'android');
+      if (manifest == null) {
+        throw const FormatException('Update manifest is invalid');
+      }
+      return manifest;
+    } finally {
+      client.close();
+    }
   }
 
   Future<String> _currentVersion() async {
+    final override = _currentVersionOverride;
+    if (override != null) return override();
     final info = await PackageInfo.fromPlatform();
     var v = info.version;
     if (!v.contains('+') && info.buildNumber.isNotEmpty) {
@@ -344,45 +470,28 @@ class UpdateService {
   }
 
   Future<Directory> _updatesDir() async {
+    final override = _updatesDirOverride;
+    if (override != null) return override();
     final support = await getApplicationSupportDirectory();
     return Directory('${support.path}/updates').create(recursive: true);
-  }
-
-  Future<bool> _recentlyApplied(Directory dir, String version) async {
-    try {
-      final f = File('${dir.path}/$_appliedMetaName');
-      if (!f.existsSync()) return false;
-      final meta = jsonDecode(await f.readAsString());
-      if (meta is! Map<String, dynamic> || meta['version'] != version) {
-        return false;
-      }
-      final at = DateTime.tryParse(meta['at'] as String? ?? '');
-      return at != null && DateTime.now().difference(at) < _reapplyCooldown;
-    } catch (_) {
-      return false;
-    }
   }
 
   Future<bool> _ensureInstallPermission() async {
     if (!Platform.isAndroid) return true;
     final status = await Permission.requestInstallPackages.status;
     if (status.isGranted) return true;
+    // Opens the system "Install unknown apps" screen for ALEX.
     final result = await Permission.requestInstallPackages.request();
     return result.isGranted;
   }
 
-  Future<void> _deleteStagedFiles(
-    Directory dir, {
-    bool alsoApplied = false,
-    Set<String> keepPaths = const {},
-  }) async {
+  Future<void> _deleteStagedFiles(Directory dir, {File? keep}) async {
+    final keepName = keep?.uri.pathSegments.last;
     try {
       await for (final entity in dir.list()) {
         if (entity is! File) continue;
-        if (keepPaths.contains(entity.path)) continue;
-        if (!alsoApplied && entity.path.endsWith(_appliedMetaName)) {
-          continue;
-        }
+        // Compare names: listed paths may use another separator.
+        if (entity.uri.pathSegments.last == keepName) continue;
         await entity.delete();
       }
     } catch (e) {
@@ -390,8 +499,8 @@ class UpdateService {
     }
   }
 
-  static Future<String> _sha256Base64Url(String path) =>
-      compute(_hashFileSha256, path);
+  static Future<String> _hashFile(String path) =>
+      compute(hashFileSha256, path);
 
   @visibleForTesting
   static int compareVersions(String a, String b) {
@@ -422,7 +531,9 @@ class UpdateService {
   }
 }
 
-Future<String> _hashFileSha256(String path) async {
+/// SHA-256 of a file as unpadded base64url (the manifest's format).
+@visibleForTesting
+Future<String> hashFileSha256(String path) async {
   final digest = await sha256.bind(File(path).openRead()).first;
   return base64Url.encode(digest.bytes).replaceAll('=', '');
 }
@@ -434,10 +545,48 @@ class ReadyUpdate {
   final String filePath;
 }
 
+enum UpdatePhase { idle, checking, downloading, failed }
+
+/// What [UpdateService] is doing, for progress UI.
+@immutable
+class UpdateActivity {
+  const UpdateActivity({
+    required this.phase,
+    this.userInitiated = false,
+    this.version,
+    this.progress,
+    this.message,
+  });
+
+  static const idle = UpdateActivity(phase: UpdatePhase.idle);
+
+  final UpdatePhase phase;
+
+  /// True when the user asked for this check, so progress is shown.
+  final bool userInitiated;
+  final String? version;
+
+  /// 0..1 while downloading, null when the size is unknown.
+  final double? progress;
+  final String? message;
+
+  UpdateActivity copyWith({bool? userInitiated, double? progress}) =>
+      UpdateActivity(
+        phase: phase,
+        userInitiated: userInitiated ?? this.userInitiated,
+        version: version,
+        progress: progress ?? this.progress,
+        message: message,
+      );
+}
+
+enum ApplyResult { opened, permissionNeeded, failed, nothingStaged }
+
 enum UpdateCheckStatus {
   unsupported,
   notConfigured,
   upToDate,
+  downloading,
   updateReady,
   error,
 }

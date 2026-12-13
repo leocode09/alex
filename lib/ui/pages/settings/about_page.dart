@@ -35,7 +35,7 @@ class _AboutPageState extends State<AboutPage> {
 
     return _AboutInfo(
       appName: packageInfo?.appName ?? AppShareConfig.appName,
-      version: packageInfo?.version ?? '1.0.1',
+      version: packageInfo?.version ?? '—',
       buildNumber: packageInfo?.buildNumber ?? '',
       packageName: packageInfo?.packageName ?? '',
     );
@@ -61,7 +61,7 @@ class _AboutPageState extends State<AboutPage> {
           final info = snapshot.data ??
               _AboutInfo(
                 appName: AppShareConfig.appName,
-                version: '1.0.1',
+                version: '—',
                 buildNumber: '',
                 packageName: '',
               );
@@ -269,16 +269,17 @@ class _AboutPageState extends State<AboutPage> {
                   ),
                   const SizedBox(height: AppTokens.space2),
                   Text(
-                    'ALEX stores your business data locally on this device. '
-                    'Nothing leaves the device unless you explicitly enable '
-                    'Cloud Sync or LAN sync in Settings. '
-                    'When cloud sync is enabled, data is partitioned by your '
-                    'shop code and transmitted over an encrypted connection '
-                    'to Firestore.\n\n'
-                    'Admin tooling (device registration, heartbeat, usage '
-                    'stats) is used only to enforce licensing and report '
-                    'app health. Sales and customer records are never used '
-                    'for advertising.\n\n'
+                    'ALEX keeps your shop data on this phone. Once the '
+                    'owner\'s business is approved, its products, sales, '
+                    'customers and settings also sync automatically to the '
+                    'cloud (Google Firestore) over an encrypted connection, '
+                    'kept separately for each shop, and to the shop\'s '
+                    'other phones on the same Wi-Fi (LAN sync, encrypted '
+                    'with the shop key).\n\n'
+                    'For licensing, ALEX also sends this phone\'s app '
+                    'version, last-seen time and daily usage counts (such '
+                    'as the number of sales). Sales and customer records '
+                    'are never used for advertising.\n\n'
                     'By using ALEX you agree to use it in compliance with '
                     'local tax, privacy and consumer-protection laws.',
                     style: theme.textTheme.bodyMedium?.copyWith(

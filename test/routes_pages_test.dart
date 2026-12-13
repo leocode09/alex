@@ -1,5 +1,5 @@
 import 'package:alex/providers/time_tamper_provider.dart';
-import 'package:alex/ui/pages/auth/clock_check_page.dart';
+import 'package:alex/ui/pages/security/time_lock_page.dart';
 import 'package:alex/ui/pages/auth/splash_page.dart';
 import 'package:alex/ui/themes/app_theme.dart';
 import 'package:flutter/material.dart';
@@ -29,7 +29,7 @@ void main() {
   testWidgets('clock check page explains the lock without a PIN',
       (tester) async {
     await tester.pumpWidget(host(
-      const ClockCheckPage(),
+      const TimeLockPage(),
       overrides: [
         timeTamperProvider.overrideWith(
           (ref) => TimeTamperStatus(

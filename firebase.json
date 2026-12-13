@@ -10,7 +10,12 @@
     "redirects": [
       {
         "source": "/download/alex-pos.apk",
-        "destination": "https://github.com/leocode09/alex/releases/latest/download/alex-pos.apk",
+        "destination": "https://alex-pos.dimerw.workers.dev/download/alex-pos.apk",
+        "type": 302
+      },
+      {
+        "source": "/download{,/}",
+        "destination": "https://alex-pos.dimerw.workers.dev/download/",
         "type": 302
       }
     ],

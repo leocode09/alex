@@ -36,6 +36,10 @@ class FirestorePaths {
   static const String inventoryMovementsSubcollection = 'inventoryMovements';
   static const String customerCreditEntriesSubcollection =
       'customerCreditEntries';
+
+  /// Repayment log (append-only). Covered by the generic synced-data rule
+  /// under `/shops/{shopId}`; older versions never listen to it.
+  static const String customerPaymentsSubcollection = 'customerPayments';
   static const String settingsSubcollection = 'settings';
 
   /// Member-only docs under /shops/{shopId}/private (e.g. `lan` holds the
@@ -48,16 +52,18 @@ class FirestorePaths {
   /// owners' details are never exposed through a directory.
   static const String shopCodesCollection = 'shopCodes';
 
-  /// Collections that can receive live snapshot listeners for two-way sync.
+  /// Collections that receive live snapshot listeners for two-way sync.
+  /// [employeesSubcollection] and [storesSubcollection] are left out: no
+  /// page uses them any more, so this version neither listens to nor
+  /// uploads them (older versions still may; the paths stay valid).
   static const List<String> syncedEntityCollections = <String>[
     productsSubcollection,
     categoriesSubcollection,
     customersSubcollection,
-    employeesSubcollection,
     expensesSubcollection,
     salesSubcollection,
-    storesSubcollection,
     inventoryMovementsSubcollection,
     customerCreditEntriesSubcollection,
+    customerPaymentsSubcollection,
   ];
 }

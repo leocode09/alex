@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
-import '../../../helpers/identity_labels.dart';
+import '../../../helpers/display_format.dart';
 import '../../../providers/account_provider.dart';
 import '../../design_system/app_theme_extensions.dart';
 import '../../design_system/app_tokens.dart';
@@ -31,7 +31,7 @@ class OnboardingPage extends ConsumerWidget {
     final who = [
       if ((account.displayName ?? '').isNotEmpty) account.displayName!,
       if ((account.phone ?? '').isNotEmpty)
-        IdentityLabels.formatPhoneForDisplay(account.phone),
+        DisplayFormat.phone(account.phone),
     ].join(' · ');
     final notice = account.rejectionReason?.trim();
 

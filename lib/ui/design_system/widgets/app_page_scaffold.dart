@@ -1,11 +1,10 @@
-import 'dart:ui' as ui;
-
 import 'package:flutter/material.dart';
 import '../app_motion.dart';
 import '../app_tokens.dart';
-import '../glass/glass_background.dart';
 
-class AppPageScaffold extends StatefulWidget {
+/// Standard page frame: an opaque [Scaffold] (theme background) with an
+/// optional title app bar and padded, optionally scrollable content.
+class AppPageScaffold extends StatelessWidget {
   final String? title;
   final Widget child;
   final List<Widget>? actions;
@@ -18,6 +17,8 @@ class AppPageScaffold extends StatefulWidget {
   final bool centerTitle;
   final bool includeSafeArea;
   final EdgeInsetsGeometry padding;
+
+  /// Overrides the theme's scaffold background.
   final Color? backgroundColor;
 
   const AppPageScaffold({
@@ -38,79 +39,45 @@ class AppPageScaffold extends StatefulWidget {
   });
 
   @override
-  State<AppPageScaffold> createState() => _AppPageScaffoldState();
-}
-
-class _AppPageScaffoldState extends State<AppPageScaffold> {
-  // Stable across rebuilds so the shared backdrop layer used by every glass
-  // panel on this page (via BackdropFilter.grouped) is not re-created.
-  final BackdropKey _backdropKey = BackdropKey();
-
-  @override
   Widget build(BuildContext context) {
     Widget content = Padding(
-      padding: widget.padding,
+      padding: padding,
       child: AnimatedSwitcher(
         duration: AppMotion.stateSwitch,
         switchInCurve: AppMotion.stateCurve,
         switchOutCurve: AppMotion.stateCurve,
-        child: widget.child,
+        child: child,
       ),
     );
 
-    if (widget.scrollable) {
+    if (scrollable) {
       content = SingleChildScrollView(child: content);
     }
 
-    if (widget.includeSafeArea) {
-      content = SafeArea(
-        top: false,
-        child: content,
-      );
+    if (includeSafeArea) {
+      content = SafeArea(top: false, child: content);
     }
 
-    return Stack(
-      children: [
-        const Positioned.fill(child: GlassBackground()),
-        Scaffold(
-          backgroundColor: widget.backgroundColor ?? Colors.transparent,
-          appBar: widget.appBar ?? _buildAppBar(),
-          drawer: widget.drawer,
-          floatingActionButton: widget.floatingActionButton,
-          bottomNavigationBar: widget.bottomNavigationBar,
-          body: BackdropGroup(
-            backdropKey: _backdropKey,
-            child: content,
-          ),
-        ),
-      ],
+    return Scaffold(
+      backgroundColor: backgroundColor,
+      appBar: appBar ?? _buildAppBar(),
+      drawer: drawer,
+      floatingActionButton: floatingActionButton,
+      bottomNavigationBar: bottomNavigationBar,
+      body: content,
     );
   }
 
   PreferredSizeWidget? _buildAppBar() {
-    if (widget.title == null) {
+    final title = this.title;
+    if (title == null) {
       return null;
     }
     return AppBar(
-      centerTitle: widget.centerTitle,
-      flexibleSpace: ClipRect(
-        child: BackdropFilter(
-          filter: ui.ImageFilter.blur(
-            sigmaX: AppTokens.blurBar,
-            sigmaY: AppTokens.blurBar,
-          ),
-          child: const SizedBox.expand(),
-        ),
-      ),
-      title: Text(
-        widget.title!,
-        style: const TextStyle(
-          fontWeight: FontWeight.w700,
-          letterSpacing: -0.2,
-        ),
-      ),
-      actions: widget.actions,
-      bottom: widget.bottom,
+      centerTitle: centerTitle,
+      title: Text(title),
+      actions: actions,
+      bottom: bottom,
     );
   }
 }

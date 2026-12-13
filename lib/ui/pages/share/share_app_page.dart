@@ -62,7 +62,7 @@ class ShareAppPage extends StatelessWidget {
                   url,
                   textAlign: TextAlign.center,
                   style: theme.textTheme.bodyMedium?.copyWith(
-                    fontFamily: 'IBMPlexMono',
+                    fontFamily: AppTokens.fontMono,
                     fontWeight: FontWeight.w600,
                   ),
                 ),
@@ -77,9 +77,6 @@ class ShareAppPage extends StatelessWidget {
                   onPressed: () => _copyLink(context, url),
                   icon: const Icon(Icons.copy_rounded, size: 18),
                   label: const Text('Copy link'),
-                  style: OutlinedButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(vertical: 14),
-                  ),
                 ),
               ),
               const SizedBox(width: AppTokens.space2),
@@ -88,9 +85,6 @@ class ShareAppPage extends StatelessWidget {
                   onPressed: () => _shareLink(context),
                   icon: const Icon(Icons.ios_share_rounded, size: 18),
                   label: const Text('Share'),
-                  style: FilledButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(vertical: 14),
-                  ),
                 ),
               ),
             ],
@@ -119,7 +113,7 @@ class ShareAppPage extends StatelessWidget {
   }
 
   Future<void> _copyLink(BuildContext context, String url) async {
-    await Clipboard.setData(const ClipboardData(text: AppShareConfig.downloadUrl));
+    await Clipboard.setData(ClipboardData(text: url));
     if (!context.mounted) {
       return;
     }

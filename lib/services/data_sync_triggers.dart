@@ -7,11 +7,12 @@ import 'lan_sync_service.dart';
 ///
 /// Both transports only mark themselves dirty and debounce a push; neither
 /// starts or does network work inline (starting/stopping is the
-/// `SyncCoordinator`'s job), so awaiting [trigger] never blocks a mutation.
+/// `SyncCoordinator`'s job). [trigger] is synchronous and fire-and-forget:
+/// it returns nothing to await, so it can never hold up a mutation.
 class DataSyncTriggers {
   const DataSyncTriggers._();
 
-  static Future<void> trigger({required String reason}) async {
+  static void trigger({required String reason}) {
     final normalizedReason = reason.trim().isEmpty ? 'update' : reason.trim();
     _safeTrigger(
       'lan',

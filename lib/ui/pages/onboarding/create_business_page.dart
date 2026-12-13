@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
-import '../../../helpers/identity_labels.dart';
+import '../../../helpers/display_format.dart';
 import '../../../providers/account_provider.dart';
 import '../../design_system/app_theme_extensions.dart';
 import '../../design_system/app_tokens.dart';
@@ -72,7 +72,7 @@ class _CreateBusinessPageState extends ConsumerState<CreateBusinessPage> {
   Widget build(BuildContext context) {
     final extras = context.appExtras;
     final theme = Theme.of(context);
-    final phone = IdentityLabels.formatPhoneForDisplay(
+    final phone = DisplayFormat.phone(
       ref.watch(currentAccountStateProvider).phone,
     );
 

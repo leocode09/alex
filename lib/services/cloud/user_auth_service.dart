@@ -94,21 +94,6 @@ class UserAuthService {
     return digits;
   }
 
-  /// "+263 784 712 870" for a phone key, to show which account a number
-  /// maps to before signing in.
-  static String displayPhoneKey(String phoneKey, {String? countryCode}) {
-    if (phoneKey.isEmpty) return '';
-    final code = countryCode != null && phoneKey.startsWith(countryCode)
-        ? countryCode
-        : null;
-    final rest = code == null ? phoneKey : phoneKey.substring(code.length);
-    final groups = <String>[];
-    for (var i = 0; i < rest.length; i += 3) {
-      groups.add(rest.substring(i, i + 3 > rest.length ? rest.length : i + 3));
-    }
-    return code == null ? '+${groups.join(' ')}' : '+$code ${groups.join(' ')}';
-  }
-
   /// Other keys a failed login retries, in order: the key older versions
   /// gave this number (local numbers were always read as Rwandan, so
   /// accounts made that way keep working whatever country is picked), then

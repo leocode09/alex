@@ -154,13 +154,6 @@ class ShopPinService {
     return ShopPinFetchResult.missing(fromCache: fromCache);
   }
 
-  /// Compatibility helper: the owner's PIN when the server (or cache)
-  /// has one, otherwise null. Prefer [fetch] to tell errors apart.
-  Future<ShopPinConfig?> loadForStaff(String shopId) async {
-    final result = await fetch(shopId);
-    return result.config;
-  }
-
   /// The last known config for [shopId] from the local cache only —
   /// never touches the network. Null when nothing was ever cached.
   Future<ShopPinConfig?> loadCachedForStaff(String shopId) async {

@@ -1,51 +1,15 @@
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'firebase_init.dart';
 
-/// Outcome of [ShopService.ensureAuthDetailed]. Exposes the Firebase error
-/// code so the UI can say something actionable.
-class AuthResult {
-  final String? uid;
-  final String? errorCode;
-  final String? errorMessage;
-
-  const AuthResult.ok(String this.uid)
-      : errorCode = null,
-        errorMessage = null;
-
-  const AuthResult.fail({
-    required String code,
-    required String message,
-  })  : uid = null,
-        errorCode = code,
-        errorMessage = message;
-
-  bool get success => uid != null;
-
-  /// Human-readable, actionable description for the UI/logs.
-  String describe() {
-    switch (errorCode) {
-      case 'not-signed-in':
-        return 'You are not logged in. Log in with your phone number.';
-      case 'firebase-not-initialized':
-        return 'Cloud is not configured on this device.';
-      case null:
-        return errorMessage ?? 'Unknown error';
-      default:
-        return '[$errorCode] ${errorMessage ?? 'Unknown error'}';
-    }
-  }
-}
-
 /// Local cache of the shop this device's signed-in user belongs to.
 ///
 /// `AccountService` is the only writer: it persists the shop of every
-/// resolved account state and clears it on logout / start over / removal.
-/// Sync, license and retention services read [cachedShopId] after
-/// [loadCache]. The cache records the owning uid and is ignored when a
-/// different user is signed in.
+/// resolved account state and clears it on logout / start over / removal,
+/// and reads it back ([loadCache]) to restore the last known shop at boot.
+/// The cache records the owning uid and is ignored when a different user is
+/// signed in.
 class ShopService {
   ShopService._internal();
 
@@ -117,37 +81,6 @@ class ShopService {
     await prefs.remove(shopNamePrefsKey);
     await prefs.remove(shopCodePrefsKey);
     await prefs.remove(shopUidPrefsKey);
-  }
-
-  /// Old name of [clearCache].
-  Future<void> leaveShop() => clearCache();
-
-  /// The signed-in user's uid, or null (no network).
-  Future<String?> ensureAuth() async => (await ensureAuthDetailed()).uid;
-
-  /// Returns the signed-in user's uid, or a `not-signed-in` failure so
-  /// callers (sync, heartbeat, usage) no-op until the user logs in.
-  /// Never signs in by itself and never touches the network.
-  Future<AuthResult> ensureAuthDetailed() async {
-    if (!FirebaseInit.available) {
-      return const AuthResult.fail(
-        code: 'firebase-not-initialized',
-        message: 'Firebase is not initialized on this build.',
-      );
-    }
-    try {
-      final uid = FirebaseAuth.instance.currentUser?.uid;
-      if (uid == null) {
-        return const AuthResult.fail(
-          code: 'not-signed-in',
-          message: 'No user is signed in.',
-        );
-      }
-      return AuthResult.ok(uid);
-    } catch (e) {
-      if (kDebugMode) debugPrint('ShopService.ensureAuth error: $e');
-      return AuthResult.fail(code: 'unknown', message: e.toString());
-    }
   }
 
   void _setMemory(String? id, String? name, String? code) {

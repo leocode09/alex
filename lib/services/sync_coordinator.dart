@@ -136,7 +136,7 @@ class SyncCoordinator {
     unawaited(_schedule());
   }
 
-  /// [force] re-evaluates an unchanged policy (a licence expiry passing
+  /// [force] re-evaluates an unchanged policy (a license expiry passing
   /// changes the decision without changing the policy value).
   void updatePolicy(LicensePolicy policy, {bool force = false}) {
     if (!force && policy == _policy) return;
@@ -154,7 +154,7 @@ class SyncCoordinator {
       unawaited(_schedule(resumed: true));
     }
     unawaited(LanSyncService().onNetworkResume());
-    unawaited(DataSyncTriggers.trigger(reason: 'resume'));
+    DataSyncTriggers.trigger(reason: 'resume');
   }
 
   /// Cloud Sync page "Clear local data and sync": wipes another shop's data
@@ -165,6 +165,28 @@ class SyncCoordinator {
     final cleared = await CloudSyncService().clearLocalDataAndSync();
     await _schedule();
     return cleared;
+  }
+
+  /// Stops cloud sync and LAN sharing, runs [body] (e.g. wiping local data,
+  /// see `LocalDataWiper`), then re-applies the plan so whatever should run
+  /// starts again from the new local state. Serialized with every other
+  /// transition; errors from [body] reach the caller.
+  Future<void> runWithTransportsStopped(Future<void> Function() body) {
+    final run = _queue.then((_) async {
+      _cloudShopId = null;
+      _lanShopId = null;
+      await CloudSyncService().stop();
+      await LanSyncService().stop();
+      try {
+        await body();
+      } finally {
+        await _apply(resumed: false);
+      }
+    });
+    _queue = run.catchError((Object e, StackTrace st) {
+      debugPrint('SyncCoordinator: paused run failed: $e\n$st');
+    });
+    return run;
   }
 
   /// LAN page Start / Stop.

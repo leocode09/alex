@@ -1,8 +1,6 @@
 import 'package:flutter/material.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 
-import '../../../providers/cloud_sync_provider.dart';
 import '../../../services/cloud/cloud_sync_service.dart';
 import '../../../services/cloud/firebase_init.dart';
 import '../../../services/lan_sync_service.dart';
@@ -16,19 +14,20 @@ import '../../design_system/widgets/app_panel.dart';
 /// the actions a user may need ("Sync now", resolving a shop mismatch).
 /// Shop creation / joining lives in onboarding, and starting / stopping the
 /// service is owned by the sync coordinator.
-class CloudSyncPage extends ConsumerStatefulWidget {
+class CloudSyncPage extends StatefulWidget {
   const CloudSyncPage({super.key});
 
   @override
-  ConsumerState<CloudSyncPage> createState() => _CloudSyncPageState();
+  State<CloudSyncPage> createState() => _CloudSyncPageState();
 }
 
-class _CloudSyncPageState extends ConsumerState<CloudSyncPage> {
+class _CloudSyncPageState extends State<CloudSyncPage> {
   bool _clearing = false;
+  bool _showLogs = false;
 
   @override
   Widget build(BuildContext context) {
-    final service = ref.watch(cloudSyncServiceProvider);
+    final service = CloudSyncService();
     final lan = LanSyncService();
     return AnimatedBuilder(
       animation: Listenable.merge([service, lan]),
@@ -50,7 +49,11 @@ class _CloudSyncPageState extends ConsumerState<CloudSyncPage> {
               const SizedBox(height: AppTokens.space3),
               _actionsLogCard(service),
               const SizedBox(height: AppTokens.space3),
-              _rawLogsCard(service),
+              _advancedToggle(),
+              if (_showLogs) ...[
+                const SizedBox(height: AppTokens.space3),
+                _rawLogsCard(service),
+              ],
             ],
           ),
         );
@@ -302,6 +305,21 @@ class _CloudSyncPageState extends ConsumerState<CloudSyncPage> {
     );
   }
 
+  /// Technical logs are for troubleshooting, so they stay folded away.
+  Widget _advancedToggle() {
+    return AppPanel(
+      padding: const EdgeInsets.symmetric(horizontal: AppTokens.space3),
+      child: ListTile(
+        contentPadding: EdgeInsets.zero,
+        leading: const Icon(Icons.tune),
+        title: const Text('Advanced'),
+        subtitle: const Text('Technical sync logs for troubleshooting.'),
+        trailing: Icon(_showLogs ? Icons.expand_less : Icons.expand_more),
+        onTap: () => setState(() => _showLogs = !_showLogs),
+      ),
+    );
+  }
+
   Widget _rawLogsCard(CloudSyncService service) {
     final theme = Theme.of(context);
     final extras = context.appExtras;
@@ -358,7 +376,7 @@ class _CloudSyncPageState extends ConsumerState<CloudSyncPage> {
   }
 
   void _onSyncNow() {
-    ref.read(cloudSyncServiceProvider).syncNow();
+    CloudSyncService().syncNow();
     _toast('Syncing…');
   }
 

@@ -7,6 +7,7 @@ import '../../models/account_state.dart';
 import '../../models/license_policy.dart';
 import '../cloud/firestore_paths.dart';
 import 'admin_auth_service.dart';
+import 'usage_counters.dart';
 import 'usage_recorder.dart';
 
 /// A Firestore doc as the admin panel sees it.
@@ -168,16 +169,22 @@ class AdminDataService extends ChangeNotifier {
     return [for (final d in snap.docs) AdminDoc(d.id, d.data())];
   }
 
+  /// Days of usage the shop detail page shows.
+  static const int usageDays = 7;
+
   /// `GET /shops/{id}/usageDaily where day >= today-(days-1)` and sums the
   /// counters (≤ [days] doc reads).
-  Future<AdminUsageTotals> fetchShopUsage(String shopId, {int days = 7}) async {
+  Future<AdminUsageTotals> fetchShopUsage(
+    String shopId, {
+    int days = usageDays,
+  }) async {
     final now = DateTime.now();
     final from = DateTime(now.year, now.month, now.day - (days - 1));
     final snap = await _requireDb()
         .collection(FirestorePaths.shopsCollection)
         .doc(shopId)
         .collection(FirestorePaths.usageDailySubcollection)
-        .where('day', isGreaterThanOrEqualTo: _dayKey(from))
+        .where('day', isGreaterThanOrEqualTo: UsageCounters.dayKey(from))
         .get();
     var appOpens = 0;
     var salesCount = 0;
@@ -250,11 +257,11 @@ class AdminDataService extends ChangeNotifier {
       return next;
     });
     // No client-side timeout: a transaction that times out here may still
-    // commit, and a retry would then extend the licence twice.
+    // commit, and a retry would then extend the license twice.
     return next;
   }
 
-  /// Sets an exact licence expiry (end of [day]) or clears it (null).
+  /// Sets an exact license expiry (end of [day]) or clears it (null).
   Future<void> setShopLicenseExpiry(String id, DateTime? day) {
     return updateShop(id, {
       'licenseExpiresAt':
@@ -299,12 +306,5 @@ class AdminDataService extends ChangeNotifier {
     if (v is num) return v.toInt();
     if (v is String) return int.tryParse(v) ?? 0;
     return 0;
-  }
-
-  static String _dayKey(DateTime at) {
-    final y = at.year.toString().padLeft(4, '0');
-    final m = at.month.toString().padLeft(2, '0');
-    final d = at.day.toString().padLeft(2, '0');
-    return '$y-$m-$d';
   }
 }

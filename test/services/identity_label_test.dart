@@ -1,4 +1,3 @@
-import 'package:alex/helpers/identity_labels.dart';
 import 'package:alex/models/account_state.dart';
 import 'package:alex/services/identity_label.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -18,13 +17,12 @@ void main() {
       expect(IdentityLabel.current, IdentityLabel.fallback);
     });
 
-    test('persists display name into identity and legacy LAN prefs', () async {
+    test('persists the display name', () async {
       await IdentityLabel.update('Maggie');
       expect(IdentityLabel.current, 'Maggie');
 
       final prefs = await SharedPreferences.getInstance();
       expect(prefs.getString(IdentityLabel.preferenceKey), 'Maggie');
-      expect(prefs.getString(IdentityLabel.legacyLanPreferenceKey), 'Maggie');
     });
 
     test('updateFromAccount ignores empty names', () async {
@@ -47,46 +45,6 @@ void main() {
       await IdentityLabel.update('Maggie');
       await IdentityLabel.update('   ');
       expect(IdentityLabel.current, 'Maggie');
-    });
-  });
-
-  group('IdentityLabels', () {
-    test('prefers deviceName over memberDisplayName', () {
-      expect(
-        IdentityLabels.deviceDisplayName({
-          'deviceName': 'Maggie',
-          'memberDisplayName': 'Other',
-        }),
-        'Maggie',
-      );
-    });
-
-    test('falls back to memberDisplayName then Unregistered device', () {
-      expect(
-        IdentityLabels.deviceDisplayName({
-          'memberDisplayName': 'Maggie',
-        }),
-        'Maggie',
-      );
-      expect(IdentityLabels.deviceDisplayName(const {}), 'Unregistered device');
-    });
-
-    test('formats Rwanda phone numbers for display', () {
-      expect(
-        IdentityLabels.formatPhoneForDisplay('0788123456'),
-        '+250 788 123 456',
-      );
-      expect(
-        IdentityLabels.formatPhoneForDisplay('+250788123456'),
-        '+250 788 123 456',
-      );
-    });
-
-    test('memberDisplayName never uses hardware ids as the title', () {
-      expect(
-        IdentityLabels.memberDisplayName(const {}, uid: 'abcdefghijklmnop'),
-        'Unnamed member (abcdefgh)',
-      );
     });
   });
 }

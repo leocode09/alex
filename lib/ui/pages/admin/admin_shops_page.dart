@@ -1,7 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
-import '../../../helpers/identity_labels.dart';
+import '../../../helpers/display_format.dart';
+import '../../../models/account_state.dart';
 import '../../../services/admin/admin_data_service.dart';
 import '../../design_system/app_theme_extensions.dart';
 import '../../design_system/app_tokens.dart';
@@ -71,7 +72,7 @@ class _AdminShopsPageState extends State<AdminShopsPage> {
       if (!haystack.contains(_query)) return false;
     }
     final approval = AdminHeuristics.shopApproval(data);
-    final licence = AdminHeuristics.shopLicence(data);
+    final license = AdminHeuristics.shopLicense(data);
     final approved = approval == ShopApproval.approved;
     switch (_filter) {
       case _ShopFilter.all:
@@ -81,13 +82,13 @@ class _AdminShopsPageState extends State<AdminShopsPage> {
       case _ShopFilter.rejected:
         return approval == ShopApproval.rejected;
       case _ShopFilter.active:
-        return approved && licence == ShopLicence.active;
+        return approved && license == ShopLicense.active;
       case _ShopFilter.expiring:
-        return approved && licence == ShopLicence.expiringSoon;
+        return approved && license == ShopLicense.expiringSoon;
       case _ShopFilter.expired:
-        return approved && licence == ShopLicence.expired;
+        return approved && license == ShopLicense.expired;
       case _ShopFilter.disabled:
-        return licence == ShopLicence.disabled;
+        return license == ShopLicense.disabled;
     }
   }
 
@@ -163,12 +164,12 @@ class _ShopTile extends StatelessWidget {
     final owner = AdminHeuristics.str(data['ownerName']);
     final phone = AdminHeuristics.str(data['ownerPhone']) ??
         AdminHeuristics.str(data['businessPhone']);
-    final requestedAt = AdminHeuristics.parseTs(data['approvalRequestedAt']) ??
+    final requestedAt = AdminHeuristics.parseTs(data[AccountApproval.fieldRequestedAt]) ??
         AdminHeuristics.parseTs(data['createdAt']);
     final details = [
       if (AdminHeuristics.str(data['code']) case final code?) 'Code $code',
       if (owner != null) owner,
-      if (phone != null) IdentityLabels.formatPhoneForDisplay(phone),
+      if (phone != null) DisplayFormat.phone(phone),
       if (pending && requestedAt != null)
         'requested ${AdminHeuristics.relative(requestedAt)}',
     ];

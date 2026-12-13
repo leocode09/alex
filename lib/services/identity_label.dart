@@ -15,10 +15,6 @@ class IdentityLabel {
   static const String fallback = 'Device';
   static const String preferenceKey = 'identity_display_name';
 
-  // Kept as a compatibility mirror while older LAN code/installed builds
-  // still read this preference during the rollout.
-  static const String legacyLanPreferenceKey = 'lan_device_name';
-
   static final StreamController<String> _changes =
       StreamController<String>.broadcast();
 
@@ -59,10 +55,7 @@ class IdentityLabel {
     }
     _setCurrent(name);
     final prefs = await SharedPreferences.getInstance();
-    await Future.wait([
-      prefs.setString(preferenceKey, name),
-      prefs.setString(legacyLanPreferenceKey, name),
-    ]);
+    await prefs.setString(preferenceKey, name);
     _initialized = true;
   }
 

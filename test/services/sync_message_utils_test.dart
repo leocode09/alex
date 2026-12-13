@@ -1,8 +1,19 @@
 import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:alex/services/sync_message_utils.dart';
+
+/// Base64 slices of [payload]'s UTF-8 bytes, as `SyncFrameCodec` sends
+/// them.
+List<String> _chunk(String payload, int rawSize) {
+  final bytes = utf8.encode(payload);
+  return [
+    for (var i = 0; i < bytes.length; i += rawSize)
+      base64Encode(
+        bytes.sublist(i, i + rawSize < bytes.length ? i + rawSize : bytes.length),
+      ),
+  ];
+}
 
 void main() {
   group('SyncMessageUtils', () {
@@ -50,11 +61,11 @@ void main() {
       }
       final payload = buffer.toString();
       expect(
-        SyncMessageUtils.utf8Size(payload),
+        utf8.encode(payload).length,
         greaterThan(SyncMessageUtils.maxFramePayloadBytes),
       );
 
-      final chunks = SyncMessageUtils.splitPayloadToBase64Chunks(payload);
+      final chunks = _chunk(payload, SyncMessageUtils.chunkRawBytes);
       expect(chunks.length, greaterThan(1));
 
       final assembler = SyncChunkAssembler();
@@ -111,16 +122,6 @@ void main() {
 
       expect(result.hasError, isTrue);
       expect(result.error, contains('Invalid base64'));
-    });
-
-    test('enforces 20 MB payload cap before chunking', () {
-      final bytes = Uint8List(SyncMessageUtils.maxAssembledPayloadBytes + 1);
-      final oversizedPayload = utf8.decode(bytes);
-
-      expect(
-        () => SyncMessageUtils.splitPayloadToBase64Chunks(oversizedPayload),
-        throwsA(isA<StateError>()),
-      );
     });
   });
 }

@@ -1,13 +1,18 @@
-import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import '../../design_system/app_theme_extensions.dart';
+import '../../design_system/app_tokens.dart';
+import '../../design_system/widgets/app_search_field.dart';
 import '../../../models/license_policy.dart';
 import '../../../models/product.dart';
+import '../../../providers/category_provider.dart';
 import '../../../providers/product_provider.dart';
+import '../../../providers/receipt_provider.dart';
 import '../../../helpers/license_gate.dart';
 import '../../../helpers/pin_protection.dart';
 import '../../../services/pin_service.dart';
+import '../../../utils/money_format.dart';
 
 class ProductCatalogPage extends ConsumerStatefulWidget {
   const ProductCatalogPage({super.key});
@@ -19,7 +24,6 @@ class ProductCatalogPage extends ConsumerStatefulWidget {
 class _ProductCatalogPageState extends ConsumerState<ProductCatalogPage> {
   final _searchController = TextEditingController();
   String _sortBy = 'name';
-  Timer? _searchDebounce;
 
   // Memoized sort result: re-cloning and re-sorting the full list on every
   // build is wasted work when neither the list nor the sort mode changed.
@@ -30,20 +34,18 @@ class _ProductCatalogPageState extends ConsumerState<ProductCatalogPage> {
   @override
   void initState() {
     super.initState();
-    _searchController.addListener(() {
-      // Debounce so each keystroke doesn't trigger a full refilter + list
-      // rebuild; only the settled query is pushed to the provider.
-      _searchDebounce?.cancel();
-      _searchDebounce = Timer(const Duration(milliseconds: 250), () {
-        if (!mounted) return;
-        ref.read(searchQueryProvider.notifier).state = _searchController.text;
-      });
-    });
+    // The query lives in a provider that outlives this page: show it, so
+    // the list is never filtered by text the user cannot see.
+    _searchController.text = ref.read(searchQueryProvider);
+  }
+
+  // AppSearchField debounces typing, so only the settled query refilters.
+  void _onSearchChanged(String query) {
+    ref.read(searchQueryProvider.notifier).state = query;
   }
 
   @override
   void dispose() {
-    _searchDebounce?.cancel();
     _searchController.dispose();
     super.dispose();
   }
@@ -71,7 +73,8 @@ class _ProductCatalogPageState extends ConsumerState<ProductCatalogPage> {
   @override
   Widget build(BuildContext context) {
     final filteredProductsAsync = ref.watch(filteredProductsProvider);
-    final categoriesAsync = ref.watch(categoriesProvider);
+    ref.watch(moneyFormatProvider);
+    final categories = ref.watch(categoryChoicesProvider);
     final selectedCategory = ref.watch(selectedCategoryProvider);
 
     return Scaffold(
@@ -87,24 +90,11 @@ class _ProductCatalogPageState extends ConsumerState<ProductCatalogPage> {
             tooltip: 'Daily Stock Sheet',
             onPressed: () => context.push('/inventory/stock-sheet'),
           ),
+          // No PIN to open: every change on that page asks for it.
           IconButton(
             icon: const Icon(Icons.add_box_outlined),
-            tooltip: 'Restock Inventory',
-            onPressed: () async {
-              final allowed = await PinProtection.requirePinIfNeeded(
-                context,
-                isRequired: () => PinService().isPinRequiredForAdjustStock(),
-                title: 'Adjust Stock',
-                subtitle: 'Enter PIN to adjust stock levels',
-              );
-              if (!allowed) {
-                return;
-              }
-              if (!context.mounted) {
-                return;
-              }
-              context.push('/inventory');
-            },
+            tooltip: 'Restock & Variance',
+            onPressed: () => context.push('/inventory'),
           ),
           IconButton(
             icon: const Icon(Icons.category_outlined),
@@ -112,7 +102,7 @@ class _ProductCatalogPageState extends ConsumerState<ProductCatalogPage> {
             onPressed: () async {
               if (await PinProtection.requirePinIfNeeded(
                 context,
-                isRequired: () => PinService().isPinRequiredForViewCategories(),
+                isRequired: () => PinService().isPinRequired(PinKeys.viewCategories),
                 title: 'Categories Access',
                 subtitle: 'Enter PIN to access categories',
               )) {
@@ -139,7 +129,7 @@ class _ProductCatalogPageState extends ConsumerState<ProductCatalogPage> {
         onPressed: () async {
           if (await PinProtection.requirePinIfNeeded(
             context,
-            isRequired: () => PinService().isPinRequiredForAddProduct(),
+            isRequired: () => PinService().isPinRequired(PinKeys.addProduct),
             title: 'Add Product',
             subtitle: 'Enter PIN to add a product',
           )) {
@@ -149,105 +139,46 @@ class _ProductCatalogPageState extends ConsumerState<ProductCatalogPage> {
             context.push('/products/add');
           }
         },
-        child: const Icon(Icons.add, color: Colors.white),
+        tooltip: 'Add product',
+        child: const Icon(Icons.add),
       ),
       body: Column(
         children: [
           // Search & Filter
           Padding(
-            padding: const EdgeInsets.all(16.0),
-            child: Column(
-              children: [
-                TextField(
-                  controller: _searchController,
-                  decoration: InputDecoration(
-                    hintText: 'Search inventory...',
-                    prefixIcon: const Icon(Icons.search, size: 20),
-                    contentPadding:
-                        const EdgeInsets.symmetric(vertical: 0, horizontal: 16),
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(8),
-                      borderSide: BorderSide(color: Colors.grey[300]!),
-                    ),
-                    enabledBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(8),
-                      borderSide: BorderSide(color: Colors.grey[300]!),
-                    ),
-                    filled: true,
-                    fillColor: Colors.grey[50],
-                  ),
-                ),
-                const SizedBox(height: 12),
-                SizedBox(
-                  height: 32,
-                  child: categoriesAsync.when(
-                    data: (categories) {
-                      final allCategories = ['All', ...categories];
-                      return ListView.builder(
-                        scrollDirection: Axis.horizontal,
-                        itemCount: allCategories.length,
-                        itemBuilder: (context, index) {
-                          final category = allCategories[index];
-                          final isSelected = category == 'All'
-                              ? selectedCategory == null ||
-                                  selectedCategory.isEmpty
-                              : selectedCategory == category;
-
-                          return Padding(
-                            padding: const EdgeInsets.only(right: 8),
-                            child: InkWell(
-                              onTap: () {
-                                if (category == 'All') {
-                                  ref
-                                      .read(selectedCategoryProvider.notifier)
-                                      .state = null;
-                                } else {
-                                  ref
-                                      .read(selectedCategoryProvider.notifier)
-                                      .state = category;
-                                }
-                              },
-                              borderRadius: BorderRadius.circular(16),
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(
-                                    horizontal: 12, vertical: 6),
-                                decoration: BoxDecoration(
-                                  color: isSelected
-                                      ? Theme.of(context).colorScheme.primary
-                                      : Colors.white,
-                                  border: Border.all(
-                                      color: isSelected
-                                          ? Theme.of(context)
-                                              .colorScheme
-                                              .primary
-                                          : Colors.grey[300]!),
-                                  borderRadius: BorderRadius.circular(16),
-                                ),
-                                child: Text(
-                                  category,
-                                  style: TextStyle(
-                                    color: isSelected
-                                        ? Colors.white
-                                        : Colors.black,
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w500,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          );
-                        },
-                      );
-                    },
-                    loading: () => const SizedBox(),
-                    error: (_, __) => const SizedBox(),
-                    skipLoadingOnReload: true,
-                    skipLoadingOnRefresh: true,
-                  ),
-                ),
-              ],
+            padding: const EdgeInsets.fromLTRB(AppTokens.space3,
+                AppTokens.space3, AppTokens.space3, AppTokens.space2),
+            child: AppSearchField(
+              controller: _searchController,
+              hintText: 'Search inventory…',
+              onChanged: _onSearchChanged,
             ),
           ),
+          if (categories.isNotEmpty)
+            SizedBox(
+              height: 48,
+              child: ListView(
+                scrollDirection: Axis.horizontal,
+                padding:
+                    const EdgeInsets.symmetric(horizontal: AppTokens.space3),
+                children: [
+                  for (final category in [null, ...categories])
+                    Padding(
+                      padding: const EdgeInsets.only(right: AppTokens.space1),
+                      child: ChoiceChip(
+                        label: Text(category ?? 'All'),
+                        selected: category == null
+                            ? selectedCategory == null ||
+                                selectedCategory.isEmpty
+                            : selectedCategory == category,
+                        onSelected: (_) => ref
+                            .read(selectedCategoryProvider.notifier)
+                            .state = category,
+                      ),
+                    ),
+                ],
+              ),
+            ),
 
           // Product List
           Expanded(
@@ -260,10 +191,10 @@ class _ProductCatalogPageState extends ConsumerState<ProductCatalogPage> {
                       mainAxisAlignment: MainAxisAlignment.center,
                       children: [
                         Icon(Icons.inventory_2_outlined,
-                            size: 48, color: Colors.grey[300]),
-                        const SizedBox(height: 16),
+                            size: 48, color: context.appExtras.muted),
+                        const SizedBox(height: AppTokens.space3),
                         Text('No products found',
-                            style: TextStyle(color: Colors.grey[500])),
+                            style: TextStyle(color: context.appExtras.muted)),
                         const SizedBox(height: 24),
                         ElevatedButton.icon(
                           onPressed: () async {
@@ -271,7 +202,7 @@ class _ProductCatalogPageState extends ConsumerState<ProductCatalogPage> {
                             if (await PinProtection.requirePinIfNeeded(
                               context,
                               isRequired: () =>
-                                  PinService().isPinRequiredForAddProduct(),
+                                  PinService().isPinRequired(PinKeys.addProduct),
                               title: 'Add Product',
                               subtitle: 'Enter PIN to add a product',
                             )) {
@@ -308,10 +239,11 @@ class _ProductCatalogPageState extends ConsumerState<ProductCatalogPage> {
                       key: Key(product.id),
                       direction: DismissDirection.endToStart,
                       background: Container(
-                        color: Colors.red,
+                        color: context.appExtras.danger,
                         alignment: Alignment.centerRight,
                         padding: const EdgeInsets.only(right: 20),
-                        child: const Icon(Icons.delete, color: Colors.white),
+                        child: Icon(Icons.delete,
+                            color: Theme.of(context).colorScheme.onError),
                       ),
                       confirmDismiss: (direction) async {
                         if (!await LicenseGate.ensure(
@@ -327,7 +259,7 @@ class _ProductCatalogPageState extends ConsumerState<ProductCatalogPage> {
                             await PinProtection.requirePinIfNeeded(
                           context,
                           isRequired: () =>
-                              PinService().isPinRequiredForDeleteProduct(),
+                              PinService().isPinRequired(PinKeys.deleteProduct),
                           title: 'Delete Product',
                           subtitle: 'Enter PIN to delete a product',
                         );
@@ -337,56 +269,55 @@ class _ProductCatalogPageState extends ConsumerState<ProductCatalogPage> {
                         if (!context.mounted) {
                           return false;
                         }
-                        return await showDialog(
+                        final confirmed = await showDialog<bool>(
                           context: context,
-                          builder: (context) => AlertDialog(
-                            title: const Text('Delete Product'),
+                          builder: (dialogContext) => AlertDialog(
+                            title: const Text('Delete product?'),
                             content: Text(
-                                'Are you sure you want to delete ${product.name}?'),
+                                'Delete ${product.name}? Past receipts keep their lines.'),
                             actions: [
                               TextButton(
-                                onPressed: () => Navigator.pop(context, false),
+                                onPressed: () =>
+                                    Navigator.pop(dialogContext, false),
                                 child: const Text('Cancel'),
                               ),
                               TextButton(
-                                onPressed: () => Navigator.pop(context, true),
+                                onPressed: () =>
+                                    Navigator.pop(dialogContext, true),
                                 style: TextButton.styleFrom(
-                                    foregroundColor: Colors.red),
+                                    foregroundColor:
+                                        dialogContext.appExtras.danger),
                                 child: const Text('Delete'),
                               ),
                             ],
                           ),
                         );
-                      },
-                      onDismissed: (direction) async {
+                        if (confirmed != true || !context.mounted) {
+                          return false;
+                        }
+                        // Delete before the row leaves the tree: a failed
+                        // delete keeps the row instead of leaving a
+                        // dismissed Dismissible behind.
                         final deleted = await ref
                             .read(productNotifierProvider.notifier)
                             .deleteProduct(product.id);
-                        if (!deleted) {
-                          if (mounted) {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(
-                                content:
-                                    Text('Failed to delete ${product.name}'),
-                                backgroundColor: Colors.red,
-                              ),
-                            );
-                          }
-                          return;
-                        }
-
-                        if (mounted) {
+                        if (context.mounted) {
                           ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(content: Text('${product.name} deleted')),
+                            SnackBar(
+                              content: Text(deleted
+                                  ? '${product.name} deleted'
+                                  : 'Failed to delete ${product.name}'),
+                            ),
                           );
                         }
+                        return deleted;
                       },
                       child: ListTile(
                         onTap: () async {
                           if (await PinProtection.requirePinIfNeeded(
                             context,
                             isRequired: () => PinService()
-                                .isPinRequiredForViewProductDetails(),
+                                .isPinRequired(PinKeys.viewProductDetails),
                             title: 'Product Details',
                             subtitle: 'Enter PIN to view product details',
                           )) {
@@ -401,11 +332,12 @@ class _ProductCatalogPageState extends ConsumerState<ProductCatalogPage> {
                           width: 40,
                           height: 40,
                           decoration: BoxDecoration(
-                            color: Colors.grey[100],
-                            borderRadius: BorderRadius.circular(8),
+                            color: context.appExtras.panelAlt,
+                            borderRadius:
+                                BorderRadius.circular(AppTokens.radiusS),
                           ),
-                          child: const Icon(Icons.inventory_2_outlined,
-                              size: 20, color: Colors.grey),
+                          child: Icon(Icons.inventory_2_outlined,
+                              size: 20, color: context.appExtras.muted),
                         ),
                         title: Text(product.name,
                             style:
@@ -417,7 +349,8 @@ class _ProductCatalogPageState extends ConsumerState<ProductCatalogPage> {
                             Text(
                               'Stock: ${product.stock}${product.category != null ? ' · ${product.category}' : ''}',
                               style: TextStyle(
-                                  color: Colors.grey[500], fontSize: 12),
+                                  color: context.appExtras.muted,
+                                  fontSize: 12),
                             ),
                             if (product.packages.isNotEmpty)
                               Padding(
@@ -432,14 +365,17 @@ class _ProductCatalogPageState extends ConsumerState<ProductCatalogPage> {
                                       padding: const EdgeInsets.symmetric(
                                           horizontal: 6, vertical: 2),
                                       decoration: BoxDecoration(
-                                        color: Colors.blue[50],
-                                        borderRadius:
-                                            BorderRadius.circular(4),
+                                        color: context.appExtras.panelAlt,
+                                        border: Border.all(
+                                            color: context.appExtras.border,
+                                            width: AppTokens.border),
+                                        borderRadius: BorderRadius.circular(
+                                            AppTokens.radiusS),
                                       ),
                                       child: Text(
-                                        '${p.name} (${p.unitsPerPackage}u) \$${sell.toStringAsFixed(2)}',
-                                        style: TextStyle(
-                                            color: Colors.blue[800],
+                                        '${p.name} (${p.unitsPerPackage}u) '
+                                        '${formatMoney(sell)}',
+                                        style: const TextStyle(
                                             fontSize: 10,
                                             fontWeight: FontWeight.w500),
                                       ),
@@ -455,7 +391,7 @@ class _ProductCatalogPageState extends ConsumerState<ProductCatalogPage> {
                           children: [
                             Text(
                               product.price > 0
-                                  ? '\$${product.price.toStringAsFixed(2)}'
+                                  ? formatMoney(product.price)
                                   : '—',
                               style:
                                   const TextStyle(fontWeight: FontWeight.w600),
@@ -463,12 +399,13 @@ class _ProductCatalogPageState extends ConsumerState<ProductCatalogPage> {
                             if (product.costPrice != null &&
                                 product.price > 0)
                               Text(
-                                '+\$${(product.price - product.costPrice!).toStringAsFixed(2)}',
+                                formatSignedMoney(
+                                    product.price - product.costPrice!),
                                 style: TextStyle(
                                   color:
-                                      (product.price - product.costPrice!) > 0
-                                          ? Colors.green[700]
-                                          : Colors.red[700],
+                                      (product.price - product.costPrice!) >= 0
+                                          ? context.appExtras.success
+                                          : context.appExtras.danger,
                                   fontSize: 11,
                                   fontWeight: FontWeight.w500,
                                 ),
@@ -491,3 +428,7 @@ class _ProductCatalogPageState extends ConsumerState<ProductCatalogPage> {
     );
   }
 }
+
+/// A margin with its sign in front: `+$2.00`, `−$2.00` (never `+$-2.00`).
+String formatSignedMoney(num value) =>
+    '${value < 0 ? '−' : '+'}${formatMoney(value.abs())}';

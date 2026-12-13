@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../../config/phone_countries.dart';
+import '../../../helpers/display_format.dart';
 import '../../../services/cloud/user_auth_service.dart';
 
 /// Phone input with a country picker for local numbers (`07…`). Below the
@@ -44,7 +45,7 @@ class PhoneNumberField extends StatelessWidget {
               onChanged: onCountryChanged,
             ),
             helperText: key.length >= 9
-                ? '$previewLabel: ${UserAuthService.displayPhoneKey(key, countryCode: country.dialCode)}'
+                ? '$previewLabel: ${DisplayFormat.phone(key)}'
                 : 'Numbers starting with 0 use the country on the left.',
           ),
           validator: (v) {

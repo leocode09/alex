@@ -1,8 +1,7 @@
 import 'package:flutter/material.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
-import '../../../providers/admin_auth_provider.dart';
+import '../../../services/admin/admin_auth_service.dart';
 import '../../../services/admin/admin_data_service.dart';
 import '../../design_system/app_tokens.dart';
 import 'admin_devices_page.dart';
@@ -14,7 +13,7 @@ enum AdminShellSection { shops, devices }
 
 /// Admin panel shell: Shops and Devices tabs. Each tab is its own route
 /// (`/admin/shops`, `/admin/devices`) so detail pages can link back.
-class AdminShellPage extends ConsumerWidget {
+class AdminShellPage extends StatelessWidget {
   final AdminShellSection section;
 
   /// Optional initial filter from the route query (`?filter=pending`).
@@ -23,9 +22,16 @@ class AdminShellPage extends ConsumerWidget {
   const AdminShellPage({super.key, required this.section, this.filter});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final uid = ref.watch(adminUidProvider);
-    if (uid == null) {
+  Widget build(BuildContext context) {
+    final auth = AdminAuthService();
+    return ListenableBuilder(
+      listenable: auth,
+      builder: (context, _) => _build(context, auth),
+    );
+  }
+
+  Widget _build(BuildContext context, AdminAuthService auth) {
+    if (!auth.isSignedIn) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (context.mounted) context.go('/admin-login');
       });
@@ -41,9 +47,9 @@ class AdminShellPage extends ConsumerWidget {
             tooltip: 'Sign out',
             icon: const Icon(Icons.logout),
             onPressed: () async {
-              await ref.read(adminAuthServiceProvider).signOut();
-              ref.read(adminUidProvider.notifier).state = null;
-              if (context.mounted) context.go('/settings');
+              final router = GoRouter.of(context);
+              await auth.signOut();
+              router.go('/settings');
             },
           ),
         ],

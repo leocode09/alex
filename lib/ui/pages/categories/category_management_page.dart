@@ -3,8 +3,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:uuid/uuid.dart';
 import '../../../models/category.dart';
 import '../../../providers/category_provider.dart';
+import '../../../helpers/license_gate.dart';
+import '../../../models/license_policy.dart';
 import '../../../helpers/pin_protection.dart';
 import '../../../services/pin_service.dart';
+import '../../design_system/app_theme_extensions.dart';
+import '../../design_system/app_tokens.dart';
 
 class CategoryManagementPage extends ConsumerStatefulWidget {
   const CategoryManagementPage({super.key});
@@ -19,6 +23,9 @@ class _CategoryManagementPageState
   @override
   Widget build(BuildContext context) {
     final categoriesAsync = ref.watch(categoriesListProvider);
+    // Counts follow the live product list (local edits and sync alike).
+    // Null until the products have loaded (or when they cannot be read).
+    final counts = ref.watch(categoryProductCountsProvider).asData?.value;
 
     return Scaffold(
       appBar: AppBar(
@@ -28,9 +35,13 @@ class _CategoryManagementPageState
       ),
       floatingActionButton: FloatingActionButton(
         onPressed: () async {
+          if (!await LicenseGate.ensure(context, FeatureKey.inventoryEdit)) {
+            return;
+          }
+          if (!context.mounted) return;
           if (await PinProtection.requirePinIfNeeded(
             context,
-            isRequired: () => PinService().isPinRequiredForAddCategory(),
+            isRequired: () => PinService().isPinRequired(PinKeys.addCategory),
             title: 'Add Category',
             subtitle: 'Enter PIN to add a category',
           )) {
@@ -39,54 +50,67 @@ class _CategoryManagementPageState
             }
           }
         },
-        backgroundColor: Theme.of(context).colorScheme.primary,
-        child: const Icon(Icons.add, color: Colors.white),
+        child: const Icon(Icons.add),
       ),
       body: categoriesAsync.when(
+        skipLoadingOnReload: true,
+        skipLoadingOnRefresh: true,
         data: (categories) {
           if (categories.isEmpty) {
             return const Center(child: Text('No categories found'));
           }
 
           return ListView.separated(
-            padding: const EdgeInsets.all(16),
+            padding: const EdgeInsets.all(AppTokens.space3),
             itemCount: categories.length,
             separatorBuilder: (_, __) =>
                 const Divider(height: 1, indent: 16, endIndent: 16),
             itemBuilder: (context, index) {
               final category = categories[index];
+              final productCount =
+                  counts == null ? null : (counts[category.name] ?? 0);
               return ListTile(
                 leading: Container(
                   width: 40,
                   height: 40,
                   decoration: BoxDecoration(
-                    color: Colors.grey[100],
-                    borderRadius: BorderRadius.circular(8),
+                    color: context.appExtras.panelAlt,
+                    borderRadius: BorderRadius.circular(AppTokens.radiusS),
                   ),
                   child: Icon(_getIconData(category.icon),
-                      color: Colors.black87, size: 20),
+                      color: Theme.of(context).colorScheme.onSurface, size: 20),
                 ),
                 title: Text(category.name,
                     style: const TextStyle(fontWeight: FontWeight.w500)),
                 subtitle: Text(
-                  '${category.productCount} products',
-                  style: TextStyle(color: Colors.grey[500], fontSize: 12),
+                  productCount == null
+                      ? '…'
+                      : productCount == 1
+                          ? '1 product'
+                          : '$productCount products',
+                  style:
+                      TextStyle(color: context.appExtras.muted, fontSize: 12),
                 ),
                 trailing: PopupMenuButton(
-                  icon: const Icon(Icons.more_vert, color: Colors.grey),
+                  icon: const Icon(Icons.more_vert),
                   itemBuilder: (context) => [
                     const PopupMenuItem(value: 'edit', child: Text('Edit')),
-                    const PopupMenuItem(
+                    PopupMenuItem(
                         value: 'delete',
                         child: Text('Delete',
-                            style: TextStyle(color: Colors.red))),
+                            style: TextStyle(color: context.appExtras.danger))),
                   ],
                   onSelected: (value) async {
+                    if (!await LicenseGate.ensure(
+                        context, FeatureKey.inventoryEdit)) {
+                      return;
+                    }
+                    if (!context.mounted) return;
                     if (value == 'edit') {
                       final allowed = await PinProtection.requirePinIfNeeded(
                         context,
                         isRequired: () =>
-                            PinService().isPinRequiredForEditCategory(),
+                            PinService().isPinRequired(PinKeys.editCategory),
                         title: 'Edit Category',
                         subtitle: 'Enter PIN to edit a category',
                       );
@@ -97,12 +121,12 @@ class _CategoryManagementPageState
                       final allowed = await PinProtection.requirePinIfNeeded(
                         context,
                         isRequired: () =>
-                            PinService().isPinRequiredForDeleteCategory(),
+                            PinService().isPinRequired(PinKeys.deleteCategory),
                         title: 'Delete Category',
                         subtitle: 'Enter PIN to delete a category',
                       );
                       if (allowed && mounted) {
-                        _confirmDelete(category);
+                        await _confirmDelete(category);
                       }
                     }
                   },
@@ -159,37 +183,20 @@ class _CategoryManagementPageState
               children: [
                 TextField(
                   controller: nameController,
-                  decoration: InputDecoration(
-                    labelText: 'Name',
-                    border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(8)),
-                    contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 12, vertical: 16),
-                  ),
+                  decoration: const InputDecoration(labelText: 'Name'),
                   textCapitalization: TextCapitalization.words,
                 ),
                 const SizedBox(height: 16),
                 TextField(
                   controller: descController,
-                  decoration: InputDecoration(
-                    labelText: 'Description (Optional)',
-                    border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(8)),
-                    contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 12, vertical: 16),
-                  ),
+                  decoration: const InputDecoration(
+                      labelText: 'Description (Optional)'),
                   maxLines: 2,
                 ),
                 const SizedBox(height: 16),
                 DropdownButtonFormField<String>(
                   initialValue: selectedIcon,
-                  decoration: InputDecoration(
-                    labelText: 'Icon',
-                    border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(8)),
-                    contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 12, vertical: 16),
-                  ),
+                  decoration: const InputDecoration(labelText: 'Icon'),
                   items: [
                     _buildIconItem('category', 'Category', Icons.category),
                     _buildIconItem('local_cafe', 'Beverages', Icons.local_cafe),
@@ -213,7 +220,7 @@ class _CategoryManagementPageState
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(context),
-              child: const Text('Cancel', style: TextStyle(color: Colors.grey)),
+              child: const Text('Cancel'),
             ),
             TextButton(
               onPressed: () async {
@@ -227,7 +234,7 @@ class _CategoryManagementPageState
                       excludeId: category?.id,
                     );
                 if (exists) {
-                  if (mounted) {
+                  if (context.mounted) {
                     ScaffoldMessenger.of(context).showSnackBar(
                       const SnackBar(
                           content: Text('Category name already exists')),
@@ -243,6 +250,7 @@ class _CategoryManagementPageState
                       ? null
                       : descController.text.trim(),
                   icon: selectedIcon,
+                  // Legacy synced field, kept as stored for older phones.
                   productCount: category?.productCount ?? 0,
                   createdAt: category?.createdAt,
                   updatedAt: DateTime.now(),
@@ -256,17 +264,14 @@ class _CategoryManagementPageState
                         .read(categoriesListProvider.notifier)
                         .addCategory(newCategory);
 
-                if (mounted) {
-                  Navigator.pop(context);
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(
-                      content: Text(success
-                          ? (isEditing ? 'Updated' : 'Added')
-                          : 'Failed'),
-                      backgroundColor: success ? Colors.green : Colors.red,
-                    ),
-                  );
-                }
+                if (!context.mounted) return;
+                Navigator.pop(context);
+                _showResult(
+                  success,
+                  success
+                      ? (isEditing ? 'Category updated' : 'Category added')
+                      : 'The category could not be saved',
+                );
               },
               child: Text('Save',
                   style: TextStyle(
@@ -285,7 +290,7 @@ class _CategoryManagementPageState
       value: value,
       child: Row(
         children: [
-          Icon(icon, size: 18, color: Colors.grey[700]),
+          Icon(icon, size: 18, color: context.appExtras.muted),
           const SizedBox(width: 8),
           Text(label),
         ],
@@ -293,12 +298,39 @@ class _CategoryManagementPageState
     );
   }
 
-  void _confirmDelete(Category category) {
-    if (category.productCount > 0) {
+  void _showResult(bool success, String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(message),
+        backgroundColor:
+            success ? context.appExtras.success : context.appExtras.danger,
+      ),
+    );
+  }
+
+  /// Reads the product count fresh from the live product list after the
+  /// licence and PIN prompts, so the guard never acts on a stale count or on
+  /// products that have not loaded; it refuses when they cannot be read.
+  Future<void> _confirmDelete(Category category) async {
+    int productCount;
+    try {
+      final counts = await ref.read(categoryProductCountsProvider.future);
+      productCount = counts[category.name] ?? 0;
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('Products could not be read, so the category was '
+              'not deleted. Try again.')));
+      return;
+    }
+    if (!mounted) return;
+    if (productCount > 0) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-            content: Text(
-                'Cannot delete category with ${category.productCount} products.')),
+            content: Text(productCount == 1
+                ? 'Cannot delete a category that has 1 product.'
+                : 'Cannot delete a category that has $productCount products.')),
       );
       return;
     }
@@ -311,23 +343,25 @@ class _CategoryManagementPageState
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context),
-            child: const Text('Cancel', style: TextStyle(color: Colors.grey)),
+            child: const Text('Cancel'),
           ),
           TextButton(
             onPressed: () async {
               final success = await ref
                   .read(categoriesListProvider.notifier)
                   .deleteCategory(category.id);
-              if (mounted) {
-                Navigator.pop(context);
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(
-                      content: Text(success ? 'Deleted' : 'Failed'),
-                      backgroundColor: success ? Colors.green : Colors.red),
-                );
-              }
+              if (!context.mounted) return;
+              Navigator.pop(context);
+              _showResult(
+                success,
+                success
+                    ? 'Category deleted'
+                    : 'The category could not be deleted',
+              );
             },
-            child: const Text('Delete', style: TextStyle(color: Colors.red)),
+            style:
+                TextButton.styleFrom(foregroundColor: context.appExtras.danger),
+            child: const Text('Delete'),
           ),
         ],
       ),

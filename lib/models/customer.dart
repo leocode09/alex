@@ -49,11 +49,17 @@ class Customer {
   }
 
   factory Customer.fromMap(Map<String, dynamic> map) {
-    final joinDate = DateTime.parse(map['joinDate'] as String);
     final rawUpdatedAt = map['updatedAt'];
-    final updatedAt = rawUpdatedAt is String
-        ? DateTime.tryParse(rawUpdatedAt) ?? joinDate
-        : joinDate;
+    final parsedUpdatedAt =
+        rawUpdatedAt is String ? DateTime.tryParse(rawUpdatedAt) : null;
+    // A record without a usable joinDate is kept (never "now": that would
+    // make it look freshly edited on every read and re-sync it forever).
+    final rawJoinDate = map['joinDate'];
+    final joinDate =
+        (rawJoinDate is String ? DateTime.tryParse(rawJoinDate) : null) ??
+            parsedUpdatedAt ??
+            DateTime.fromMillisecondsSinceEpoch(0);
+    final updatedAt = parsedUpdatedAt ?? joinDate;
     return Customer(
       id: map['id'] as String,
       name: map['name'] as String,
@@ -61,7 +67,7 @@ class Customer {
       email: map['email'] as String?,
       address: map['address'] as String?,
       notes: map['notes'] as String?,
-      totalPurchases: map['totalPurchases'] as int? ?? 0,
+      totalPurchases: (map['totalPurchases'] as num?)?.toInt() ?? 0,
       totalSpent: (map['totalSpent'] as num?)?.toDouble() ?? 0.0,
       creditBalance: (map['creditBalance'] as num?)?.toDouble() ?? 0.0,
       totalBonusEarned: (map['totalBonusEarned'] as num?)?.toDouble() ?? 0.0,
@@ -72,13 +78,17 @@ class Customer {
     );
   }
 
+  static const Object _keep = Object();
+
+  /// Copy with changes. Pass `null` for [phone], [email], [address] or
+  /// [notes] to clear them; leave them out to keep the current value.
   Customer copyWith({
     String? id,
     String? name,
-    String? phone,
-    String? email,
-    String? address,
-    String? notes,
+    Object? phone = _keep,
+    Object? email = _keep,
+    Object? address = _keep,
+    Object? notes = _keep,
     int? totalPurchases,
     double? totalSpent,
     double? creditBalance,
@@ -90,10 +100,10 @@ class Customer {
     return Customer(
       id: id ?? this.id,
       name: name ?? this.name,
-      phone: phone ?? this.phone,
-      email: email ?? this.email,
-      address: address ?? this.address,
-      notes: notes ?? this.notes,
+      phone: identical(phone, _keep) ? this.phone : phone as String?,
+      email: identical(email, _keep) ? this.email : email as String?,
+      address: identical(address, _keep) ? this.address : address as String?,
+      notes: identical(notes, _keep) ? this.notes : notes as String?,
       totalPurchases: totalPurchases ?? this.totalPurchases,
       totalSpent: totalSpent ?? this.totalSpent,
       creditBalance: creditBalance ?? this.creditBalance,

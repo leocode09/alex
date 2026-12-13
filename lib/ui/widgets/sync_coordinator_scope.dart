@@ -40,7 +40,7 @@ class _SyncCoordinatorScopeState extends ConsumerState<SyncCoordinatorScope>
       fireImmediately: true,
     );
     // Listen to the service stream itself: it re-emits an unchanged
-    // policy when a licence expiry passes, which a value provider would
+    // policy when a license expiry passes, which a value provider would
     // swallow.
     _coordinator.updatePolicy(LicenseService().current);
     _policySub = LicenseService()

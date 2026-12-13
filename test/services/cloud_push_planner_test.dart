@@ -2,6 +2,7 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:alex/models/customer_credit_entry.dart';
+import 'package:alex/models/employee.dart';
 import 'package:alex/models/product.dart';
 import 'package:alex/models/sale.dart';
 import 'package:alex/models/sync_data.dart';
@@ -111,6 +112,36 @@ void main() {
       expect(live[CloudFieldKeys.lastWriterDeviceId], 'd');
       final dead = CloudEntityMapper.tombstoneDoc('a', deviceId: 'd');
       expect(dead[CloudFieldKeys.deleted], isTrue);
+    });
+  });
+
+  group('LAN-only legacy collections', () {
+    test('employees and stores are never uploaded, live or deleted', () {
+      final employee = SyncRecord.of(
+        SyncCollections.employees,
+        Employee(
+          id: 'e1',
+          name: 'E',
+          email: 'e@x',
+          role: 'staff',
+          updatedAt: _t1,
+        ),
+      );
+      final plan = _plan(
+        records: [employee, _product('p', _t1)],
+        tombstones: {
+          SyncCollections.employees: ['e2'],
+          SyncCollections.stores: ['s1'],
+          SyncCollections.products: ['gone'],
+        },
+      );
+      expect(plan.writes.map((w) => w.key), ['products/p', 'products/gone']);
+      expect(plan.deferredCount, 0);
+    });
+
+    test('cloud collections are every collection except the LAN-only ones', () {
+      expect(SyncCollections.cloud.toSet(),
+          SyncCollections.all.toSet().difference(SyncCollections.lanOnly));
     });
   });
 

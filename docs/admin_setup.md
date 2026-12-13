@@ -1,7 +1,7 @@
 # Super admin setup
 
 This app ships a hidden super-admin panel that lets an operator approve
-businesses, manage each shop's licence (enabled, expiry, features, forced
+businesses, manage each shop's license (enabled, expiry, features, forced
 PINs, notice), see every installation and block a device.
 
 The panel is reached by **long-pressing the "About" row in Settings**.
@@ -101,11 +101,11 @@ cached list. Nothing in the panel keeps a live listener open.
 | Screen        | What it shows / does |
 | ------------- | -------------------- |
 | Shops         | Every shop, businesses awaiting review first. Search by name, code, owner or phone; filter All / Pending / Active / Expiring / Expired / Disabled / Rejected. |
-| Shop detail   | Approve / reject the business; enable / disable the shop; licence expiry (+30 d / +90 d / +1 year, set a date, remove); per-feature on/off and "force PIN"; a notice shown on the lock screen; members list; devices that reported this shop; totals of the last 7 days of usage. |
+| Shop detail   | Approve / reject the business; enable / disable the shop; license expiry (+30 d / +90 d / +1 year, set a date, remove); per-feature on/off and "force PIN"; a notice shown on the lock screen; members list; devices that reported this shop; totals of the last 7 days of usage. |
 | Devices       | Every install, most recently seen first (installs that never reported a time are listed last). Search by device, shop, user, model; filter All / Active (7 d) / Inactive / Blocked. |
 | Device detail | Last seen, first seen, app version, platform, model, user uid, shop (links to the shop), and **Block / Unblock**. |
 
-Licence extensions run in a transaction that reads the current server
+License extensions run in a transaction that reads the current server
 value: they add to the existing expiry while it is still in the future,
 otherwise they count from today. Expiries are stored as Firestore
 timestamps at 23:59:59 local time of the chosen day.
@@ -126,7 +126,7 @@ When a feature is disabled:
 - UI actions show an "[Feature] has been disabled by the administrator" dialog.
 - Background services (cloud sync, LAN sharing) refuse to start.
 
-### How a device computes its licence
+### How a device computes its license
 
 The app merges two docs into one `LicensePolicy`:
 
@@ -174,7 +174,7 @@ events older than 31 days are dropped.
 | Source               | Reads | Writes |
 | -------------------- | ----- | ------ |
 | Device report        | 0     | 1–3    |
-| Licence listeners    | ~2 + 1 per admin change | 0 |
+| License listeners    | ~2 + 1 per admin change | 0 |
 | Usage flush          | 0     | ~5–25 (one per flush that has events) |
 
 The admin panel costs one read per shop / device listed (once per

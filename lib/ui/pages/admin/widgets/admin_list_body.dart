@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:flutter/material.dart';
 
 import '../../../design_system/app_tokens.dart';
@@ -41,20 +39,16 @@ class AdminListBody extends StatefulWidget {
 
 class _AdminListBodyState extends State<AdminListBody> {
   final _controller = TextEditingController();
-  Timer? _debounce;
 
   @override
   void dispose() {
-    _debounce?.cancel();
     _controller.dispose();
     super.dispose();
   }
 
+  // AppSearchField debounces typing itself.
   void _onChanged(String value) {
-    _debounce?.cancel();
-    _debounce = Timer(const Duration(milliseconds: 220), () {
-      widget.onQueryChanged(value.trim().toLowerCase());
-    });
+    widget.onQueryChanged(value.trim().toLowerCase());
   }
 
   @override

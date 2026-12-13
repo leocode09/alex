@@ -15,14 +15,9 @@ final stockSheetProvider = FutureProvider<StockSheet>((ref) async {
   final products = await ref.watch(productsProvider.future);
   final movements = await ref.watch(inventoryMovementsProvider.future);
 
-  DateTime? historyStart;
-  if (movements.length >= InventoryMovementRepository.maxEntries) {
-    for (final movement in movements) {
-      if (historyStart == null || movement.createdAt.isBefore(historyStart)) {
-        historyStart = movement.createdAt;
-      }
-    }
-  }
+  // Days before the oldest kept movement may be incomplete once the log
+  // has been pruned.
+  final historyStart = InventoryMovementRepository.historyStart(movements);
 
   return StockSheet.build(
     products: products,

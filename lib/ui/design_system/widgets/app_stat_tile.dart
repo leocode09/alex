@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../app_tokens.dart';
+import '../app_typography.dart';
 import '../app_theme_extensions.dart';
 import 'app_panel.dart';
 
@@ -50,10 +51,13 @@ class AppStatTile extends StatelessWidget {
           const SizedBox(height: AppTokens.space1),
           Text(
             value,
-            style: Theme.of(context).textTheme.headlineSmall?.copyWith(
-                  fontWeight: FontWeight.w800,
-                  fontFamily: 'IBMPlexMono',
-                ),
+            // IBMPlexMono ships 500/600 only.
+            style: AppType.numeric(
+              fontSize:
+                  Theme.of(context).textTheme.headlineSmall?.fontSize ?? 24,
+              fontWeight: FontWeight.w600,
+              color: Theme.of(context).colorScheme.onSurface,
+            ),
           ),
           if (subtitle != null && subtitle!.isNotEmpty) ...[
             const SizedBox(height: 4),

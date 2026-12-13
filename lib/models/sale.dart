@@ -1,3 +1,20 @@
+/// The payment methods checkout offers, in display order. Receipts keep
+/// whatever string they were saved with (older phones wrote others, such
+/// as 'Other'), so never assume a sale's method is in this list.
+const List<String> kPaymentMethods = [
+  kPaymentCash,
+  kPaymentCard,
+  kPaymentMobileMoney,
+  kPaymentPayLater,
+];
+
+const String kPaymentCash = 'Cash';
+const String kPaymentCard = 'Card';
+const String kPaymentMobileMoney = 'Mobile Money';
+
+/// Nothing paid at checkout: the whole total is due from the customer.
+const String kPaymentPayLater = 'Pay Later';
+
 class Sale {
   final String id;
   final List<SaleItem> items;
@@ -54,6 +71,87 @@ class Sale {
       items.map((item) => item.productId).toSet().length;
 
   static const Object _keep = Object();
+
+  /// Whether this sale was paid in full at the till (not through later
+  /// repayments): not Pay Later, no repayment recorded against it
+  /// ([repaid], from the payment log), and for Cash the cash handed over
+  /// covered the total (a part-cash checkout that was repaid later looks
+  /// paid in full but was not paid up front).
+  bool paidInFullAtCheckout({bool repaid = false}) {
+    if (!isPaidInFull || repaid || paymentMethod == kPaymentPayLater) {
+      return false;
+    }
+    final cash = cashReceived;
+    if (paymentMethod == kPaymentCash &&
+        cash != null &&
+        cash + 0.000001 < total) {
+      return false;
+    }
+    return true;
+  }
+
+  /// This sale with its lines replaced (a receipt edit), keeping the money
+  /// consistent: applied credit is capped at the new subtotal, the total
+  /// is subtotal minus credit, a sale paid in full at the till
+  /// ([paidInFullAtCheckout]) stays paid in full, and any other sale
+  /// (Pay Later, part-paid, or settled through repayments, [repaid]) keeps
+  /// what was paid, capped at the new total, so added items are booked as
+  /// due. Cash change follows the new total.
+  Sale withEditedItems(List<SaleItem> newItems, {bool repaid = false}) {
+    final subtotal =
+        newItems.fold<double>(0.0, (sum, item) => sum + item.subtotal);
+    final credit = creditApplied > subtotal ? subtotal : creditApplied;
+    final newTotal = subtotal - credit;
+    final wasPaidInFull = paidInFullAtCheckout(repaid: repaid);
+    final paid = wasPaidInFull
+        ? newTotal
+        : (amountPaid < newTotal ? amountPaid : newTotal);
+    final cash = paymentMethod == kPaymentCash ? cashReceived : null;
+    return copyWith(
+      items: newItems,
+      total: newTotal,
+      creditApplied: credit,
+      amountPaid: paid,
+      cashReceived: cash,
+      change: cash != null && cash >= newTotal ? cash - newTotal : null,
+    );
+  }
+
+  /// Methods this receipt may be switched to in the details editor.
+  ///
+  /// * While money is still due the method is locked: a payment has to be
+  ///   recorded first (the amount due belongs to the payment log, and
+  ///   relabelling it as Card or Cash would hide it).
+  /// * A sale paid in full may move between the paid methods, never to
+  ///   Pay Later: that would book money already collected as due again.
+  ///   Whether a "paid" sale was really paid at checkout cannot be proven
+  ///   (older versions raised `amountPaid` on repayment without writing a
+  ///   payment log entry, and let any method be relabelled), so a sale
+  ///   rung up with the wrong method is deleted and rung up again.
+  ///
+  /// The current method is always included, so a legacy value ('Other')
+  /// still shows.
+  List<String> switchablePaymentMethods() {
+    if (!isPaidInFull) return [paymentMethod];
+    return <String>{
+      for (final m in kPaymentMethods)
+        if (m != kPaymentPayLater) m,
+      paymentMethod,
+    }.toList();
+  }
+
+  /// This sale relabelled as paid by [method] (see
+  /// [switchablePaymentMethods]); what was paid is kept. Leaving Cash
+  /// drops the cash and change figures.
+  Sale withPaymentMethod(String method) {
+    if (method == paymentMethod) return this;
+    final keepCash = method == kPaymentCash && paymentMethod == kPaymentCash;
+    return copyWith(
+      paymentMethod: method,
+      cashReceived: keepCash ? cashReceived : null,
+      change: keepCash ? change : null,
+    );
+  }
 
   Sale copyWith({
     String? id,

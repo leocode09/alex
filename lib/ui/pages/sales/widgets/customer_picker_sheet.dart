@@ -3,11 +3,13 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../../models/customer.dart';
 import '../../../../providers/customer_provider.dart';
+import '../../../../providers/receipt_provider.dart';
+import '../../../../utils/money_format.dart';
 import '../../../design_system/app_theme_extensions.dart';
 import '../../../design_system/app_tokens.dart';
 import '../../../design_system/widgets/app_panel.dart';
 import '../../../design_system/widgets/app_search_field.dart';
-import '../../customers/customer_list_page.dart';
+import '../../customers/widgets/customer_editor_sheet.dart';
 
 /// Bottom sheet for selecting an existing customer or creating a new one.
 /// Returns the chosen [Customer], or null if cancelled.
@@ -42,6 +44,7 @@ class _CustomerPickerSheetState extends ConsumerState<_CustomerPickerSheet> {
   Widget build(BuildContext context) {
     final extras = context.appExtras;
     final customersAsync = ref.watch(customersProvider);
+    ref.watch(moneyFormatProvider);
     final height = MediaQuery.of(context).size.height * 0.75;
 
     return Padding(
@@ -70,7 +73,7 @@ class _CustomerPickerSheetState extends ConsumerState<_CustomerPickerSheet> {
                   onPressed: () async {
                     final created = await showCustomerEditorSheet(context,
                         ref: ref);
-                    if (created != null && mounted) {
+                    if (created != null && context.mounted) {
                       Navigator.pop(context, created);
                     }
                   },
@@ -114,7 +117,7 @@ class _CustomerPickerSheetState extends ConsumerState<_CustomerPickerSheet> {
                           contentPadding: EdgeInsets.zero,
                           onTap: () => Navigator.pop(context, c),
                           leading: CircleAvatar(
-                            backgroundColor: AppTokens.paperAlt,
+                            backgroundColor: extras.panelAlt,
                             child: Text(
                               c.name.isEmpty
                                   ? '?'
@@ -149,7 +152,7 @@ class _CustomerPickerSheetState extends ConsumerState<_CustomerPickerSheet> {
                                         width: AppTokens.border),
                                   ),
                                   child: Text(
-                                    '\$${c.creditBalance.toStringAsFixed(2)}',
+                                    formatMoney(c.creditBalance),
                                     style: TextStyle(
                                       color: extras.success,
                                       fontWeight: FontWeight.w700,

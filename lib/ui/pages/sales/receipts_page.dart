@@ -3,20 +3,27 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
-import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import '../../../models/sale.dart';
 import '../../../providers/customer_provider.dart';
 import '../../../providers/sale_provider.dart';
-import '../../../providers/printer_provider.dart';
 import '../../../helpers/pin_protection.dart';
 import '../../../services/cloud/cloud_history_service.dart';
 import '../../../services/pin_service.dart';
-import '../customers/customer_management_page.dart';
+import '../../../providers/receipt_provider.dart';
+import '../../../utils/money_format.dart';
+import '../../design_system/app_theme_extensions.dart';
+import '../../design_system/app_tokens.dart';
+import '../customers/widgets/customer_repayment_dialog.dart';
+import '../../widgets/printer_picker_dialog.dart';
 import 'receipt_preview_page.dart';
 import 'widgets/customer_picker_sheet.dart';
 
 class ReceiptsTab extends ConsumerStatefulWidget {
-  const ReceiptsTab({super.key});
+  const ReceiptsTab({super.key, this.pinVerified = false});
+
+  /// The Sales page already asked the sales-history PIN for this visit to
+  /// the tab, so opening a receipt does not ask again.
+  final bool pinVerified;
 
   @override
   ConsumerState<ReceiptsTab> createState() => _ReceiptsTabState();
@@ -46,6 +53,10 @@ class _ReceiptsTabState extends ConsumerState<ReceiptsTab> {
   // Incremental reveal so the list never builds thousands of rows at once.
   static const int _pageSize = 30;
   int _visibleLimit = _pageSize;
+
+  /// Receipts matching the search at the last build: the list stops
+  /// growing once all are shown.
+  int _lastFilteredCount = 0;
 
   // On-demand cloud history for receipts older than the local window.
   bool _cloudAvailable = false;
@@ -79,7 +90,8 @@ class _ReceiptsTabState extends ConsumerState<ReceiptsTab> {
   void _onScroll() {
     if (!_scrollController.hasClients) return;
     final pos = _scrollController.position;
-    if (pos.pixels >= pos.maxScrollExtent - 400) {
+    if (pos.pixels >= pos.maxScrollExtent - 400 &&
+        _visibleLimit < _lastFilteredCount) {
       setState(() => _visibleLimit += _pageSize);
     }
   }
@@ -144,6 +156,8 @@ class _ReceiptsTabState extends ConsumerState<ReceiptsTab> {
   @override
   Widget build(BuildContext context) {
     final salesAsync = ref.watch(salesProvider);
+    ref.watch(moneyFormatProvider);
+    final extras = context.appExtras;
 
     return Column(
       children: [
@@ -231,12 +245,16 @@ class _ReceiptsTabState extends ConsumerState<ReceiptsTab> {
         ),
         Expanded(
           child: salesAsync.when(
+            skipLoadingOnReload: true,
+            skipLoadingOnRefresh: true,
             data: (localSales) {
+              final localIds = {for (final s in localSales) s.id};
               final sales = _combined(localSales);
               if (sales.isEmpty) {
                 return const Center(child: Text('No receipts found'));
               }
               final filteredSales = _filterSales(sales, _searchQuery);
+              _lastFilteredCount = filteredSales.length;
               if (filteredSales.isEmpty) {
                 return Center(
                   child: Text(
@@ -252,34 +270,38 @@ class _ReceiptsTabState extends ConsumerState<ReceiptsTab> {
                 itemCount: visible.length,
                 itemBuilder: (context, index) {
                   final sale = visible[index];
+                  // A receipt fetched from the cloud archive that this
+                  // phone does not hold: view and reprint only.
+                  final cloudOnly = !localIds.contains(sale.id);
                   return Card(
-                    margin:
-                        const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                    margin: const EdgeInsets.symmetric(
+                        horizontal: AppTokens.space3,
+                        vertical: AppTokens.space1),
                     child: InkWell(
                       onTap: () async {
-                        final allowed = await PinProtection.requirePinIfNeeded(
-                          context,
-                          isRequired: () =>
-                              PinService().isPinRequiredForViewSalesHistory(),
-                          title: 'Sales History',
-                          subtitle: 'Enter PIN to view receipt',
-                        );
-                        if (!allowed) {
-                          return;
-                        }
-                        if (!context.mounted) {
-                          return;
+                        if (!widget.pinVerified) {
+                          final allowed =
+                              await PinProtection.requirePinIfNeeded(
+                            context,
+                            isRequired: () => PinService()
+                                .isPinRequired(PinKeys.viewSalesHistory),
+                            title: 'Sales History',
+                            subtitle: 'Enter PIN to view receipt',
+                          );
+                          if (!allowed || !context.mounted) return;
                         }
                         Navigator.push(
                           context,
                           MaterialPageRoute(
-                            builder: (context) =>
-                                ReceiptPreviewPage(sale: sale),
+                            builder: (context) => ReceiptPreviewPage(
+                              sale: sale,
+                              readOnly: cloudOnly,
+                            ),
                           ),
                         );
                       },
                       child: Padding(
-                        padding: const EdgeInsets.all(16.0),
+                        padding: const EdgeInsets.all(AppTokens.space3),
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
@@ -294,9 +316,9 @@ class _ReceiptsTabState extends ConsumerState<ReceiptsTab> {
                                         WrapCrossAlignment.center,
                                     children: [
                                       Text(
-                                        '\$${sale.total.toStringAsFixed(2)}',
+                                        formatMoney(sale.total),
                                         style: const TextStyle(
-                                            fontWeight: FontWeight.bold,
+                                            fontWeight: FontWeight.w700,
                                             fontSize: 16),
                                       ),
                                       if (sale.amountDue > 0.000001)
@@ -304,8 +326,11 @@ class _ReceiptsTabState extends ConsumerState<ReceiptsTab> {
                                     ],
                                   ),
                                 ),
+                                // Not on cloud-archive copies: this phone
+                                // has nothing due on them to settle.
                                 if (sale.amountDue > 0.000001 &&
-                                    sale.customerId != null)
+                                    sale.customerId != null &&
+                                    !cloudOnly)
                                   IconButton(
                                     visualDensity: VisualDensity.compact,
                                     tooltip: 'Receive payment',
@@ -317,7 +342,7 @@ class _ReceiptsTabState extends ConsumerState<ReceiptsTab> {
                                 Text(
                                   _fmtMonthDayTime.format(sale.createdAt),
                                   style: TextStyle(
-                                      color: Colors.grey[600], fontSize: 12),
+                                      color: extras.muted, fontSize: 12),
                                 ),
                               ],
                             ),
@@ -330,17 +355,17 @@ class _ReceiptsTabState extends ConsumerState<ReceiptsTab> {
                                   '${sale.totalProducts} '
                                   '${sale.totalProducts == 1 ? 'product' : 'products'}'
                                   ' \u00B7 ${sale.paymentMethod}',
-                                  style: TextStyle(color: Colors.grey[600]),
+                                  style: TextStyle(color: extras.muted),
                                 ),
                                 Builder(builder: (_) {
                                   final profit = _computeSaleProfit(sale);
                                   if (profit == null) return const SizedBox.shrink();
                                   return Text(
-                                    'Profit: \$${profit.toStringAsFixed(2)}',
+                                    'Profit: ${formatMoney(profit)}',
                                     style: TextStyle(
                                       color: profit >= 0
-                                          ? Colors.green[700]
-                                          : Colors.red[700],
+                                          ? extras.success
+                                          : extras.danger,
                                       fontSize: 12,
                                       fontWeight: FontWeight.w600,
                                     ),
@@ -350,9 +375,10 @@ class _ReceiptsTabState extends ConsumerState<ReceiptsTab> {
                             ),
                             const SizedBox(height: 4),
                             Text(
-                              'PIN Reference: #${_shortReceiptRef(sale.id)}',
+                              'Receipt #${_shortReceiptRef(sale.id)}'
+                              '${cloudOnly ? ' \u00B7 cloud archive' : ''}',
                               style: TextStyle(
-                                color: Colors.grey[700],
+                                color: extras.muted,
                                 fontSize: 12,
                                 fontWeight: FontWeight.w500,
                               ),
@@ -448,7 +474,7 @@ class _ReceiptsTabState extends ConsumerState<ReceiptsTab> {
       sale.paymentMethod,
       sale.total.toStringAsFixed(2),
       sale.total.toStringAsFixed(0),
-      '\$${sale.total.toStringAsFixed(2)}',
+      formatMoney(sale.total),
       sale.customerId ?? '',
       sale.employeeId,
       itemNames,
@@ -492,7 +518,7 @@ class _ReceiptsTabState extends ConsumerState<ReceiptsTab> {
   Future<void> _collectCustomerPayment() async {
     final allowed = await PinProtection.requirePinIfNeeded(
       context,
-      isRequired: () => PinService().isPinRequiredForEditCustomer(),
+      isRequired: () => PinService().isPinRequired(PinKeys.editCustomer),
       title: 'Receive Payment',
       subtitle: 'Enter PIN to record customer payment',
     );
@@ -524,7 +550,7 @@ class _ReceiptsTabState extends ConsumerState<ReceiptsTab> {
     if (customerId == null) return;
     final allowed = await PinProtection.requirePinIfNeeded(
       context,
-      isRequired: () => PinService().isPinRequiredForEditCustomer(),
+      isRequired: () => PinService().isPinRequired(PinKeys.editCustomer),
       title: 'Receive Payment',
       subtitle: 'Enter PIN to record customer payment',
     );
@@ -557,180 +583,23 @@ class _DuePill extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final danger = context.appExtras.danger;
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
       decoration: BoxDecoration(
-        color: const Color(0xFFFFE5E5),
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: const Color(0xFFE57373)),
+        color: danger.withValues(alpha: 0.1),
+        borderRadius: BorderRadius.circular(AppTokens.radiusS),
+        border: Border.all(
+            color: danger.withValues(alpha: 0.5), width: AppTokens.border),
       ),
       child: Text(
-        'DUE \$${amount.toStringAsFixed(2)}',
-        style: const TextStyle(
-          color: Color(0xFFC62828),
-          fontWeight: FontWeight.w800,
+        'DUE ${formatMoney(amount)}',
+        style: TextStyle(
+          color: danger,
+          fontWeight: FontWeight.w700,
           fontSize: 11,
         ),
       ),
-    );
-  }
-}
-
-class PrinterDialog extends ConsumerStatefulWidget {
-  const PrinterDialog({super.key});
-
-  @override
-  ConsumerState<PrinterDialog> createState() => _PrinterDialogState();
-}
-
-class _PrinterDialogState extends ConsumerState<PrinterDialog> {
-  bool _isConnecting = false;
-  String? _error;
-
-  @override
-  void initState() {
-    super.initState();
-    _startScan();
-  }
-
-  Future<void> _startScan() async {
-    try {
-      setState(() => _error = null);
-      await ref.read(printerServiceProvider).startScan();
-    } catch (e) {
-      if (mounted) {
-        setState(() => _error = e.toString());
-      }
-    }
-  }
-
-  @override
-  void dispose() {
-    // Use read to avoid watching in dispose
-    ref.read(printerServiceProvider).stopScan();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final printerService = ref.watch(printerServiceProvider);
-
-    return AlertDialog(
-      title: const Text('Select Printer'),
-      content: SizedBox(
-        width: double.maxFinite,
-        height: 300,
-        child: Column(
-          children: [
-            if (_error != null)
-              Padding(
-                padding: const EdgeInsets.all(8.0),
-                child: Text(_error!, style: const TextStyle(color: Colors.red)),
-              ),
-            if (_isConnecting)
-              const Expanded(child: Center(child: CircularProgressIndicator()))
-            else
-              Expanded(
-                child: StreamBuilder<BluetoothAdapterState>(
-                  stream: printerService.adapterState,
-                  initialData: BluetoothAdapterState.unknown,
-                  builder: (context, stateSnapshot) {
-                    if (stateSnapshot.data != BluetoothAdapterState.on) {
-                      return Center(
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            const Icon(Icons.bluetooth_disabled,
-                                size: 48, color: Colors.grey),
-                            const SizedBox(height: 16),
-                            Text(
-                                'Bluetooth is ${stateSnapshot.data?.name ?? "unknown"}'),
-                            if (stateSnapshot.data == BluetoothAdapterState.off)
-                              TextButton(
-                                onPressed: _startScan,
-                                child: const Text('Turn On & Scan'),
-                              ),
-                          ],
-                        ),
-                      );
-                    }
-
-                    return StreamBuilder<List<ScanResult>>(
-                      stream: printerService.scanResults,
-                      builder: (context, snapshot) {
-                        if (!snapshot.hasData) {
-                          return const Center(
-                              child: CircularProgressIndicator());
-                        }
-
-                        final results = snapshot.data!
-                            .where((r) => r.device.platformName.isNotEmpty)
-                            .toList();
-
-                        if (results.isEmpty) {
-                          return Center(
-                            child: Column(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                const Text('No devices found'),
-                                TextButton(
-                                  onPressed: _startScan,
-                                  child: const Text('Retry Scan'),
-                                ),
-                              ],
-                            ),
-                          );
-                        }
-
-                        return ListView.builder(
-                          itemCount: results.length,
-                          itemBuilder: (context, index) {
-                            final result = results[index];
-                            final device = result.device;
-                            return ListTile(
-                              leading: const Icon(Icons.print),
-                              title: Text(device.platformName),
-                              subtitle: Text(device.remoteId.toString()),
-                              onTap: () async {
-                                final navigator = Navigator.of(context);
-                                final messenger =
-                                    ScaffoldMessenger.of(context);
-                                setState(() => _isConnecting = true);
-                                try {
-                                  await printerService.connect(device);
-                                  if (!mounted) return;
-                                  navigator.pop();
-                                  messenger.showSnackBar(
-                                    SnackBar(
-                                        content: Text(
-                                            'Connected to ${device.platformName}')),
-                                  );
-                                } catch (e) {
-                                  if (mounted) {
-                                    setState(() {
-                                      _isConnecting = false;
-                                      _error = 'Connection failed: $e';
-                                    });
-                                  }
-                                }
-                              },
-                            );
-                          },
-                        );
-                      },
-                    );
-                  },
-                ),
-              ),
-          ],
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(context),
-          child: const Text('Close'),
-        ),
-      ],
     );
   }
 }

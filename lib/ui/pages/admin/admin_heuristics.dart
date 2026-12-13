@@ -1,6 +1,6 @@
 import 'package:intl/intl.dart';
 
-import '../../../helpers/identity_labels.dart';
+import '../../../helpers/display_format.dart';
 import '../../../models/account_state.dart';
 import '../../../models/license_policy.dart';
 
@@ -8,8 +8,8 @@ import '../../../models/license_policy.dart';
 /// matching how the app's account gate reads it).
 enum ShopApproval { approved, pending, rejected }
 
-/// Licence state of an approved shop.
-enum ShopLicence { active, expiringSoon, expired, disabled }
+/// License state of an approved shop.
+enum ShopLicense { active, expiringSoon, expired, disabled }
 
 /// The one small set of helpers the admin pages share to derive labels
 /// from raw Firestore maps.
@@ -21,8 +21,9 @@ class AdminHeuristics {
   /// A device not seen for this long is shown as inactive.
   static const Duration inactiveWindow = Duration(days: 7);
 
-  static final NumberFormat _money =
-      NumberFormat.currency(symbol: '\$', decimalDigits: 2);
+  /// Usage amounts are in the shop's own currency, which the admin panel
+  /// does not load, so they show as plain numbers without a symbol.
+  static final NumberFormat _amount = NumberFormat('#,##0.00');
 
   static DateTime? parseTs(Object? raw) => LicensePolicy.parseTimestamp(raw);
 
@@ -42,25 +43,25 @@ class AdminHeuristics {
     }
   }
 
-  static ShopLicence shopLicence(Map<String, dynamic> data, {DateTime? now}) {
-    if (data['enabled'] == false) return ShopLicence.disabled;
+  static ShopLicense shopLicense(Map<String, dynamic> data, {DateTime? now}) {
+    if (data['enabled'] == false) return ShopLicense.disabled;
     final expiry = parseTs(data['licenseExpiresAt']);
-    if (expiry == null) return ShopLicence.active;
+    if (expiry == null) return ShopLicense.active;
     final at = now ?? DateTime.now();
-    if (expiry.isBefore(at)) return ShopLicence.expired;
+    if (expiry.isBefore(at)) return ShopLicense.expired;
     if (expiry.difference(at) <= expiringSoonWindow) {
-      return ShopLicence.expiringSoon;
+      return ShopLicense.expiringSoon;
     }
-    return ShopLicence.active;
+    return ShopLicense.active;
   }
 
   static bool isDeleted(Map<String, dynamic> data) => data['deleted'] == true;
 
   static DateTime? lastSeen(Map<String, dynamic> data) =>
-      parseTs(data['lastSeenAt']) ?? parseTs(data['lastSeenAtIso']);
+      parseTs(data['lastSeenAt']);
 
   static String deviceName(Map<String, dynamic> data) =>
-      IdentityLabels.deviceDisplayName(data);
+      DisplayFormat.deviceName(data);
 
   /// Sorts most recently seen first; devices never seen go last.
   static int compareLastSeenDesc(
@@ -91,5 +92,5 @@ class AdminHeuristics {
     return fmtDate(at);
   }
 
-  static String fmtMoneyFromCents(int cents) => _money.format(cents / 100);
+  static String fmtAmountFromCents(int cents) => _amount.format(cents / 100);
 }

@@ -79,11 +79,15 @@ class Expense {
     return null;
   }
 
+  static const Object _keep = Object();
+
+  /// A copy with the given fields replaced; pass `note: null` to clear the
+  /// note.
   Expense copyWith({
     String? id,
     String? title,
     double? amount,
-    String? note,
+    Object? note = _keep,
     DateTime? createdAt,
     DateTime? updatedAt,
   }) {
@@ -91,7 +95,7 @@ class Expense {
       id: id ?? this.id,
       title: title ?? this.title,
       amount: amount ?? this.amount,
-      note: note ?? this.note,
+      note: identical(note, _keep) ? this.note : note as String?,
       createdAt: createdAt ?? this.createdAt,
       updatedAt: updatedAt ?? this.updatedAt,
     );

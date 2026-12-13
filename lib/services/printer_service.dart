@@ -1,15 +1,18 @@
 import 'dart:async';
 import 'dart:io';
-import 'package:flutter_blue_plus/flutter_blue_plus.dart';
+
 import 'package:esc_pos_utils/esc_pos_utils.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import '../models/sale.dart';
-import 'package:intl/intl.dart';
 
+import '../models/sale.dart';
 import '../providers/receipt_provider.dart';
 import '../repositories/customer_repository.dart';
+import '../utils/money_format.dart';
 import 'bonus_rule_service.dart';
+import 'receipt_document.dart';
 
 class PrinterService {
   // Persisted id/name of the last printer we connected to, so we can silently
@@ -22,12 +25,39 @@ class PrinterService {
   BluetoothCharacteristic? _writeCharacteristic;
   bool _useWriteWithoutResponse = false;
 
-  BluetoothDevice? get connectedDevice => _connectedDevice;
+  StreamSubscription<BluetoothConnectionState>? _connectionSub;
+
+  /// Bytes per BLE write. Fixed at 20 (the default BLE MTU of 23 minus
+  /// the 3-byte ATT header): cheap thermal printers silently drop bytes
+  /// from bigger bursts sent without response, so a larger MTU-based size
+  /// stays off until it has been tested on real printers.
+  static const int chunkSize = 20;
+
+  /// Print jobs run one at a time: back-to-back auto-prints, or an
+  /// auto-print plus a manual reprint, must not interleave BLE writes.
+  Future<void> _jobTail = Future<void>.value();
+
+  /// One shared reconnect for concurrent callers.
+  Future<void>? _readying;
+
+  Future<T> _enqueue<T>(Future<T> Function() job) {
+    final result = _jobTail.then((_) => job());
+    _jobTail = result.then<void>((_) {}, onError: (_) {});
+    return result;
+  }
+
+  /// Whether a printer was ever paired on this device (auto-print stays
+  /// silent in shops without one).
+  Future<bool> hasKnownPrinter() async {
+    if (_connectedDevice != null) return true;
+    final prefs = await SharedPreferences.getInstance();
+    return (prefs.getString(_kLastPrinterId) ?? '').isNotEmpty;
+  }
+
   bool get isConnected =>
       _connectedDevice != null && _connectedDevice!.isConnected;
 
   Stream<List<ScanResult>> get scanResults => FlutterBluePlus.scanResults;
-  Stream<bool> get isScanning => FlutterBluePlus.isScanning;
   Stream<BluetoothAdapterState> get adapterState =>
       FlutterBluePlus.adapterState;
 
@@ -53,7 +83,7 @@ class PrinterService {
             await FlutterBluePlus.turnOn();
           }
         } catch (e) {
-          print('Could not turn on Bluetooth: $e');
+          debugPrint('Could not turn on Bluetooth: $e');
         }
       }
 
@@ -76,12 +106,13 @@ class PrinterService {
       await device.connect(autoConnect: false);
       _connectedDevice = device;
 
-      // Request MTU for faster transmission (optional, may fail on some devices)
+      // Request MTU for faster transmission (optional, may fail on some
+      // devices). Writes stay at [chunkSize] whatever is negotiated.
       if (Platform.isAndroid) {
         try {
           await device.requestMtu(512);
         } catch (e) {
-          print('MTU request failed (non-critical): $e');
+          debugPrint('MTU request failed (non-critical): $e');
         }
       }
 
@@ -94,7 +125,8 @@ class PrinterService {
       await _rememberDevice(device);
 
       // Listen for disconnection
-      device.connectionState.listen((state) {
+      await _connectionSub?.cancel();
+      _connectionSub = device.connectionState.listen((state) {
         if (state == BluetoothConnectionState.disconnected) {
           _connectedDevice = null;
           _writeCharacteristic = null;
@@ -102,12 +134,14 @@ class PrinterService {
         }
       });
     } catch (e) {
-      print('Connection error: $e');
+      debugPrint('Connection error: $e');
       rethrow;
     }
   }
 
   Future<void> disconnect() async {
+    await _connectionSub?.cancel();
+    _connectionSub = null;
     if (_connectedDevice != null) {
       await _connectedDevice!.disconnect();
       _connectedDevice = null;
@@ -116,13 +150,29 @@ class PrinterService {
     }
   }
 
+  /// Name of the printer this device last used, or null.
+  Future<String?> lastPrinterName() async {
+    final prefs = await SharedPreferences.getInstance();
+    if ((prefs.getString(_kLastPrinterId) ?? '').isEmpty) return null;
+    final name = prefs.getString(_kLastPrinterName) ?? '';
+    return name.isEmpty ? 'Bluetooth printer' : name;
+  }
+
+  /// Disconnects and forgets the remembered printer (auto-print stops).
+  Future<void> forgetPrinter() async {
+    await disconnect();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_kLastPrinterId);
+    await prefs.remove(_kLastPrinterName);
+  }
+
   Future<void> _rememberDevice(BluetoothDevice device) async {
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(_kLastPrinterId, device.remoteId.str);
       await prefs.setString(_kLastPrinterName, device.platformName);
     } catch (e) {
-      print('Could not persist last printer: $e');
+      debugPrint('Could not persist last printer: $e');
     }
   }
 
@@ -135,7 +185,7 @@ class PrinterService {
       if (id == null || id.isEmpty) return null;
       return BluetoothDevice.fromId(id);
     } catch (e) {
-      print('Could not load last printer: $e');
+      debugPrint('Could not load last printer: $e');
       return null;
     }
   }
@@ -149,7 +199,7 @@ class PrinterService {
         await connect(device);
         return;
       } catch (e) {
-        print('Connect attempt $attempt/$attempts failed: $e');
+        debugPrint('Connect attempt $attempt/$attempts failed: $e');
         if (attempt == attempts) rethrow;
         await Future.delayed(Duration(milliseconds: 400 * attempt));
       }
@@ -160,7 +210,10 @@ class PrinterService {
   /// before printing. Transparently reconnects to the current or last-used
   /// printer when the link has dropped — the common cause of "it stopped
   /// printing". Throws only when no printer has ever been connected.
-  Future<void> _ensureReady() async {
+  Future<void> _ensureReady() =>
+      _readying ??= _ensureReadyNow().whenComplete(() => _readying = null);
+
+  Future<void> _ensureReadyNow() async {
     final current = _connectedDevice;
     if (current != null &&
         current.isConnected &&
@@ -216,9 +269,9 @@ class PrinterService {
 
     // Log all services and characteristics for debugging
     for (var service in services) {
-      print('Service: ${service.uuid}');
+      debugPrint('Service: ${service.uuid}');
       for (var characteristic in service.characteristics) {
-        print(
+        debugPrint(
             '  Characteristic: ${characteristic.uuid}, props: ${characteristic.properties}');
       }
     }
@@ -240,7 +293,7 @@ class PrinterService {
           if (isKnownChar || isKnownService) {
             _writeCharacteristic = characteristic;
             _useWriteWithoutResponse = props.writeWithoutResponse;
-            print(
+            debugPrint(
                 'Using known printer characteristic: ${characteristic.uuid} (writeWithoutResponse: $_useWriteWithoutResponse)');
             return;
           }
@@ -260,7 +313,7 @@ class PrinterService {
     if (fallbackCharacteristic != null) {
       _writeCharacteristic = fallbackCharacteristic;
       _useWriteWithoutResponse = fallbackUseWithoutResponse;
-      print(
+      debugPrint(
           'Using fallback characteristic: ${fallbackCharacteristic.uuid} (writeWithoutResponse: $_useWriteWithoutResponse)');
       return;
     }
@@ -268,341 +321,158 @@ class PrinterService {
     throw Exception('No write characteristic found');
   }
 
-  Future<void> printReceipt(
+  /// Prints [sale] as one queued job that also numbers the copy: the
+  /// next print number is read, the receipt printed (with a REPRINT label
+  /// from the second copy on) and the number recorded, all inside the job.
+  /// So an auto-print and a manual Print fired together can never both
+  /// claim the original. Returns the number printed.
+  Future<int> printNumbered(
     Sale sale,
     ReceiptSettings settings, {
-    int printNumber = 1,
-  }) async {
+    required Future<int> Function() nextNumber,
+    required Future<void> Function(int printNumber) markPrinted,
+  }) =>
+      _enqueue(() async {
+        final number = await nextNumber();
+        final override = debugPrintOverride;
+        if (override != null) {
+          await override(sale, settings, number);
+        } else {
+          await _printReceiptNow(sale, settings, number);
+        }
+        await markPrinted(number);
+        return number;
+      });
+
+  /// Tests replace the Bluetooth print with this.
+  @visibleForTesting
+  Future<void> Function(Sale sale, ReceiptSettings settings, int printNumber)?
+      debugPrintOverride;
+
+  Future<void> _printReceiptNow(
+    Sale sale,
+    ReceiptSettings settings,
+    int printNumber,
+  ) async {
     await _ensureReady();
+
+    final customerId = sale.customerId;
+    final customer = customerId == null
+        ? null
+        : await CustomerRepository().getCustomerById(customerId);
+    final bonusRule = await BonusRuleService().load();
+    final document = ReceiptDocument.build(
+      sale,
+      settings,
+      customer: customer,
+      bonusRuleEnabled: bonusRule.enabled,
+      money: MoneyFormat.current.printable,
+      fallbackShopName: accountShopName(),
+      printNumber: printNumber,
+    );
 
     final profile = await CapabilityProfile.load();
     final generator = Generator(PaperSize.mm58, profile);
-    List<int> bytes = [];
-
-    // ===== HEADER =====
-    // Shop name in double-height bold (single line for impact, no wasted
-    // double-width which often clips on 58mm). Address/phone are joined into
-    // a single centered line where possible to save paper.
-    bytes += generator.text(
-      settings.shopName.toUpperCase(),
-      styles: const PosStyles(
-        align: PosAlign.center,
-        height: PosTextSize.size2,
-        bold: true,
-      ),
-    );
-    final addressParts = <String>[
-      if (settings.addressLine1.isNotEmpty) settings.addressLine1,
-      if (settings.addressLine2.isNotEmpty) settings.addressLine2,
+    final bytes = <int>[
+      ...receiptBytes(generator, document),
+      ...generator.feed(2),
+      ...generator.cut(),
     ];
-    if (addressParts.isNotEmpty) {
-      bytes += generator.text(
-        addressParts.join(' · '),
-        styles: const PosStyles(align: PosAlign.center),
-      );
-    }
-    if (settings.phone.isNotEmpty) {
-      bytes += generator.text(
-        settings.phone,
-        styles: const PosStyles(align: PosAlign.center),
-      );
-    }
-
-    // ===== META: date · id, with print label inline when reprint =====
-    bytes += generator.hr(ch: '-');
-    final dateFormat = DateFormat('d MMM y HH:mm');
-    bytes += generator.row([
-      PosColumn(text: dateFormat.format(sale.createdAt), width: 8),
-      PosColumn(
-        text: '#${sale.id.substring(0, 6)}',
-        width: 4,
-        styles: const PosStyles(align: PosAlign.right),
-      ),
-    ]);
-    if (printNumber > 1) {
-      bytes += generator.text(
-        'REPRINT #$printNumber',
-        styles: const PosStyles(align: PosAlign.center, bold: true),
-      );
-    }
-
-    // ===== PARTIES (only when present) =====
-    final sellerLabel = sale.employeeId.trim();
-    final hasSeller =
-        sellerLabel.isNotEmpty && sellerLabel != 'default-employee';
-
-    String? customerName;
-    String? customerPhone;
-    String? customerEmail;
-    if (sale.customerId != null) {
-      final rawId = sale.customerId!;
-      final looksLikeId = rawId.startsWith('cust_');
-      customerName = rawId;
-      if (looksLikeId) {
-        final customer = await CustomerRepository().getCustomerById(rawId);
-        if (customer != null) {
-          customerName = customer.name;
-          customerPhone = customer.phone;
-          customerEmail = customer.email;
-        } else if (sale.customerNameSnapshot != null) {
-          customerName = sale.customerNameSnapshot;
-        }
-      }
-    }
-
-    if (hasSeller || customerName != null) {
-      bytes += generator.hr(ch: '-');
-      if (hasSeller && customerName != null) {
-        // Pack seller and customer onto a single row when both are short
-        // enough; otherwise fall back to two compact lines.
-        final sellerText = 'Seller: $sellerLabel';
-        final customerText = 'Customer: $customerName';
-        if (sellerText.length + customerText.length + 2 <= 32) {
-          bytes += generator.row([
-            PosColumn(text: sellerText, width: 6),
-            PosColumn(
-              text: customerText,
-              width: 6,
-              styles: const PosStyles(align: PosAlign.right),
-            ),
-          ]);
-        } else {
-          bytes += generator.text(sellerText);
-          bytes += generator.text(customerText);
-        }
-      } else if (hasSeller) {
-        bytes += generator.text('Seller: $sellerLabel');
-      } else if (customerName != null) {
-        bytes += generator.text('Customer: $customerName');
-      }
-      if ((customerPhone ?? '').isNotEmpty) {
-        bytes += generator.text('  $customerPhone');
-      }
-      if ((customerEmail ?? '').isNotEmpty) {
-        bytes += generator.text('  $customerEmail');
-      }
-    }
-
-    // ===== ITEMS =====
-    bytes += generator.hr(ch: '-');
-    for (var i = 0; i < sale.items.length; i++) {
-      final item = sale.items[i];
-      final numberedName = '${i + 1}. ${item.productName}';
-      // Compact single-line for quantity 1 with no per-unit discount; the
-      // unit price equals the line subtotal so showing both is redundant.
-      final canSingleLine = item.quantity == 1 &&
-          (item.discount == null || item.discount == 0);
-      if (canSingleLine) {
-        bytes += generator.row([
-          PosColumn(
-            text: numberedName,
-            width: 8,
-            styles: const PosStyles(bold: true),
-          ),
-          PosColumn(
-            text: '\$${item.subtotal.toStringAsFixed(2)}',
-            width: 4,
-            styles: const PosStyles(align: PosAlign.right, bold: true),
-          ),
-        ]);
-      } else {
-        bytes += generator.text(
-          numberedName,
-          styles: const PosStyles(bold: true),
-        );
-        bytes += generator.row([
-          PosColumn(
-            text: '  ${item.quantity} x \$${item.price.toStringAsFixed(2)}',
-            width: 8,
-          ),
-          PosColumn(
-            text: '\$${item.subtotal.toStringAsFixed(2)}',
-            width: 4,
-            styles: const PosStyles(align: PosAlign.right),
-          ),
-        ]);
-      }
-    }
-
-    // ===== TOTALS =====
-    bytes += generator.hr(ch: '-');
-
-    if (sale.creditApplied > 0) {
-      bytes += generator.row([
-        PosColumn(text: 'Subtotal', width: 6),
-        PosColumn(
-          text: '\$${(sale.total + sale.creditApplied).toStringAsFixed(2)}',
-          width: 6,
-          styles: const PosStyles(align: PosAlign.right),
-        ),
-      ]);
-      bytes += generator.row([
-        PosColumn(text: 'Credit applied', width: 6),
-        PosColumn(
-          text: '-\$${sale.creditApplied.toStringAsFixed(2)}',
-          width: 6,
-          styles: const PosStyles(align: PosAlign.right),
-        ),
-      ]);
-    }
-
-    bytes += generator.row([
-      PosColumn(
-        text: 'TOTAL',
-        width: 6,
-        styles: const PosStyles(bold: true, height: PosTextSize.size2),
-      ),
-      PosColumn(
-        text: '\$${sale.total.toStringAsFixed(2)}',
-        width: 6,
-        styles: const PosStyles(
-          align: PosAlign.right,
-          bold: true,
-          height: PosTextSize.size2,
-        ),
-      ),
-    ]);
-
-    // Payment line (skipped for Cash since Cash Received is shown below)
-    final isCash =
-        sale.paymentMethod == 'Cash' && sale.cashReceived != null;
-    if (!isCash) {
-      bytes += generator.row([
-        PosColumn(text: sale.paymentMethod, width: 6),
-        PosColumn(
-          text: '\$${sale.amountPaid.toStringAsFixed(2)}',
-          width: 6,
-          styles: const PosStyles(align: PosAlign.right),
-        ),
-      ]);
-    } else {
-      bytes += generator.row([
-        PosColumn(text: 'Cash Received', width: 6),
-        PosColumn(
-          text: '\$${sale.cashReceived!.toStringAsFixed(2)}',
-          width: 6,
-          styles: const PosStyles(align: PosAlign.right),
-        ),
-      ]);
-      if (sale.change != null && sale.change! > 0) {
-        bytes += generator.row([
-          PosColumn(
-            text: 'Change Due',
-            width: 6,
-            styles: const PosStyles(bold: true),
-          ),
-          PosColumn(
-            text: '\$${sale.change!.toStringAsFixed(2)}',
-            width: 6,
-            styles: const PosStyles(align: PosAlign.right, bold: true),
-          ),
-        ]);
-      }
-    }
-
-    // Pay Later / partial-payment summary: print Paid + Amount Due rows
-    // whenever the customer still owes money on this sale, regardless of
-    // payment method. Skip if the cash branch already covered the math.
-    final hasUnpaidBalance = !sale.isPaidInFull;
-    if (hasUnpaidBalance && !isCash) {
-      bytes += generator.row([
-        PosColumn(text: 'Paid', width: 6),
-        PosColumn(
-          text: '\$${sale.amountPaid.toStringAsFixed(2)}',
-          width: 6,
-          styles: const PosStyles(align: PosAlign.right),
-        ),
-      ]);
-      bytes += generator.row([
-        PosColumn(
-          text: 'Amount Due',
-          width: 6,
-          styles: const PosStyles(bold: true),
-        ),
-        PosColumn(
-          text: '\$${sale.amountDue.toStringAsFixed(2)}',
-          width: 6,
-          styles: const PosStyles(align: PosAlign.right, bold: true),
-        ),
-      ]);
-    } else if (hasUnpaidBalance && isCash) {
-      // Cash undercharge → still surface the outstanding balance.
-      bytes += generator.row([
-        PosColumn(
-          text: 'Amount Due',
-          width: 6,
-          styles: const PosStyles(bold: true),
-        ),
-        PosColumn(
-          text: '\$${sale.amountDue.toStringAsFixed(2)}',
-          width: 6,
-          styles: const PosStyles(align: PosAlign.right, bold: true),
-        ),
-      ]);
-    }
-
-    // ===== REWARDS (compact, only when active) =====
-    final bonusRule = await BonusRuleService().load();
-    if (bonusRule.enabled &&
-        sale.customerId != null &&
-        (sale.bonusEarned > 0 ||
-            sale.customerCreditBalanceAfter > 0 ||
-            sale.customerTotalSpentAfter > 0)) {
-      bytes += generator.hr(ch: '-');
-      bytes += generator.text(
-        'REWARDS',
-        styles: const PosStyles(align: PosAlign.center, bold: true),
-      );
-      if (sale.bonusEarned > 0) {
-        bytes += generator.row([
-          PosColumn(text: 'Bonus earned', width: 7),
-          PosColumn(
-            text: '+\$${sale.bonusEarned.toStringAsFixed(2)}',
-            width: 5,
-            styles: const PosStyles(align: PosAlign.right, bold: true),
-          ),
-        ]);
-      }
-      if (sale.customerCreditBalanceAfter > 0 ||
-          sale.bonusEarned > 0 ||
-          sale.creditApplied > 0) {
-        bytes += generator.row([
-          PosColumn(text: 'Credit balance', width: 7),
-          PosColumn(
-            text: '\$${sale.customerCreditBalanceAfter.toStringAsFixed(2)}',
-            width: 5,
-            styles: const PosStyles(align: PosAlign.right),
-          ),
-        ]);
-      }
-      if (sale.customerTotalSpentAfter > 0) {
-        bytes += generator.row([
-          PosColumn(text: 'Lifetime spent', width: 7),
-          PosColumn(
-            text: '\$${sale.customerTotalSpentAfter.toStringAsFixed(2)}',
-            width: 5,
-            styles: const PosStyles(align: PosAlign.right),
-          ),
-        ]);
-      }
-    }
-
-    // ===== FOOTER =====
-    bytes += generator.hr(ch: '-');
-    bytes += generator.text(
-      settings.footerMessage,
-      styles: const PosStyles(align: PosAlign.center, bold: true),
-    );
-
-    bytes += generator.feed(2);
-    bytes += generator.cut();
 
     // Send bytes to printer using the appropriate write method
     await _sendBytesToPrinter(bytes);
   }
 
+  /// ESC/POS for [document] on 32-character, 58 mm paper.
+  @visibleForTesting
+  static List<int> receiptBytes(Generator generator, ReceiptDocument document) {
+    final bytes = <int>[];
+    for (final line in document.lines) {
+      switch (line) {
+        case ReceiptTitle(:final text):
+          // Double height, single width: double width clips on 58 mm.
+          bytes.addAll(generator.text(
+            text,
+            styles: const PosStyles(
+              align: PosAlign.center,
+              height: PosTextSize.size2,
+              bold: true,
+            ),
+          ));
+        case ReceiptCentered(:final text, :final bold):
+          bytes.addAll(generator.text(
+            text,
+            styles: PosStyles(align: PosAlign.center, bold: bold),
+          ));
+        case ReceiptText(:final text, :final indent):
+          bytes.addAll(generator.text('${'  ' * indent}$text'));
+        case ReceiptMeta(:final date, :final reference):
+          bytes.addAll(generator.row([
+            PosColumn(text: date, width: 8),
+            PosColumn(
+              text: reference,
+              width: 4,
+              styles: const PosStyles(align: PosAlign.right),
+            ),
+          ]));
+        case ReceiptPair(:final label, :final value, :final emphasis):
+          final bold = emphasis != ReceiptEmphasis.normal;
+          final height = emphasis == ReceiptEmphasis.total
+              ? PosTextSize.size2
+              : PosTextSize.size1;
+          bytes.addAll(generator.row([
+            PosColumn(
+              text: label,
+              width: 6,
+              styles: PosStyles(bold: bold, height: height),
+            ),
+            PosColumn(
+              text: value,
+              width: 6,
+              styles: PosStyles(
+                align: PosAlign.right,
+                bold: bold,
+                height: height,
+              ),
+            ),
+          ]));
+        case ReceiptItemLine(:final name, :final detail, :final amount):
+          if (detail == null) {
+            bytes.addAll(generator.row([
+              PosColumn(
+                text: name,
+                width: 8,
+                styles: const PosStyles(bold: true),
+              ),
+              PosColumn(
+                text: amount,
+                width: 4,
+                styles: const PosStyles(align: PosAlign.right, bold: true),
+              ),
+            ]));
+          } else {
+            bytes.addAll(
+                generator.text(name, styles: const PosStyles(bold: true)));
+            bytes.addAll(generator.row([
+              PosColumn(text: '  $detail', width: 8),
+              PosColumn(
+                text: amount,
+                width: 4,
+                styles: const PosStyles(align: PosAlign.right),
+              ),
+            ]));
+          }
+        case ReceiptDivider():
+          bytes.addAll(generator.hr(ch: '-'));
+      }
+    }
+    return bytes;
+  }
+
   /// Test print function to verify printer connectivity
-  Future<void> testPrint() async {
+  Future<void> testPrint() => _enqueue(_testPrintNow);
+
+  Future<void> _testPrintNow() async {
     await _ensureReady();
 
     final profile = await CapabilityProfile.load();
@@ -637,7 +507,7 @@ class PrinterService {
     try {
       await _writeAllChunks(bytes);
     } catch (e) {
-      print('Print failed ($e); reconnecting and retrying once...');
+      debugPrint('Print failed ($e); reconnecting and retrying once...');
       _writeCharacteristic = null;
       await _ensureReady();
       await _writeAllChunks(bytes);
@@ -655,13 +525,9 @@ class PrinterService {
     // Prepend initialization command
     final dataToSend = [...initCommand, ...bytes];
 
-    print('Sending ${dataToSend.length} bytes to printer...');
-    print('Using characteristic: ${_writeCharacteristic!.uuid}');
-    print('Write without response: $_useWriteWithoutResponse');
-
-    // Use a smaller chunk size for better compatibility
-    // Many thermal printers work better with smaller chunks
-    const int chunkSize = 20;
+    debugPrint('Sending ${dataToSend.length} bytes to printer...');
+    debugPrint('Using characteristic: ${_writeCharacteristic!.uuid}');
+    debugPrint('Write without response: $_useWriteWithoutResponse');
 
     for (var i = 0; i < dataToSend.length; i += chunkSize) {
       var end = (i + chunkSize < dataToSend.length)
@@ -678,7 +544,7 @@ class PrinterService {
         // Longer delay between chunks for reliability
         await Future.delayed(const Duration(milliseconds: 50));
       } catch (e) {
-        print('Error writing chunk at offset $i: $e');
+        debugPrint('Error writing chunk at offset $i: $e');
         // Try with the opposite write mode as fallback
         try {
           await _writeCharacteristic!.write(
@@ -687,13 +553,13 @@ class PrinterService {
           );
           await Future.delayed(const Duration(milliseconds: 50));
         } catch (e2) {
-          print('Fallback write also failed: $e2');
+          debugPrint('Fallback write also failed: $e2');
           throw Exception('Failed to print: $e');
         }
       }
     }
 
-    print('Print data sent successfully');
+    debugPrint('Print data sent successfully');
     // Final delay to ensure all data is processed
     await Future.delayed(const Duration(milliseconds: 200));
   }

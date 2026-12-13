@@ -19,9 +19,6 @@ class LicenseGate {
   static bool isAllowed(FeatureKey feature) =>
       LicenseService().current.isFeatureEnabled(feature);
 
-  /// Returns the latest [LicensePolicy].
-  static LicensePolicy get policy => LicenseService().current;
-
   /// Shows a themed dialog explaining the block and returns true when
   /// the feature is allowed, false otherwise.
   static Future<bool> ensure(
