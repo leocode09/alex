@@ -34,4 +34,13 @@ void main() {
     expect(theme.colorScheme.surfaceTint, Colors.transparent);
     expect(theme.extensions.values.isNotEmpty, isTrue);
   });
+
+  test('bottom sheets are opaque so the page behind cannot show through', () {
+    for (final theme in [AppTheme.lightTheme, AppTheme.darkTheme]) {
+      final sheet = theme.bottomSheetTheme;
+      expect(sheet.backgroundColor, isNotNull);
+      expect(sheet.backgroundColor!.a, 1.0);
+      expect(sheet.modalBackgroundColor!.a, 1.0);
+    }
+  });
 }

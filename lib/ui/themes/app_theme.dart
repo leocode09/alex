@@ -393,9 +393,11 @@ class AppTheme {
       bottomSheetTheme: BottomSheetThemeData(
         elevation: 0,
         shadowColor: Colors.transparent,
-        backgroundColor: Colors.transparent,
+        // Solid: a transparent sheet lets the page behind show through
+        // its text (the Settings → Security sheet was unreadable).
+        backgroundColor: scheme.surface,
         surfaceTintColor: Colors.transparent,
-        modalBackgroundColor: Colors.transparent,
+        modalBackgroundColor: scheme.surface,
         shape: RoundedRectangleBorder(
           borderRadius: const BorderRadius.vertical(
             top: Radius.circular(AppTokens.radiusXL),
