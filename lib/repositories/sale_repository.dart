@@ -44,6 +44,9 @@ class CustomerPaymentResult {
 /// Above this many rows the ledger is decoded in a background isolate.
 const int _decodeInIsolateThreshold = 200;
 
+/// Receipts read per SQLite query when the whole ledger loads.
+const int _ledgerPageRows = 1000;
+
 /// Decodes stored sale JSON rows, skipping (not failing on) corrupt rows.
 /// Top-level so it can run through [compute].
 List<Sale> _decodeSaleRows(List<String> rows) {
@@ -265,12 +268,25 @@ class SaleRepository {
     while (true) {
       final generation = _generation;
       final db = await _appDb.database;
-      final rows = await db.query(
-        AppDatabase.tableSales,
-        columns: ['data'],
-        orderBy: 'created_at DESC',
-      );
-      final raw = [for (final r in rows) r['data'] as String];
+      // In pages: each reply crosses the platform channel and is decoded on
+      // the main thread (the UI isolate shares it on Android), so one reply
+      // holding every receipt froze the phone; between pages it can answer
+      // touches and draw.
+      final raw = <String>[];
+      while (true) {
+        final rows = await db.query(
+          AppDatabase.tableSales,
+          columns: ['data'],
+          orderBy: 'created_at DESC, id',
+          limit: _ledgerPageRows,
+          offset: raw.length,
+        );
+        for (final r in rows) {
+          raw.add(r['data'] as String);
+        }
+        if (rows.length < _ledgerPageRows || generation != _generation) break;
+      }
+      if (generation != _generation) continue; // A write landed: read again.
       final sales = raw.length > _decodeInIsolateThreshold
           ? await compute(_decodeSaleRows, raw)
           : _decodeSaleRows(raw);

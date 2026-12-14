@@ -767,5 +767,21 @@ void main() {
       expect(theirs.updatedAt, t0);
       expect((await repo.getAllSales()), hasLength(32));
     });
+
+    test('the ledger loads whole and newest first across query pages',
+        () async {
+      final repo = SaleRepository();
+      await repo.upsertSalesFromSync([
+        for (var i = 0; i < 2500; i++)
+          testSale('p$i',
+              total: 10, at: t0.subtract(Duration(minutes: i)), customerId: null),
+      ], fromCloud: true);
+      SaleRepository.debugDropCache();
+      final all = await repo.getAllSales();
+      expect(all, hasLength(2500));
+      expect(all.map((s) => s.id).toSet(), hasLength(2500));
+      expect(all.first.id, 'p0');
+      expect(all.last.id, 'p2499');
+    });
   });
 }
