@@ -7,10 +7,12 @@
 // phone is several times slower than this machine.
 
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:alex/models/customer.dart';
 import 'package:alex/models/customer_credit_entry.dart';
@@ -29,6 +31,7 @@ import 'package:alex/repositories/inventory_movement_repository.dart';
 import 'package:alex/repositories/product_repository.dart';
 import 'package:alex/repositories/sale_repository.dart';
 import 'package:alex/services/bonus_engine.dart';
+import 'package:alex/services/receipt_print_service.dart';
 import 'package:alex/services/sale_ledger_service.dart';
 import 'package:alex/services/stock_sheet.dart';
 import 'package:alex/services/sync_event_bus.dart';
@@ -272,6 +275,30 @@ void main() {
     await measure('peer snapshot JSON encode (toJson)', () async {
       full.toJson();
     });
+
+    // Print counts: 1.0.18 kept every receipt ever printed (bare counts).
+    final oldCounts = {for (var i = 0; i < 20000; i++) 'sale-uuid-$i': 1};
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('receipt_print_counts', jsonEncode(oldCounts));
+    await measure('print counts, old way (decode+encode x2)', () async {
+      for (var k = 0; k < 2; k++) {
+        final raw = prefs.getString('receipt_print_counts')!;
+        final m = jsonDecode(raw) as Map<String, dynamic>;
+        m['new$k'] = {'c': 1, 't': 0};
+        jsonEncode(m);
+      }
+    });
+    ReceiptPrintService.debugReset();
+    final printService = ReceiptPrintService();
+    await measure('print counts: first read (20000)', () async {
+      await printService.getPrintCount('x');
+    });
+    for (var n = 0; n < 2; n++) {
+      await measure('print counts: number + mark printed #$n', () async {
+        final next = await printService.getNextPrintNumber('new$n');
+        await printService.markPrinted('new$n', printNumber: next);
+      });
+    }
 
     for (final s in subs) {
       s.close();

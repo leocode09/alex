@@ -15,6 +15,7 @@ void main() {
 
     setUp(() {
       SharedPreferences.setMockInitialValues({});
+      ReceiptPrintService.debugReset();
       service = ReceiptPrintService();
     });
 
@@ -65,7 +66,10 @@ void main() {
           employeeId: 'till',
         );
 
-    setUp(() => SharedPreferences.setMockInitialValues({}));
+    setUp(() {
+      SharedPreferences.setMockInitialValues({});
+      ReceiptPrintService.debugReset();
+    });
 
     test('two prints fired together are numbered 1 and 2', () async {
       final printed = <int>[];
@@ -108,7 +112,10 @@ void main() {
   });
 
   group('pruning', () {
-    setUp(() => SharedPreferences.setMockInitialValues({}));
+    setUp(() {
+      SharedPreferences.setMockInitialValues({});
+      ReceiptPrintService.debugReset();
+    });
 
     test('remove forgets deleted receipts', () async {
       final service = ReceiptPrintService();
@@ -145,6 +152,19 @@ void main() {
       await service.markPrinted('new', printNumber: 1);
       expect(await service.getPrintCount('old'), 2);
       expect(await service.getPrintCount('new'), 1);
+    });
+
+    test('many counts survive a restart (encoded off the UI isolate)',
+        () async {
+      final service = ReceiptPrintService();
+      for (var i = 0; i < 1500; i++) {
+        await service.markPrinted('s$i', printNumber: 1 + i % 3);
+      }
+      ReceiptPrintService.debugReset(); // App restart: memory gone.
+      final again = ReceiptPrintService();
+      expect(await again.getPrintCount('s0'), 1);
+      expect(await again.getPrintCount('s1499'), 3);
+      expect(await again.getNextPrintNumber('s1498'), 3);
     });
   });
 

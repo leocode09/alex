@@ -88,6 +88,17 @@ class CloudSyncService extends ChangeNotifier {
   static const Duration firstSyncWindow =
       Duration(days: LocalRetentionService.retentionDays);
 
+  /// A listener's result set is every doc written since it attached (its
+  /// cursor is fixed then), and the Firestore plugin sends all of them on
+  /// every event: serialized on Android's main thread and decoded on the UI
+  /// isolate, several times per sale (pending, acknowledged). Left open all
+  /// day, each sale got slower until the till froze. Once a server snapshot
+  /// holds more than this many docs, the listener re-attaches from its
+  /// cursor, as an app restart does, and starts over nearly empty. That
+  /// costs one query reading only the docs inside [_cursorGrace].
+  @visibleForTesting
+  static const int relistenAfterDocs = 100;
+
   static const int _batchLimit = 450; // Firestore hard cap is 500.
   static const int _salesPerPush = 900;
   static const Duration _baseBackoff = Duration(seconds: 5);
@@ -127,6 +138,11 @@ class CloudSyncService extends ChangeNotifier {
   StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _settingsListener;
   final Set<String> _awaitingServerSnapshot = {};
   final Set<String> _deadListeners = {};
+
+  /// Collections re-attached to keep their result set small (see
+  /// [relistenAfterDocs]); their next cache snapshot does not mean offline.
+  final Set<String> _relistened = {};
+  final Set<String> _relistening = {};
   Timer? _reattachTimer;
   int _listenerFailures = 0;
   Future<void> _snapshotQueue = Future<void>.value();
@@ -797,6 +813,7 @@ class CloudSyncService extends ChangeNotifier {
     final state = _state;
     if (gen != _generation || shopId == null || state == null) return;
     await _listeners.remove(collection)?.cancel();
+    if (gen != _generation) return; // Stopped while cancelling.
     final col = _collection(shopId, collection);
 
     var cursorMs = state.cursors[collection];
@@ -930,6 +947,27 @@ class CloudSyncService extends ChangeNotifier {
       return;
     }
     _onServerData(collection, fromCache);
+    if (!fromCache && snap.docs.length > relistenAfterDocs) {
+      _relisten(collection, gen);
+    }
+  }
+
+  /// Re-attaches [collection]'s listener from its (now advanced) cursor,
+  /// once at a time. See [relistenAfterDocs].
+  void _relisten(String collection, int gen) {
+    if (!_relistening.add(collection)) return;
+    unawaited(Future<void>(() async {
+      try {
+        if (gen != _generation || !_listeners.containsKey(collection)) return;
+        _relistened.add(collection);
+        await _attachCollection(collection, gen);
+      } catch (e) {
+        _relistened.remove(collection);
+        _onListenerError(collection, e, gen);
+      } finally {
+        _relistening.remove(collection);
+      }
+    }));
   }
 
   /// Newest `cloudUpdatedAt` among the acknowledged docs of a server
@@ -979,6 +1017,8 @@ class CloudSyncService extends ChangeNotifier {
   }
 
   void _onServerData(String target, bool fromCache) {
+    // A re-attached listener starts from the cache: nothing went offline.
+    if (_relistened.remove(target) && fromCache) return;
     if (fromCache) {
       if (_status == CloudSyncStatus.online &&
           _awaitingServerSnapshot.isEmpty &&

@@ -1,6 +1,8 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// Collections with more entries than this are encoded off the UI thread.
@@ -60,14 +62,26 @@ Future<dynamic> decodeJson(String raw) async {
   return jsonDecode(raw);
 }
 
-/// String values in SharedPreferences (the blob repositories' storage).
+/// String values (the blob repositories' storage), one file per key.
+///
+/// Each key is a file in `<app support>/store/` written atomically (a
+/// temporary file renamed over the old one). They used to live in
+/// SharedPreferences, which on Android is one XML file holding every value:
+/// each save rewrote all of it, several MB for a busy shop (the movement
+/// log, products, customers, the cloud sync bookkeeping...), several times
+/// per sale, and every value also crossed the platform channel. A value
+/// still in SharedPreferences (written by an older version) is read from
+/// there once, moved to its file and removed from SharedPreferences.
+///
+/// Operations on one key run one at a time in call order, so a read always
+/// sees the last save before it. Web, and tests unless they set
+/// [debugDirectory], keep using SharedPreferences.
 ///
 /// There is deliberately no "clear everything": SharedPreferences also
 /// holds the install id, account, PIN and sync state. Wiping local business
 /// data goes through `LocalDataWiper`.
 class StorageHelper {
   static final StorageHelper _instance = StorageHelper._internal();
-  static SharedPreferences? _prefs;
 
   factory StorageHelper() {
     return _instance;
@@ -75,39 +89,148 @@ class StorageHelper {
 
   StorageHelper._internal();
 
-  Future<SharedPreferences> get prefs async {
-    if (_prefs != null) return _prefs!;
-    _prefs = await SharedPreferences.getInstance();
-    return _prefs!;
-  }
+  /// The package caches the instance itself (and tests that reset
+  /// SharedPreferences get the new one).
+  Future<SharedPreferences> get prefs => SharedPreferences.getInstance();
 
   /// Tests: when set and it returns true for a key, [saveData] refuses the
   /// write (as SharedPreferences does when storage is full).
   @visibleForTesting
   static bool Function(String key)? debugRefuseSave;
 
+  /// Tests: store files in this folder. Without it, tests (and web) use
+  /// SharedPreferences only.
+  @visibleForTesting
+  static Directory? debugDirectory;
+
+  /// Tests: forget the folder and the queues (after changing
+  /// [debugDirectory]).
+  @visibleForTesting
+  static void debugReset() {
+    _folder = null;
+    _tails.clear();
+  }
+
+  static Future<Directory?>? _folder;
+  static final Map<String, Future<void>> _tails = {};
+
+  static bool get _filesSupported {
+    if (kIsWeb) return false;
+    if (debugDirectory != null) return true;
+    // `flutter test` sets FLUTTER_TEST: tests reset SharedPreferences
+    // between cases and expect every store to start empty.
+    return !Platform.environment.containsKey('FLUTTER_TEST');
+  }
+
+  /// The store folder, or null when values stay in SharedPreferences (web,
+  /// tests, or no usable app folder).
+  static Future<Directory?> _directory() => _folder ??= () async {
+        if (!_filesSupported) return null;
+        try {
+          final base =
+              debugDirectory ?? await getApplicationSupportDirectory();
+          final dir = Directory('${base.path}${Platform.pathSeparator}store');
+          await dir.create(recursive: true);
+          return dir;
+        } catch (e) {
+          if (kDebugMode) debugPrint('StorageHelper: using prefs ($e)');
+          return null;
+        }
+      }();
+
+  static File _file(Directory dir, String key) => File(
+      '${dir.path}${Platform.pathSeparator}${Uri.encodeComponent(key)}.json');
+
+  /// Runs [task] after every earlier operation on [key].
+  static Future<T> _serial<T>(String key, Future<T> Function() task) {
+    final previous = _tails[key] ?? Future<void>.value();
+    final result = previous.then((_) => task());
+    final tail = result.then<void>((_) {}, onError: (_) {});
+    _tails[key] = tail;
+    tail.then((_) {
+      if (identical(_tails[key], tail)) _tails.remove(key);
+    });
+    return result;
+  }
+
+  static Future<void> _writeFile(File file, String data) async {
+    final tmp = File('${file.path}.tmp');
+    await tmp.writeAsString(data, flush: true);
+    await tmp.rename(file.path);
+  }
+
+
+  // Every operation on a key is queued the moment it is called (before any
+  // await), so the queue order is the call order.
+
   // Save data as JSON string
   Future<bool> saveData(String key, String jsonData) async {
     if (debugRefuseSave?.call(key) ?? false) return false;
-    final storage = await prefs;
-    return await storage.setString(key, jsonData);
+    if (!_filesSupported) {
+      return (await prefs).setString(key, jsonData);
+    }
+    return _serial(key, () async {
+      final dir = await _directory();
+      final storage = await prefs;
+      if (dir == null) return storage.setString(key, jsonData);
+      try {
+        await _writeFile(_file(dir, key), jsonData);
+      } catch (e) {
+        if (kDebugMode) debugPrint('StorageHelper: saving $key failed: $e');
+        return false;
+      }
+      // The file is now the newer copy: drop an older version's value.
+      if (storage.containsKey(key)) await storage.remove(key);
+      return true;
+    });
   }
 
   // Get data as JSON string
   Future<String?> getData(String key) async {
-    final storage = await prefs;
-    return storage.getString(key);
+    if (!_filesSupported) return (await prefs).getString(key);
+    return _serial(key, () async {
+      final dir = await _directory();
+      final storage = await prefs;
+      if (dir == null) return storage.getString(key);
+      final file = _file(dir, key);
+      if (await file.exists()) return file.readAsString();
+      final legacy = storage.getString(key);
+      if (legacy != null) {
+        // Saved by an older version: move it to its file. Should that
+        // fail, it stays in SharedPreferences and the next read retries.
+        try {
+          await _writeFile(file, legacy);
+          await storage.remove(key);
+        } catch (e) {
+          if (kDebugMode) debugPrint('StorageHelper: moving $key failed: $e');
+        }
+      }
+      return legacy;
+    });
   }
 
   // Delete data
   Future<bool> deleteData(String key) async {
-    final storage = await prefs;
-    return await storage.remove(key);
+    if (!_filesSupported) return (await prefs).remove(key);
+    return _serial(key, () async {
+      final dir = await _directory();
+      final storage = await prefs;
+      if (dir == null) return storage.remove(key);
+      final file = _file(dir, key);
+      if (await file.exists()) await file.delete();
+      if (storage.containsKey(key)) await storage.remove(key);
+      return true;
+    });
   }
 
   // Check if key exists
   Future<bool> hasData(String key) async {
-    final storage = await prefs;
-    return storage.containsKey(key);
+    if (!_filesSupported) return (await prefs).containsKey(key);
+    return _serial(key, () async {
+      final dir = await _directory();
+      final storage = await prefs;
+      if (dir == null) return storage.containsKey(key);
+      return await _file(dir, key).exists() || storage.containsKey(key);
+    });
   }
 }
