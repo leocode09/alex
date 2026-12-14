@@ -817,9 +817,12 @@ class CloudSyncService extends ChangeNotifier {
     final col = _collection(shopId, collection);
 
     var cursorMs = state.cursors[collection];
-    if (cursorMs == null && _boundedFirstSync.contains(collection)) {
+    if (cursorMs == null) {
+      // First sync: download in pages, then listen from the newest write.
       try {
-        cursorMs = await _firstSyncBackfill(collection, col, state, gen);
+        cursorMs = _boundedFirstSync.contains(collection)
+            ? await _firstSyncBackfill(collection, col, state, gen)
+            : await _firstSyncFull(collection, col, state, gen);
       } catch (e) {
         _onListenerError(collection, e, gen);
         return;
@@ -828,7 +831,7 @@ class CloudSyncService extends ChangeNotifier {
     }
 
     Query<Map<String, dynamic>> query = col;
-    if (cursorMs != null && cursorMs > 0) {
+    if (cursorMs > 0) {
       query = col.where(
         CloudFieldKeys.cloudUpdatedAt,
         isGreaterThan: Timestamp.fromMillisecondsSinceEpoch(
@@ -869,24 +872,107 @@ class CloudSyncService extends ChangeNotifier {
     final floor = DateTime.now()
         .subtract(Duration(days: math.max(days, firstSyncWindow.inDays)))
         .toIso8601String();
-    final snaps = <QuerySnapshot<Map<String, dynamic>>>[
-      await col.where('createdAt', isGreaterThanOrEqualTo: floor).get(server),
-      if (collection == SyncCollections.sales)
-        await col.where(CloudFieldKeys.amountDue, isGreaterThan: 0).get(server),
-    ];
-    if (gen != _generation) return null;
-    final docs = [for (final s in snaps) ...s.docs];
-    final imported = await _enqueue(() => _importDocs(collection, docs, state));
-    if (gen != _generation) return null;
-    if (imported != true) {
-      throw StateError('Local import of $collection failed.');
+    var loaded = await _importPaged(
+      collection,
+      col.where('createdAt', isGreaterThanOrEqualTo: floor),
+      'createdAt',
+      state,
+      gen,
+    );
+    if (loaded == null) return null;
+    if (collection == SyncCollections.sales) {
+      final unpaid = await _importPaged(
+        collection,
+        col.where(CloudFieldKeys.amountDue, isGreaterThan: 0),
+        CloudFieldKeys.amountDue,
+        state,
+        gen,
+      );
+      if (unpaid == null) return null;
+      loaded += unpaid;
     }
     if (latestMs > (state.cursors[collection] ?? 0)) {
       state.cursors[collection] = latestMs;
       _schedulePersist(state);
     }
-    _addLog('First sync: loaded ${docs.length} recent $collection.');
+    _addLog('First sync: loaded $loaded recent $collection.');
     return latestMs;
+  }
+
+  /// First sync of a collection kept whole (products, customers...):
+  /// remember the newest server write, download every doc in pages, then
+  /// listen from that write onwards. It used to listen to the whole
+  /// collection at once, and the first snapshot (every doc) was serialized
+  /// on Android's main thread, decoded and imported on the UI isolate, which
+  /// shares that thread: a shop with a big catalog froze on a fresh install
+  /// ("ALEX isn't responding" over an empty product list). Returns the
+  /// cursor (0: no doc carries a server time yet, listen to all), or null
+  /// when stopped.
+  Future<int?> _firstSyncFull(
+    String collection,
+    CollectionReference<Map<String, dynamic>> col,
+    CloudSyncState state,
+    int gen,
+  ) async {
+    const server = GetOptions(source: Source.server);
+    final latest = await col
+        .orderBy(CloudFieldKeys.cloudUpdatedAt, descending: true)
+        .limit(1)
+        .get(server);
+    if (gen != _generation) return null;
+    if (latest.docs.isEmpty) return 0;
+    final latestMs =
+        CloudEntityMapper.cloudUpdatedAtMs(latest.docs.first.data()) ?? 0;
+    final loaded =
+        await _importPaged(collection, col, FieldPath.documentId, state, gen);
+    if (loaded == null) return null;
+    if (latestMs > (state.cursors[collection] ?? 0)) {
+      state.cursors[collection] = latestMs;
+      _schedulePersist(state);
+    }
+    _addLog('First sync: loaded $loaded $collection.');
+    return latestMs;
+  }
+
+  /// Docs per page of a first-sync download.
+  @visibleForTesting
+  static const int firstSyncPageSize = 200;
+
+  /// Downloads [query] from the server in pages of [firstSyncPageSize]
+  /// ordered by [orderBy] (a field the query filters on, or
+  /// [FieldPath.documentId]), importing each page before reading the next
+  /// and pausing between pages so the phone keeps drawing and answering
+  /// touches. Returns the number of docs read, or null when stopped.
+  /// Throws when a page cannot be imported.
+  Future<int?> _importPaged(
+    String collection,
+    Query<Map<String, dynamic>> query,
+    Object orderBy,
+    CloudSyncState state,
+    int gen,
+  ) async {
+    const server = GetOptions(source: Source.server);
+    var count = 0;
+    DocumentSnapshot<Map<String, dynamic>>? last;
+    while (true) {
+      var pageQuery = query.orderBy(orderBy).limit(firstSyncPageSize);
+      if (last != null) pageQuery = pageQuery.startAfterDocument(last);
+      final page = await pageQuery.get(server);
+      if (gen != _generation) return null;
+      if (page.docs.isNotEmpty) {
+        final imported =
+            await _enqueue(() => _importDocs(collection, page.docs, state));
+        if (gen != _generation) return null;
+        if (imported != true) {
+          throw StateError('Local import of $collection failed.');
+        }
+        count += page.docs.length;
+        last = page.docs.last;
+      }
+      if (page.docs.length < firstSyncPageSize) return count;
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      if (gen != _generation) return null;
+    }
   }
 
   void _attachSettings(int gen) {
