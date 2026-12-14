@@ -357,9 +357,13 @@ class SalesReport {
     required this.expenseError,
     this.repaid = 0,
     this.repaymentCount = 0,
+    this.packagesSold = const [],
   });
 
   final SalesMetrics metrics;
+
+  /// Every package kind sold in the period, per product, most sold first.
+  final List<({ProductPerformance product, PackageSold package})> packagesSold;
 
   /// Repayments recorded in the period, whatever day their sale was booked
   /// (cash basis; store credit kept from an overpayment included).
@@ -430,6 +434,17 @@ final salesReportProvider =
     topByRevenue: stats.toList()
       ..sort((a, b) => b.revenue.compareTo(a.revenue)),
     topByUnits: stats.toList()..sort((a, b) => b.units.compareTo(a.units)),
+    packagesSold: [
+      for (final p in stats)
+        for (final pkg in p.packages.values) (product: p, package: pkg),
+    ]..sort((a, b) {
+        final byCount = b.package.count.compareTo(a.package.count);
+        return byCount != 0
+            ? byCount
+            : a.product.name
+                .toLowerCase()
+                .compareTo(b.product.name.toLowerCase());
+      }),
     payments: metrics.paymentBreakdown.entries.toList()
       ..sort((a, b) => b.value.total.compareTo(a.value.total)),
     expenses: expenses,

@@ -157,8 +157,17 @@ class _SalesBody extends ConsumerWidget {
           SummaryItem(
             'Items sold',
             formatCount(m.itemsSold),
-            subtitle: products > 0 ? '${formatCount(products)} products' : '',
+            subtitle: products > 0
+                ? '${formatCount(products)} products'
+                    '${m.packagesSold > 0 ? ' | packages as units' : ''}'
+                : '',
           ),
+          if (m.packagesSold > 0)
+            SummaryItem(
+              'Packages sold',
+              formatCount(m.packagesSold),
+              subtitle: '+ ${formatCount(m.singlesSold)} sold single',
+            ),
         ]),
         const SizedBox(height: AppTokens.space2),
         Text(
@@ -190,16 +199,65 @@ class _SalesBody extends ConsumerWidget {
             title: 'Top products by net sales',
             entries: report.topByRevenue,
             value: (p) => formatReportMoney(p.revenue),
-            subtitle: (p) => '${formatCount(p.units)} units',
+            subtitle: (p) => p.breakdown.isEmpty
+                ? '${formatCount(p.units)} units'
+                : '${formatCount(p.units)} units: ${p.breakdown}',
           ),
           _TopProducts(
             title: 'Top products by units',
             entries: report.topByUnits,
             value: (p) => formatCount(p.units),
-            subtitle: (p) => 'Net sales: ${formatReportMoney(p.revenue)}',
+            subtitle: (p) => p.breakdown.isEmpty
+                ? 'Net sales: ${formatReportMoney(p.revenue)}'
+                : '${p.breakdown} | '
+                    'Net sales: ${formatReportMoney(p.revenue)}',
           ),
+          if (report.packagesSold.isNotEmpty)
+            _PackagesSold(entries: report.packagesSold),
         ],
         const SizedBox(height: AppTokens.space4),
+      ],
+    );
+  }
+}
+
+/// Packages sold in the period: one row per product and package kind
+/// ("Red Bull, Carton (24)": 3 packages = 72 units).
+class _PackagesSold extends StatelessWidget {
+  const _PackagesSold({required this.entries});
+
+  final List<({ProductPerformance product, PackageSold package})> entries;
+
+  @override
+  Widget build(BuildContext context) {
+    Widget row(({ProductPerformance product, PackageSold package}) e) {
+      final count = e.package.count;
+      return ReportListRow(
+        title: '${e.product.name}, ${e.package.label}',
+        value: '${formatCount(count)} pkg${count == 1 ? '' : 's'}',
+        subtitle: '${formatCount(count * e.package.unitsPerPackage)} units'
+            '${e.product.singles > 0 ? ' | ${formatCount(e.product.singles)} '
+                'sold single' : ''}',
+      );
+    }
+
+    const title = 'Packages sold';
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const ReportSectionTitle(title,
+            caption: 'Per product and package (size in brackets)'),
+        ...entries.take(SalesReportTab.topLimit).map(row),
+        if (entries.length > SalesReportTab.topLimit)
+          ReportViewAllButton(
+            count: entries.length,
+            onPressed: () => showReportListSheet(
+              context,
+              title: title,
+              itemCount: entries.length,
+              itemBuilder: (_, i) => row(entries[i]),
+            ),
+          ),
       ],
     );
   }

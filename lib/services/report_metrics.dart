@@ -45,10 +45,55 @@ class ProductPerformance {
   /// The newest name the product was sold under.
   String name;
   DateTime _nameAt = DateTime.fromMillisecondsSinceEpoch(0);
+
+  /// Base units sold (packages counted as their units).
   int units = 0;
   double revenue = 0.0;
   double profit = 0.0;
+
+  /// Units sold loose (no package, or the "Single" card).
+  int singles = 0;
+
+  /// Packages sold, one entry per package kind (by package id), in the
+  /// order first seen.
+  final Map<String, PackageSold> packages = {};
+
+  /// Packages sold in all (any kind).
+  int get packageCount =>
+      packages.values.fold<int>(0, (sum, p) => sum + p.count);
+
+  /// "3 Carton (24), 5 singles": what was sold, packages largest first.
+  /// Empty when the product sold no packages (only loose units).
+  String get breakdown {
+    if (packages.isEmpty) return '';
+    final kinds = packages.values.toList()
+      ..sort((a, b) => b.count.compareTo(a.count));
+    return [
+      for (final p in kinds) '${p.count} ${p.label}',
+      if (singles > 0) '$singles single${singles == 1 ? '' : 's'}',
+    ].join(', ');
+  }
 }
+
+/// One kind of package sold of a product, e.g. 3 x "Carton" of 24.
+class PackageSold {
+  PackageSold(this.name, this.unitsPerPackage);
+
+  /// The newest name the package was sold under.
+  String name;
+  final int unitsPerPackage;
+  int count = 0;
+
+  /// "Carton (24)".
+  String get label => '$name ($unitsPerPackage)';
+}
+
+/// Whether [item] was sold as a package (not loose units or the "Single"
+/// card).
+bool isPackageLine(SaleItem item) =>
+    item.packageId != null &&
+    item.packageId != productPackageSingleItemId &&
+    item.unitsPerPackage != null;
 
 /// Totals for the Sales tab.
 ///
@@ -78,7 +123,16 @@ class SalesMetrics {
     required this.estimatedCostItems,
     required this.missingCostItems,
     required this.paymentBreakdown,
+    this.packagesSold = 0,
+    this.singlesSold = 0,
   });
+
+  /// Packages sold (any kind; each counts once). Their units are also in
+  /// [itemsSold].
+  final int packagesSold;
+
+  /// Units sold loose (no package, or the "Single" card).
+  final int singlesSold;
 
   final double recordedSales;
   final double creditUsed;
@@ -147,6 +201,8 @@ abstract final class ReportMetrics {
     var outstanding = 0.0;
     var cogs = 0.0;
     var itemsSold = 0;
+    var packagesSold = 0;
+    var singlesSold = 0;
     var costed = 0;
     var estimated = 0;
     var missing = 0;
@@ -171,6 +227,11 @@ abstract final class ReportMetrics {
         net += item.subtotal;
         discounts += (item.discount ?? 0) * item.quantity;
         itemsSold += units;
+        if (isPackageLine(item)) {
+          packagesSold += item.quantity;
+        } else {
+          singlesSold += units;
+        }
         final captured = item.costPrice;
         if (captured != null) {
           cogs += captured * units;
@@ -198,6 +259,8 @@ abstract final class ReportMetrics {
       outstanding: outstanding,
       orders: sales.length,
       itemsSold: itemsSold,
+      packagesSold: packagesSold,
+      singlesSold: singlesSold,
       cogs: cogs,
       costedItems: costed,
       estimatedCostItems: estimated,
@@ -264,6 +327,22 @@ abstract final class ReportMetrics {
         entry.units += item.baseUnitsSold;
         entry.revenue += item.subtotal;
         entry.profit += item.profit ?? 0;
+        if (isPackageLine(item)) {
+          final kind = entry.packages.putIfAbsent(
+            '${item.packageId}|${item.unitsPerPackage}',
+            () => PackageSold(
+              item.packageName ?? 'Package',
+              item.unitsPerPackage!,
+            ),
+          );
+          if (item.packageName != null &&
+              !sale.createdAt.isBefore(entry._nameAt)) {
+            kind.name = item.packageName!;
+          }
+          kind.count += item.quantity;
+        } else {
+          entry.singles += item.baseUnitsSold;
+        }
       }
     }
     return stats;

@@ -275,6 +275,69 @@ void main() {
     expect(s['bo'], (orders: 1, netSales: 4.0));
   });
 
+  group('packages sold', () {
+    SaleItem pack(String product, int qty, String name, int units,
+            {String? id}) =>
+        SaleItem(
+          productId: product,
+          productName: product,
+          quantity: qty,
+          price: 1000.0 * units,
+          packageId: id ?? 'pkg-$name',
+          packageName: name,
+          unitsPerPackage: units,
+        );
+    SaleItem single(String product, int qty) => SaleItem(
+          productId: product,
+          productName: product,
+          quantity: qty,
+          price: 1000,
+          packageId: productPackageSingleItemId,
+          packageName: 'Single',
+          unitsPerPackage: 1,
+        );
+
+    final sales = [
+      _sale('s1', [
+        pack('Red Bull', 2, 'Carton', 24),
+        single('Red Bull', 3),
+        _item('Soap', 4, 500),
+      ]),
+      _sale('s2', [
+        pack('Red Bull', 1, 'Carton', 24),
+        pack('Red Bull', 1, 'Pack', 6),
+        _item('Red Bull', 2, 1000),
+      ]),
+    ];
+
+    test('totals count packages and loose units apart', () {
+      final m = ReportMetrics.sales(sales);
+      expect(m.itemsSold, 2 * 24 + 3 + 4 + 24 + 6 + 2);
+      expect(m.packagesSold, 4);
+      expect(m.singlesSold, 3 + 4 + 2);
+    });
+
+    test('per product: each package kind, then singles', () {
+      final stats = ReportMetrics.productStats(sales);
+      final redBull = stats['Red Bull']!;
+      expect(redBull.units, 3 * 24 + 6 + 3 + 2);
+      expect(redBull.packageCount, 4);
+      expect(redBull.singles, 5);
+      expect(redBull.breakdown, '3 Carton (24), 1 Pack (6), 5 singles');
+      final soap = stats['Soap']!;
+      expect(soap.packages, isEmpty);
+      expect(soap.breakdown, '');
+      expect(soap.singles, 4);
+    });
+
+    test('a category filter also filters the package counts', () {
+      final m = ReportMetrics.sales(sales,
+          itemFilter: (i) => i.productId == 'Soap');
+      expect(m.packagesSold, 0);
+      expect(m.singlesSold, 4);
+    });
+  });
+
   group('revenueSeries', () {
     DateTimeRange r(DateTime a, DateTime b) => DateTimeRange(start: a, end: b);
 
