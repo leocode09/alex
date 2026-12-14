@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -170,6 +171,18 @@ class SaleRepository {
     _fallbackDeleted.resetCache();
   }
 
+  /// Tests: drop the cached ledger only (as after an app restart).
+  @visibleForTesting
+  static void debugDropCache() {
+    _cache = null;
+    _loading = null;
+    _generation++;
+  }
+
+  /// Tests: whether the whole ledger is held in memory.
+  @visibleForTesting
+  static bool get debugLedgerCached => _cache != null;
+
   // ======================= READS =======================
 
   /// All locally kept sales, newest first. After the retention policy runs
@@ -213,6 +226,39 @@ class SaleRepository {
       if (identical(_loading, started)) _loading = null;
     });
     return _loading = started;
+  }
+
+  /// The local sales whose id is in [ids] (any order), without loading the
+  /// whole ledger when it is not cached yet: a SQLite lookup by id.
+  Future<List<Sale>> _salesWithIds(Set<String> ids) async {
+    if (ids.isEmpty) return const <Sale>[];
+    final cached = _cache;
+    if (cached != null || !await _useSqlite()) {
+      return [
+        for (final s in cached ?? await _ledger())
+          if (ids.contains(s.id)) s,
+      ];
+    }
+    final db = await _appDb.database;
+    final raw = <String>[];
+    final list = ids.toList(growable: false);
+    // SQLite allows at most 999 bound variables in older versions.
+    const chunk = 500;
+    for (var i = 0; i < list.length; i += chunk) {
+      final part = list.sublist(i, math.min(i + chunk, list.length));
+      final rows = await db.query(
+        AppDatabase.tableSales,
+        columns: ['data'],
+        where: 'id IN (${List.filled(part.length, '?').join(',')})',
+        whereArgs: part,
+      );
+      for (final r in rows) {
+        raw.add(r['data'] as String);
+      }
+    }
+    return raw.length > _decodeInIsolateThreshold
+        ? await compute(_decodeSaleRows, raw)
+        : _decodeSaleRows(raw);
   }
 
   Future<List<Sale>> _loadLedger() async {
@@ -607,12 +653,17 @@ class SaleRepository {
       await CustomerPaymentRepository().getAll(),
     );
     if (allocations.isEmpty) return const <Sale>[];
+    // Only sales a payment points at can change.
+    final targets = <String>{
+      for (final id in allocations.keys)
+        if (saleIds == null || saleIds.contains(id)) id,
+    };
+    if (targets.isEmpty) return const <Sale>[];
     final keptBySale = CustomerLedger.repaidKeptBySale(
       await CustomerCreditRepository().getAll(),
     );
     final raised = <Sale>[];
-    for (final sale in List<Sale>.of(await _ledger())) {
-      if (saleIds != null && !saleIds.contains(sale.id)) continue;
+    for (final sale in await _salesWithIds(targets)) {
       final mine = allocations[sale.id];
       if (mine == null) continue;
       final kept = keptBySale[sale.id] ?? 0;
@@ -631,16 +682,21 @@ class SaleRepository {
   /// ([deviceId]) are stamped and pushed (this phone recorded them, so its
   /// row is the one the others need); every other row is repaired locally
   /// only (`bump: false`). Returns the raised sales.
+  ///
+  /// Reads only the receipts payments point at, never the whole ledger: it
+  /// runs at every start, and on Android the UI isolate shares the main
+  /// thread, so loading thousands of receipts here froze the start screen.
   Future<List<Sale>> repairPaymentRows({required String deviceId}) async {
+    final payments = await CustomerPaymentRepository().getAll();
     final own = <String>{
-      for (final e in await CustomerPaymentRepository().getAll())
+      for (final e in payments)
         if (e.deviceId == deviceId) ...e.saleIds,
     };
     if (own.isEmpty) return reconcilePayments(bump: false);
     final raised = await reconcilePayments(saleIds: own);
     final others = <String>{
-      for (final s in await _ledger())
-        if (!own.contains(s.id)) s.id,
+      for (final id in PaymentLedger.allocationsBySale(payments).keys)
+        if (!own.contains(id)) id,
     };
     return [
       ...raised,

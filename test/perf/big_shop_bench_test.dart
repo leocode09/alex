@@ -52,6 +52,7 @@ class Stall {
       final now = _sw.elapsedMicroseconds;
       final gap = now - _last;
       if (gap > max) max = gap;
+      if (gap > 4000) busy += gap - 1000;
       _last = now;
     });
   }
@@ -59,6 +60,11 @@ class Stall {
   late int _last;
   late final Timer _timer;
   int max = 0;
+
+  /// Microseconds the isolate spent in stalls over 4 ms (roughly its busy
+  /// time: on Android the UI isolate runs on the main thread, so this is
+  /// time the phone cannot answer a touch either).
+  int busy = 0;
   void stop() => _timer.cancel();
 }
 
@@ -73,7 +79,8 @@ Future<void> measure(String label, Future<void> Function() body) async {
   stall.stop();
   // ignore: avoid_print
   print('BENCH ${label.padRight(44)} wall ${sw.elapsedMilliseconds.toString().padLeft(6)} ms'
-      '   max UI stall ${(stall.max / 1000).toStringAsFixed(1).padLeft(7)} ms');
+      '   max UI stall ${(stall.max / 1000).toStringAsFixed(1).padLeft(7)} ms'
+      '   busy ${(stall.busy / 1000).toStringAsFixed(0).padLeft(6)} ms');
 }
 
 void main() {
@@ -157,6 +164,45 @@ void main() {
         ),
     ];
     await SaleRepository().upsertSalesFromSync(sales, fromCloud: false);
+
+    // Cold start: drop the sales and product caches (the biggest), then do
+    // at once what the app does when it opens (repayment repair, the
+    // landing page's providers).
+    SaleRepository.debugReset();
+    ProductRepository.debugResetCache();
+    final cold = ProviderContainer();
+    await measure('cold start burst (repair + landing providers)', () async {
+      await Future.wait<Object?>([
+        SaleRepository().repairPaymentRows(deviceId: 'me'),
+        cold.read(productsProvider.future),
+        cold.read(salesProvider.future),
+        cold.read(customersProvider.future),
+        cold.read(customerSummariesProvider.future),
+        cold.read(stockSheetProvider.future),
+        cold.read(inventoryVarianceStatsProvider.future),
+      ]);
+    });
+    cold.dispose();
+    // The same parts one by one, each from cold.
+    final parts = <String, Future<Object?> Function(ProviderContainer c)>{
+      'sales ledger load': (_) => SaleRepository().getAllSales(),
+      'products load': (c) => c.read(productsProvider.future),
+      'repayment repair (warm ledger)': (_) =>
+          SaleRepository().repairPaymentRows(deviceId: 'me'),
+      'customer summaries': (c) => c.read(customerSummariesProvider.future),
+      'stock sheet + variance stats': (c) => Future.wait<Object?>([
+            c.read(stockSheetProvider.future),
+            c.read(inventoryVarianceStatsProvider.future),
+          ]),
+    };
+    for (final part in parts.entries) {
+      SaleRepository.debugReset();
+      ProductRepository.debugResetCache();
+      if (part.key.contains('warm')) await SaleRepository().getAllSales();
+      final c = ProviderContainer();
+      await measure('cold: ${part.key}', () => part.value(c));
+      c.dispose();
+    }
 
     final container = ProviderContainer();
     addTearDown(container.dispose);

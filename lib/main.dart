@@ -94,7 +94,12 @@ Future<void> _bootstrapBackgroundServices() async {
 /// its sale rows (on a phone without sync no import would do it). Runs in
 /// the import queue, so an import landing meanwhile is never overwritten;
 /// only rows of this phone's own payments get a new timestamp.
+///
+/// Waits until the app has opened: on Android the UI isolate runs on the
+/// main thread, so start-up work competes with the first screens (a busy
+/// shop's start screen once froze into "ALEX isn't responding").
 Future<void> _repairRepaymentRows() async {
+  await Future<void>.delayed(const Duration(seconds: 20));
   try {
     final deviceId = await InstallIdService.ensure();
     final raised = await SyncService.runExclusive(

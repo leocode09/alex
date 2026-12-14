@@ -740,5 +740,32 @@ void main() {
       expect(theirs.amountPaid, 20);
       expect(theirs.updatedAt, t0);
     });
+
+    test(
+        'start-up repair with nothing cached reads only paid receipts '
+        'and still repairs them', () async {
+      final repo = SaleRepository();
+      await repo.upsertSalesFromSync(
+        [row('mine'), row('theirs'), for (var i = 0; i < 30; i++) row('x$i')],
+        fromCloud: true,
+      );
+      await CustomerPaymentRepository()
+          .insertEntry(payment('pay-1', 'mine', 30, device: 'me'));
+      await CustomerPaymentRepository()
+          .insertEntry(payment('pay-2', 'theirs', 20, device: 'other'));
+      // A cold start: the ledger cache is empty, the database is not.
+      SaleRepository.debugDropCache();
+
+      final raised = await repo.repairPaymentRows(deviceId: 'me');
+      expect(raised.map((s) => s.id), unorderedEquals(['mine', 'theirs']));
+      expect(SaleRepository.debugLedgerCached, isFalse);
+      final mine = (await repo.getSaleById('mine'))!;
+      final theirs = (await repo.getSaleById('theirs'))!;
+      expect(mine.amountPaid, 30);
+      expect(mine.updatedAt.isAfter(t0), isTrue);
+      expect(theirs.amountPaid, 20);
+      expect(theirs.updatedAt, t0);
+      expect((await repo.getAllSales()), hasLength(32));
+    });
   });
 }
