@@ -12,6 +12,7 @@ import '../../../providers/receipt_provider.dart';
 import '../../../helpers/license_gate.dart';
 import '../../../helpers/pin_protection.dart';
 import '../../../services/pin_service.dart';
+import '../../../services/product_popularity.dart';
 import '../../../utils/money_format.dart';
 
 class ProductCatalogPage extends ConsumerStatefulWidget {
@@ -23,12 +24,14 @@ class ProductCatalogPage extends ConsumerStatefulWidget {
 
 class _ProductCatalogPageState extends ConsumerState<ProductCatalogPage> {
   final _searchController = TextEditingController();
-  String _sortBy = 'name';
+  /// Best sellers first by default (search results too).
+  String _sortBy = 'popular';
 
   // Memoized sort result: re-cloning and re-sorting the full list on every
   // build is wasted work when neither the list nor the sort mode changed.
   List<Product>? _sortInput;
   String? _sortInputMode;
+  ProductPopularity? _sortPopularity;
   List<Product>? _sortResult;
 
   @override
@@ -50,14 +53,20 @@ class _ProductCatalogPageState extends ConsumerState<ProductCatalogPage> {
     super.dispose();
   }
 
-  List<Product> _sortProducts(List<Product> products) {
+  List<Product> _sortProducts(
+    List<Product> products,
+    ProductPopularity popularity,
+  ) {
     if (identical(products, _sortInput) &&
         _sortBy == _sortInputMode &&
+        (_sortBy != 'popular' || identical(popularity, _sortPopularity)) &&
         _sortResult != null) {
       return _sortResult!;
     }
-    final sorted = List<Product>.from(products);
-    if (_sortBy == 'name') {
+    var sorted = List<Product>.from(products);
+    if (_sortBy == 'popular') {
+      sorted = popularity.sort(sorted, ref.read(searchQueryProvider));
+    } else if (_sortBy == 'name') {
       sorted.sort((a, b) => a.name.compareTo(b.name));
     } else if (_sortBy == 'stock') {
       sorted.sort((a, b) => a.stock.compareTo(b.stock));
@@ -66,6 +75,7 @@ class _ProductCatalogPageState extends ConsumerState<ProductCatalogPage> {
     }
     _sortInput = products;
     _sortInputMode = _sortBy;
+    _sortPopularity = popularity;
     _sortResult = sorted;
     return sorted;
   }
@@ -117,6 +127,8 @@ class _ProductCatalogPageState extends ConsumerState<ProductCatalogPage> {
             icon: const Icon(Icons.sort),
             onSelected: (value) => setState(() => _sortBy = value),
             itemBuilder: (context) => [
+              const PopupMenuItem(
+                  value: 'popular', child: Text('Best sellers')),
               const PopupMenuItem(value: 'name', child: Text('Name')),
               const PopupMenuItem(value: 'stock', child: Text('Stock')),
               const PopupMenuItem(value: 'price', child: Text('Price')),
@@ -184,7 +196,11 @@ class _ProductCatalogPageState extends ConsumerState<ProductCatalogPage> {
           Expanded(
             child: filteredProductsAsync.when(
               data: (products) {
-                final sortedProducts = _sortProducts(products);
+                final sortedProducts = _sortProducts(
+                  products,
+                  ref.watch(productPopularityProvider).valueOrNull ??
+                      ProductPopularity.empty,
+                );
                 if (sortedProducts.isEmpty) {
                   return Center(
                     child: Column(

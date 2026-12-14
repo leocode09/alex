@@ -4,6 +4,7 @@ import '../models/product.dart';
 import '../models/sale.dart';
 import '../repositories/product_repository.dart';
 import '../services/data_sync_triggers.dart';
+import '../services/product_popularity.dart';
 import 'inventory_movement_provider.dart';
 import 'sale_provider.dart';
 import '../models/sync_data.dart';
@@ -44,6 +45,15 @@ final categoriesProvider = FutureProvider<List<String>>((ref) async {
       .toList()
     ..sort();
   return categories;
+});
+
+/// Best sellers from the stock movement log (see [ProductPopularity]): the
+/// order of the Sales grid, the Inventory catalog and product searches.
+/// Recomputed when the log changes (after a checkout or a sync).
+final productPopularityProvider =
+    FutureProvider<ProductPopularity>((ref) async {
+  final movements = await ref.watch(inventoryMovementsProvider.future);
+  return ProductPopularity.fromMovements(movements, now: DateTime.now());
 });
 
 // Selected category state provider

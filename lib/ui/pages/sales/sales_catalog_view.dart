@@ -9,6 +9,7 @@ import '../../../providers/category_provider.dart';
 import '../../../providers/product_provider.dart';
 import '../../../providers/receipt_provider.dart';
 import '../../../services/pin_service.dart';
+import '../../../services/product_popularity.dart';
 import '../../../utils/money_format.dart';
 import '../../design_system/app_theme_extensions.dart';
 import '../../design_system/app_tokens.dart';
@@ -36,6 +37,7 @@ class _SalesCatalogViewState extends ConsumerState<SalesCatalogView>
   // Filtering + package expansion only reruns when the products list
   // instance, the query or the category changes.
   List<Product>? _cacheProducts;
+  ProductPopularity? _cachePopularity;
   String? _cacheQuery;
   String? _cacheCategory;
   List<CatalogEntry>? _cache;
@@ -61,18 +63,28 @@ class _SalesCatalogViewState extends ConsumerState<SalesCatalogView>
     return ['All', ...names];
   }
 
-  List<CatalogEntry> _entries(List<Product> products) {
+  /// Matching products, best sellers first (also in search results), each
+  /// expanded into its cards.
+  List<CatalogEntry> _entries(
+    List<Product> products,
+    ProductPopularity popularity,
+  ) {
     final cached = _cache;
     if (cached != null &&
         identical(_cacheProducts, products) &&
+        identical(_cachePopularity, popularity) &&
         _cacheQuery == _query &&
         _cacheCategory == _selectedCategory) {
       return cached;
     }
-    final entries = buildCatalogEntries(products.where((p) =>
-        (_selectedCategory == 'All' || p.category == _selectedCategory) &&
-        productMatchesQuery(p, _query)));
+    final entries = buildCatalogEntries(popularity.sort(
+      products.where((p) =>
+          (_selectedCategory == 'All' || p.category == _selectedCategory) &&
+          productMatchesQuery(p, _query)),
+      _query,
+    ));
     _cacheProducts = products;
+    _cachePopularity = popularity;
     _cacheQuery = _query;
     _cacheCategory = _selectedCategory;
     _cache = entries;
@@ -155,7 +167,11 @@ class _SalesCatalogViewState extends ConsumerState<SalesCatalogView>
             loading: () => const Center(child: CircularProgressIndicator()),
             error: (err, _) => Center(child: Text('Error: $err')),
             data: (products) {
-              final entries = _entries(products);
+              final entries = _entries(
+                products,
+                ref.watch(productPopularityProvider).valueOrNull ??
+                    ProductPopularity.empty,
+              );
               if (entries.isEmpty) {
                 return Center(
                   child: Column(

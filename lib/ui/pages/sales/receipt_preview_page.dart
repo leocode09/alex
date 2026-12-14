@@ -20,6 +20,7 @@ import '../../../providers/receipt_provider.dart';
 import '../../../providers/sale_provider.dart';
 import '../../../services/bonus_rule_service.dart';
 import '../../../services/pin_service.dart';
+import '../../../services/product_popularity.dart';
 import '../../../services/receipt_document.dart';
 import '../../../services/receipt_print_service.dart';
 import '../../../services/sale_ledger_service.dart';
@@ -1157,8 +1158,14 @@ class _AddItemDialogState extends ConsumerState<_AddItemDialog> {
                   error: (err, _) =>
                       Center(child: Text('Error loading products: $err')),
                   data: (products) {
-                    final entries = buildCatalogEntries(products
-                        .where((p) => productMatchesQuery(p, _searchQuery)));
+                    // Best sellers first, in search results too.
+                    final popularity =
+                        ref.watch(productPopularityProvider).valueOrNull ??
+                            ProductPopularity.empty;
+                    final entries = buildCatalogEntries(popularity.sort(
+                        products.where(
+                            (p) => productMatchesQuery(p, _searchQuery)),
+                        _searchQuery));
                     if (entries.isEmpty) {
                       return Center(
                         child: Column(
