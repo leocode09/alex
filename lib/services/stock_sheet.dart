@@ -87,7 +87,18 @@ class StockSheet {
       for (var i = dayCount - 1; i >= 0; i--)
         DateTime(today.year, today.month, today.day - i),
     ];
-    final firstDay = days.first;
+    // Local midnights as instants: bounds[i] starts days[i], bounds.last is
+    // tomorrow. Comparing epoch milliseconds against them gives the same
+    // day as converting every movement to local time, without the cost
+    // (a local DateTime is slow to build, and a busy log has thousands of
+    // movements, recomputed on every sale while the sheet is open).
+    final bounds = <int>[
+      for (final day in days) day.millisecondsSinceEpoch,
+      DateTime(today.year, today.month, today.day + 1).millisecondsSinceEpoch,
+    ];
+    final firstMs = bounds.first;
+    final tomorrowMs = bounds.last;
+    final historyStartMs = historyStart?.millisecondsSinceEpoch;
 
     final byProduct = <String, List<InventoryMovement>>{};
     for (final movement in movements) {
@@ -98,8 +109,9 @@ class StockSheet {
     var deliveredToday = 0;
     final rows = <StockSheetRow>[];
 
-    final sortedProducts = [...products]
-      ..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+    final keyed = [for (final p in products) (p.name.toLowerCase(), p)]
+      ..sort((a, b) => a.$1.compareTo(b.$1));
+    final sortedProducts = [for (final entry in keyed) entry.$2];
 
     for (final product in sortedProducts) {
       // Net change, deliveries, sales and counts per day index. Movements
@@ -112,13 +124,13 @@ class StockSheet {
 
       for (final movement
           in byProduct[product.id] ?? const <InventoryMovement>[]) {
-        final day = dayOf(movement.createdAt.toLocal());
-        if (day.isAfter(today)) {
+        final at = movement.createdAt.millisecondsSinceEpoch;
+        if (at >= tomorrowMs) {
           afterToday += movement.delta;
           continue;
         }
-        if (day.isBefore(firstDay)) continue;
-        final index = _daysBetween(firstDay, day);
+        if (at < firstMs) continue;
+        final index = _dayIndex(bounds, at);
         net[index] += movement.delta;
         // Corrections downwards are deliveries too (an over-recorded
         // delivery edited back), so they reduce the day's total.
@@ -130,7 +142,7 @@ class StockSheet {
         if (movement.isVariance) counted[index] = true;
       }
 
-      final createdDay = dayOf(product.createdAt.toLocal());
+      final createdMs = product.createdAt.millisecondsSinceEpoch;
       final cells = List<StockSheetCell>.filled(
         dayCount,
         const StockSheetCell(count: null),
@@ -139,9 +151,11 @@ class StockSheet {
       // day i+1's movements undone.
       var closing = product.stock - afterToday;
       for (var i = dayCount - 1; i >= 0; i--) {
-        final dayEnd = DateTime(days[i].year, days[i].month, days[i].day + 1);
-        final known = !days[i].isBefore(createdDay) &&
-            (historyStart == null || !historyStart.isAfter(dayEnd));
+        final dayEndMs = bounds[i + 1];
+        // The product existed on day i when it was created before the day
+        // ended; the log covers the day when it starts by the day's end.
+        final known = createdMs < dayEndMs &&
+            (historyStartMs == null || historyStartMs <= dayEndMs);
         cells[i] = StockSheetCell(
           count: known ? (closing < 0 ? 0 : closing) : null,
           delivered: delivered[i] < 0 ? 0 : delivered[i],
@@ -164,7 +178,19 @@ class StockSheet {
     );
   }
 
-  static int _daysBetween(DateTime from, DateTime to) =>
-      // Rounded so a daylight-saving change doesn't shift the index.
-      (to.difference(from).inHours / 24).round();
+  /// Index of the day in `[bounds[i], bounds[i + 1])` holding [atMs], which
+  /// must lie in `[bounds.first, bounds.last)`.
+  static int _dayIndex(List<int> bounds, int atMs) {
+    var low = 0;
+    var high = bounds.length - 2;
+    while (low < high) {
+      final mid = (low + high + 1) >> 1;
+      if (bounds[mid] <= atMs) {
+        low = mid;
+      } else {
+        high = mid - 1;
+      }
+    }
+    return low;
+  }
 }
