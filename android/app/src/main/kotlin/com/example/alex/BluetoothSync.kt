@@ -169,7 +169,7 @@ class BluetoothSync(
         sockets[id] = socket
         writers[id] = Executors.newSingleThreadExecutor()
         val device = socket.remoteDevice
-        val name = try {
+        val deviceName = try {
             device.name ?: device.address
         } catch (_: SecurityException) {
             device.address
@@ -179,7 +179,7 @@ class BluetoothSync(
                 "type" to "connected",
                 "id" to id,
                 "address" to device.address,
-                "name" to name,
+                "name" to deviceName,
                 "incoming" to incoming,
             )
         )
