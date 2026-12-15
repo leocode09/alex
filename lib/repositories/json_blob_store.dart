@@ -140,6 +140,9 @@ class JsonBlobStore<T> {
   /// Distinct backups kept per key (oldest deleted first).
   static const int backupsKept = 3;
 
+  /// Records decoded between pauses when a stored list is loaded.
+  static const int _decodeSlice = 250;
+
   /// File name prefix of this store's corrupt-blob backups.
   String get backupPrefix =>
       'corrupt_${key.replaceAll(RegExp(r'[^A-Za-z0-9_.-]'), '_')}_';
@@ -284,7 +287,13 @@ class JsonBlobStore<T> {
         throw BlobReadException(key, 'stored value is not a list');
       }
       var skipped = 0;
+      var seen = 0;
       for (final entry in decoded) {
+        // The UI isolate runs on Android's main thread: let it draw and
+        // answer touches between slices of a big list.
+        if (++seen % _decodeSlice == 0) {
+          await Future<void>.delayed(Duration.zero);
+        }
         T? item;
         try {
           item = _decode(entry);

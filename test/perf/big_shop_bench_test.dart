@@ -78,9 +78,90 @@ Future<void> measure(String label, Future<void> Function() body) async {
   await Future<void>.delayed(const Duration(milliseconds: 5));
   stall.stop();
   // ignore: avoid_print
-  print('BENCH ${label.padRight(44)} wall ${sw.elapsedMilliseconds.toString().padLeft(6)} ms'
+  print(
+      'BENCH ${label.padRight(44)} wall ${sw.elapsedMilliseconds.toString().padLeft(6)} ms'
       '   max UI stall ${(stall.max / 1000).toStringAsFixed(1).padLeft(7)} ms'
       '   busy ${(stall.busy / 1000).toStringAsFixed(0).padLeft(6)} ms');
+}
+
+/// Seeds the big shop (see the counts above) into the current stores.
+Future<void> seedBigShop() async {
+  final now = DateTime.now();
+  final products = [
+    for (var i = 0; i < productCount; i++)
+      Product(
+        id: 'p$i',
+        name: 'Product number $i with a longer name',
+        price: 1000.0 + i,
+        costPrice: 700.0 + i,
+        stock: 500,
+        looseStock: 500,
+        barcode: '600${i.toString().padLeft(9, '0')}',
+        sku: 'SKU-$i',
+        category: 'Category ${i % 12}',
+        createdAt: now.subtract(const Duration(days: 60)),
+      ),
+  ];
+  await ProductRepository().replaceAllProducts(products);
+  await CustomerRepository().replaceAllCustomers([
+    for (var i = 0; i < customerCount; i++)
+      Customer(
+        id: 'c$i',
+        name: 'Customer $i',
+        phone: '+25078${i.toString().padLeft(7, '0')}',
+        joinDate: now.subtract(const Duration(days: 90)),
+      ),
+  ]);
+  await CustomerCreditRepository().replaceAll([
+    for (var i = 0; i < creditCount; i++)
+      CustomerCreditEntry(
+        id: 'bonus-s$i',
+        customerId: 'c${i % customerCount}',
+        type: CustomerCreditEntryType.bonus,
+        amount: 50,
+        saleId: 's$i',
+        createdAt: now.subtract(Duration(minutes: i * 20)),
+      ),
+  ]);
+  await InventoryMovementRepository().replaceAllMovements([
+    for (var i = 0; i < movementCount; i++)
+      InventoryMovement(
+        id: 'm$i',
+        productId: 'p${i % productCount}',
+        productName: 'Product number ${i % productCount} with a longer name',
+        delta: -1,
+        stockBefore: 501,
+        stockAfter: 500,
+        reason: i % 10 == 0 ? 'variance_count' : 'sale',
+        referenceId: 's$i',
+        unitPrice: 1000,
+        unitCost: 700,
+        createdAt: now.subtract(Duration(minutes: i * 10)),
+      ),
+  ]);
+  final sales = [
+    for (var i = 0; i < saleCount; i++)
+      Sale(
+        id: 's$i',
+        items: [
+          for (var k = 0; k < 3; k++)
+            SaleItem(
+              productId: 'p${(i + k * 7) % productCount}',
+              productName: 'Product number ${(i + k * 7) % productCount}',
+              quantity: 1 + k,
+              price: 1000,
+              costPrice: 700,
+            ),
+        ],
+        total: 6000,
+        paymentMethod: i % 15 == 0 ? 'Pay Later' : 'Cash',
+        amountPaid: i % 15 == 0 ? 0 : null,
+        employeeId: 'till',
+        customerId: i % 3 == 0 ? 'c${i % customerCount}' : null,
+        createdAt: now.subtract(Duration(minutes: i * 7)),
+      ),
+  ];
+  await SaleRepository().upsertSalesFromSync(sales, fromCloud: false);
 }
 
 void main() {
@@ -88,82 +169,7 @@ void main() {
 
   test('big shop hot paths', () async {
     await resetLedgerStores();
-    final now = DateTime.now();
-    final products = [
-      for (var i = 0; i < productCount; i++)
-        Product(
-          id: 'p$i',
-          name: 'Product number $i with a longer name',
-          price: 1000.0 + i,
-          costPrice: 700.0 + i,
-          stock: 500,
-          looseStock: 500,
-          barcode: '600${i.toString().padLeft(9, '0')}',
-          sku: 'SKU-$i',
-          category: 'Category ${i % 12}',
-          createdAt: now.subtract(const Duration(days: 60)),
-        ),
-    ];
-    await ProductRepository().replaceAllProducts(products);
-    await CustomerRepository().replaceAllCustomers([
-      for (var i = 0; i < customerCount; i++)
-        Customer(
-          id: 'c$i',
-          name: 'Customer $i',
-          phone: '+25078${i.toString().padLeft(7, '0')}',
-          joinDate: now.subtract(const Duration(days: 90)),
-        ),
-    ]);
-    await CustomerCreditRepository().replaceAll([
-      for (var i = 0; i < creditCount; i++)
-        CustomerCreditEntry(
-          id: 'bonus-s$i',
-          customerId: 'c${i % customerCount}',
-          type: CustomerCreditEntryType.bonus,
-          amount: 50,
-          saleId: 's$i',
-          createdAt: now.subtract(Duration(minutes: i * 20)),
-        ),
-    ]);
-    await InventoryMovementRepository().replaceAllMovements([
-      for (var i = 0; i < movementCount; i++)
-        InventoryMovement(
-          id: 'm$i',
-          productId: 'p${i % productCount}',
-          productName: 'Product number ${i % productCount} with a longer name',
-          delta: -1,
-          stockBefore: 501,
-          stockAfter: 500,
-          reason: i % 10 == 0 ? 'variance_count' : 'sale',
-          referenceId: 's$i',
-          unitPrice: 1000,
-          unitCost: 700,
-          createdAt: now.subtract(Duration(minutes: i * 10)),
-        ),
-    ]);
-    final sales = [
-      for (var i = 0; i < saleCount; i++)
-        Sale(
-          id: 's$i',
-          items: [
-            for (var k = 0; k < 3; k++)
-              SaleItem(
-                productId: 'p${(i + k * 7) % productCount}',
-                productName: 'Product number ${(i + k * 7) % productCount}',
-                quantity: 1 + k,
-                price: 1000,
-                costPrice: 700,
-              ),
-          ],
-          total: 6000,
-          paymentMethod: i % 15 == 0 ? 'Pay Later' : 'Cash',
-          amountPaid: i % 15 == 0 ? 0 : null,
-          employeeId: 'till',
-          customerId: i % 3 == 0 ? 'c${i % customerCount}' : null,
-          createdAt: now.subtract(Duration(minutes: i * 7)),
-        ),
-    ];
-    await SaleRepository().upsertSalesFromSync(sales, fromCloud: false);
+    await seedBigShop();
 
     // Cold start: drop the sales and product caches (the biggest), then do
     // at once what the app does when it opens (repayment repair, the

@@ -936,7 +936,12 @@ class CloudSyncService extends ChangeNotifier {
 
   /// Docs per page of a first-sync download.
   @visibleForTesting
-  static const int firstSyncPageSize = 200;
+  static const int firstSyncPageSize = 50;
+
+  /// Pause between first-sync pages and between import slices, so a big
+  /// download never holds the main thread for long (1.0.24: 1.0.23's pages
+  /// of 200 with 50 ms pauses still froze a phone).
+  static const Duration _slicePause = Duration(milliseconds: 300);
 
   /// Downloads [query] from the server in pages of [firstSyncPageSize]
   /// ordered by [orderBy] (a field the query filters on, or
@@ -970,7 +975,7 @@ class CloudSyncService extends ChangeNotifier {
         last = page.docs.last;
       }
       if (page.docs.length < firstSyncPageSize) return count;
-      await Future<void>.delayed(const Duration(milliseconds: 50));
+      await Future<void>.delayed(_slicePause);
       if (gen != _generation) return null;
     }
   }
@@ -1016,15 +1021,30 @@ class CloudSyncService extends ChangeNotifier {
           change.doc,
     ];
     final fromCache = snap.metadata.isFromCache;
-    final ok = await _importDocs(
-      collection,
-      docs,
-      state,
-      // Only a server snapshot proves nothing older is missing: a cache
-      // snapshot may lack other devices' writes, and a cursor advanced past
-      // them would skip them on every later start.
-      serverCursorMs: fromCache ? null : _newestServerWrite(snap),
-    );
+    // Only a server snapshot proves nothing older is missing: a cache
+    // snapshot may lack other devices' writes, and a cursor advanced past
+    // them would skip them on every later start.
+    final serverCursorMs = fromCache ? null : _newestServerWrite(snap);
+    // A long catch-up (phone offline for days) is imported in small slices
+    // with pauses; the cursor moves only with the last slice.
+    var ok = true;
+    for (var i = 0; ok && i < docs.length; i += firstSyncPageSize) {
+      if (i > 0) {
+        await Future<void>.delayed(_slicePause);
+        if (gen != _generation) return;
+      }
+      final end = math.min(i + firstSyncPageSize, docs.length);
+      ok = await _importDocs(
+        collection,
+        docs.sublist(i, end),
+        state,
+        serverCursorMs: end == docs.length ? serverCursorMs : null,
+      );
+    }
+    if (ok && docs.isEmpty) {
+      ok = await _importDocs(collection, docs, state,
+          serverCursorMs: serverCursorMs);
+    }
     if (gen != _generation) return;
     if (!ok) {
       // Cursor not advanced: re-attach so the listener re-reads from it.

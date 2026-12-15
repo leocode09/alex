@@ -381,11 +381,129 @@ class SyncService {
   /// Upsert-merges [incomingData] into local storage: by id, newest version
   /// wins, tombstones are applied first and never resurrected, nothing local
   /// is dropped. Imports are serialized with [runExclusive].
+  ///
+  /// A big batch (a full share from a peer, a long cloud catch-up) is
+  /// imported in slices of [importSliceSize] records, one collection at a
+  /// time in the usual order, with a pause between slices: the UI isolate
+  /// runs on Android's main thread, and one import of thousands of records
+  /// froze the phone ("ALEX isn't responding").
   Future<SyncResult> importData(
     SyncData incomingData, {
     ImportOrigin origin = ImportOrigin.peer,
-  }) {
-    return runExclusive(() => _import(incomingData, origin));
+  }) async {
+    final slices = sliceForImport(incomingData);
+    if (slices.length == 1) {
+      return runExclusive(() => _import(incomingData, origin));
+    }
+    final total = SyncResult(success: true);
+    for (var i = 0; i < slices.length; i++) {
+      if (i > 0) await Future<void>.delayed(importSlicePause);
+      final r = await runExclusive(() => _import(slices[i], origin));
+      total
+        ..changed = total.changed || r.changed
+        ..productsImported += r.productsImported
+        ..categoriesImported += r.categoriesImported
+        ..customersImported += r.customersImported
+        ..employeesImported += r.employeesImported
+        ..expensesImported += r.expensesImported
+        ..salesImported += r.salesImported
+        ..storesImported += r.storesImported
+        ..inventoryMovementsImported += r.inventoryMovementsImported
+        ..customerCreditEntriesImported += r.customerCreditEntriesImported
+        ..customerPaymentsImported += r.customerPaymentsImported;
+      if (!r.success) {
+        total
+          ..success = false
+          ..message = r.message;
+        return total;
+      }
+    }
+    total.message = 'Sync completed successfully';
+    return total;
+  }
+
+  /// Records per import slice. See [importData].
+  static const int importSliceSize = 100;
+
+  /// Pause between import slices.
+  static const Duration importSlicePause = Duration(milliseconds: 150);
+
+  /// Splits [data] into slices of at most [importSliceSize] records, one
+  /// collection per slice, in import order. Tombstones and shop settings
+  /// ride with the first slice. Small data stays one slice (itself).
+  @visibleForTesting
+  static List<SyncData> sliceForImport(SyncData data) {
+    final sizes = [
+      data.products.length,
+      data.categories.length,
+      data.customers.length,
+      data.employees.length,
+      data.expenses.length,
+      data.sales.length,
+      data.stores.length,
+      data.inventoryMovements.length,
+      data.customerCreditEntries.length,
+      data.customerPayments.length,
+    ];
+    if (sizes.fold<int>(0, (a, b) => a + b) <= importSliceSize) return [data];
+
+    SyncData empty() => SyncData(
+          products: const [],
+          categories: const [],
+          customers: const [],
+          employees: const [],
+          expenses: const [],
+          sales: const [],
+          stores: const [],
+          deviceId: data.deviceId,
+          syncTimestamp: data.syncTimestamp,
+          syncVersion: data.syncVersion,
+        );
+    final slices = <SyncData>[
+      SyncData(
+        products: const [],
+        categories: const [],
+        customers: const [],
+        employees: const [],
+        expenses: const [],
+        sales: const [],
+        stores: const [],
+        deletedProductIds: data.deletedProductIds,
+        deletedCategoryIds: data.deletedCategoryIds,
+        deletedCustomerIds: data.deletedCustomerIds,
+        deletedEmployeeIds: data.deletedEmployeeIds,
+        deletedExpenseIds: data.deletedExpenseIds,
+        deletedStoreIds: data.deletedStoreIds,
+        deletedCustomerCreditEntryIds: data.deletedCustomerCreditEntryIds,
+        deletedCustomerPaymentIds: data.deletedCustomerPaymentIds,
+        deletedSaleIds: data.deletedSaleIds,
+        shopAppSettings: data.shopAppSettings,
+        deviceId: data.deviceId,
+        syncTimestamp: data.syncTimestamp,
+        syncVersion: data.syncVersion,
+      ),
+    ];
+    void add<T>(List<T> items, SyncData Function(SyncData e, List<T> p) put) {
+      for (var i = 0; i < items.length; i += importSliceSize) {
+        final end = i + importSliceSize > items.length
+            ? items.length
+            : i + importSliceSize;
+        slices.add(put(empty(), items.sublist(i, end)));
+      }
+    }
+
+    add(data.products, (e, p) => e.copyWith(products: p));
+    add(data.categories, (e, p) => e.copyWith(categories: p));
+    add(data.customers, (e, p) => e.copyWith(customers: p));
+    add(data.employees, (e, p) => e.copyWith(employees: p));
+    add(data.expenses, (e, p) => e.copyWith(expenses: p));
+    add(data.sales, (e, p) => e.copyWith(sales: p));
+    add(data.stores, (e, p) => e.copyWith(stores: p));
+    add(data.inventoryMovements, (e, p) => e.copyWith(inventoryMovements: p));
+    add(data.customerCreditEntries,
+        (e, p) => e.copyWith(customerCreditEntries: p));
+    add(data.customerPayments, (e, p) => e.copyWith(customerPayments: p));
+    return slices;
   }
 
   Future<SyncResult> _import(SyncData data, ImportOrigin origin) async {
@@ -468,8 +586,7 @@ class SyncService {
       result.salesImported = sales.length;
       track(SyncCollections.sales, sales);
 
-      final stores =
-          await merge(() => _storeRepo.upsertFromSync(data.stores));
+      final stores = await merge(() => _storeRepo.upsertFromSync(data.stores));
       result.storesImported = stores.length;
       track(SyncCollections.stores, stores);
 
@@ -504,8 +621,8 @@ class SyncService {
       result.customerCreditEntriesImported = creditEntries.length;
       track(SyncCollections.customerCreditEntries, creditEntries);
 
-      final payments = await merge(
-          () => _paymentRepo.upsertFromSync(data.customerPayments));
+      final payments =
+          await merge(() => _paymentRepo.upsertFromSync(data.customerPayments));
       result.customerPaymentsImported = payments.length;
       track(SyncCollections.customerPayments, payments);
       if (payments.isNotEmpty || sales.isNotEmpty) {
