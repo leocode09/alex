@@ -44,6 +44,10 @@ class FreezeWatch {
   bool _dirty = false;
   bool _started = false;
 
+  /// Stops the watchdog (tests).
+  @visibleForTesting
+  void stop() => _timer?.cancel();
+
   /// Records one step ("cloud page products 50"). Cheap; safe anywhere.
   static void mark(String step) => instance._mark(step);
 
@@ -113,51 +117,77 @@ class FreezeWatch {
       final anrs = exits
           .where((e) => e['reason'] == 6 && _ms(e['timestamp']) > reported)
           .toList();
-      final stalled = previousTrail.contains('STALL ');
-      if (anrs.isEmpty && !stalled) return;
-      final newest = anrs.isEmpty
-          ? reported
-          : anrs.map((e) => _ms(e['timestamp'])).reduce(max);
-
-      final info = await PackageInfo.fromPlatform();
-      final android = await DeviceInfoPlugin().androidInfo;
-      var id = prefs.getString(_idKey);
-      if (id == null) {
-        id = '${DateTime.now().millisecondsSinceEpoch}-'
-            '${Random.secure().nextInt(1 << 30)}';
-        await prefs.setString(_idKey, id);
+      // Only long stalls are worth a report; short ones stay in the trail.
+      final stalled = RegExp(r'STALL (\d+)ms')
+          .allMatches(previousTrail)
+          .any((m) => int.parse(m.group(1)!) >= 2000);
+      // Reports not delivered yet (offline, server down) wait in a file.
+      final pendingFile = File('${_file!.parent.path}/pending.json');
+      final pending = <Object?>[];
+      if (pendingFile.existsSync()) {
+        try {
+          pending.addAll(jsonDecode(pendingFile.readAsStringSync()) as List);
+        } catch (_) {}
       }
-      final body = jsonEncode({
-        'id': id,
-        'app': '${info.version}+${info.buildNumber}',
-        'model': '${android.manufacturer} ${android.model}',
-        'android': android.version.release,
-        'sdk': android.version.sdkInt,
-        'sentAt': DateTime.now().toIso8601String(),
-        'previousTrail': previousTrail,
-        'exits': [
-          for (final e in exits)
-            {
-              'reason': e['reason'],
-              'at': DateTime.fromMillisecondsSinceEpoch(_ms(e['timestamp']))
-                  .toIso8601String(),
-              'description': e['description'],
-              'pssKb': e['pss'],
-              if (e['trace'] is String) 'mainThread': _mainThread(e['trace']),
-            },
-        ],
-      });
+      if (anrs.isNotEmpty || stalled) {
+        pending.add(await _buildReport(prefs, previousTrail, exits));
+        while (pending.length > 3) {
+          pending.removeAt(0);
+        }
+        pendingFile.writeAsStringSync(jsonEncode(pending), flush: true);
+        if (anrs.isNotEmpty) {
+          await prefs.setInt(
+              _reportedKey, anrs.map((e) => _ms(e['timestamp'])).reduce(max));
+        }
+      }
+      if (pending.isEmpty) return;
       final res = await http
           .post(Uri.parse(_endpoint),
-              headers: {'content-type': 'application/json'}, body: body)
+              headers: {'content-type': 'application/json'},
+              body: jsonEncode({'reports': pending}))
           .timeout(const Duration(seconds: 30));
       if (res.statusCode >= 200 && res.statusCode < 300) {
-        await prefs.setInt(_reportedKey, newest);
+        pendingFile.deleteSync();
         _mark('freeze report sent');
       }
     } catch (e) {
       debugPrint('FreezeWatch: report failed: $e');
     }
+  }
+
+  Future<Map<String, Object?>> _buildReport(
+    SharedPreferences prefs,
+    String previousTrail,
+    List<Map<String, Object?>> exits,
+  ) async {
+    final info = await PackageInfo.fromPlatform();
+    final android = await DeviceInfoPlugin().androidInfo;
+    var id = prefs.getString(_idKey);
+    if (id == null) {
+      id = '${DateTime.now().millisecondsSinceEpoch}-'
+          '${Random.secure().nextInt(1 << 30)}';
+      await prefs.setString(_idKey, id);
+    }
+    return {
+      'id': id,
+      'app': '${info.version}+${info.buildNumber}',
+      'model': '${android.manufacturer} ${android.model}',
+      'android': android.version.release,
+      'sdk': android.version.sdkInt,
+      'sentAt': DateTime.now().toIso8601String(),
+      'previousTrail': previousTrail,
+      'exits': [
+        for (final e in exits)
+          {
+            'reason': e['reason'],
+            'at': DateTime.fromMillisecondsSinceEpoch(_ms(e['timestamp']))
+                .toIso8601String(),
+            'description': e['description'],
+            'pssKb': e['pss'],
+            if (e['trace'] is String) 'mainThread': _mainThread(e['trace']),
+          },
+      ],
+    };
   }
 
   Future<List<Map<String, Object?>>> _exitReasons() async {
