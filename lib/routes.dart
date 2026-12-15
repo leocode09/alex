@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'routing/gate.dart';
+import 'services/diag/freeze_watch.dart';
 import 'ui/design_system/app_route_transitions.dart';
 
 // Widgets
@@ -433,6 +434,14 @@ final routerProvider = Provider<GoRouter>((ref) {
       ),
     ],
   );
+  // The page in freeze reports: the route pattern, never ids or queries.
+  var lastPage = '';
+  router.routerDelegate.addListener(() {
+    final page = router.routerDelegate.currentConfiguration.fullPath;
+    if (page == lastPage) return;
+    lastPage = page;
+    FreezeWatch.mark('page $page');
+  });
   // The router listens to the long-lived PinService state; detach it
   // before the local notifier goes away.
   ref.onDispose(() {
