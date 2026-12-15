@@ -20,6 +20,7 @@ import 'shop_peer_gate.dart';
 import 'sync_frame_codec.dart';
 import 'sync_message_utils.dart';
 import 'sync_service.dart';
+import 'diag/freeze_watch.dart';
 
 /// Status codes reported by [LanSyncService.status]. Gate denials use the
 /// codes from [ShopPeerGate].
@@ -1604,6 +1605,7 @@ class LanSyncService extends ChangeNotifier {
     if (!data.hasContent) return;
     _importQueue = _importQueue.then((_) async {
       try {
+        FreezeWatch.mark('lan import');
         final result = await _syncService.importData(data);
         if (result.success && result.changed) {
           // Relay what peers sent to the cloud (no-op unless cloud sync

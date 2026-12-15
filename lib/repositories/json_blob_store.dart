@@ -6,6 +6,7 @@ import 'package:path_provider/path_provider.dart';
 
 import '../models/sync_data.dart';
 import '../services/database_helper.dart';
+import '../services/diag/freeze_watch.dart';
 
 /// Thrown when a stored collection cannot be read at all (the JSON root is
 /// unparseable or not a list). Every write that depends on the current
@@ -266,6 +267,8 @@ class JsonBlobStore<T> {
     } catch (e) {
       throw BlobReadException(key, e);
     }
+    FreezeWatch.mark(
+        'load $key ${raw == null ? 'empty' : '${raw.length} chars'}');
     final items = <T>[];
     var seeded = false;
     if (raw == null) {

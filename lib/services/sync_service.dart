@@ -26,6 +26,7 @@ import 'shop_app_settings_service.dart';
 import 'stock_baseline_store.dart';
 import 'stock_reconciler.dart';
 import 'sync_event_bus.dart';
+import 'diag/freeze_watch.dart';
 
 /// Where an import came from.
 ///  - [cloud]: the version is already in Firestore, so imported sales are
@@ -507,6 +508,11 @@ class SyncService {
   }
 
   Future<SyncResult> _import(SyncData data, ImportOrigin origin) async {
+    FreezeWatch.mark('import ${origin.name} '
+        'p${data.products.length} c${data.customers.length} '
+        's${data.sales.length} m${data.inventoryMovements.length} '
+        'cr${data.customerCreditEntries.length} '
+        'pay${data.customerPayments.length}');
     try {
       final result = SyncResult();
       final appliedKeys = <String>[];
@@ -678,6 +684,7 @@ class SyncService {
           collections: changedCollections,
         );
       }
+      FreezeWatch.mark('import done ${result.totalImported}');
       return result;
     } catch (e) {
       debugPrint('Error importing sync data: $e');

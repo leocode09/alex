@@ -13,6 +13,9 @@ export default {
 		const url = new URL(request.url);
 		const path = url.pathname;
 
+		if (path === "/diag" && request.method === "POST") {
+			return storeDiag(request);
+		}
 		if (request.method !== "GET" && request.method !== "HEAD") {
 			return new Response("Method not allowed", { status: 405, headers: { Allow: "GET, HEAD" } });
 		}
@@ -37,6 +40,36 @@ export default {
 		return new Response("Not found", { status: 404 });
 	},
 } satisfies ExportedHandler;
+
+const DIAG_MAX_BYTES = 256 * 1024;
+
+/**
+ * Freeze reports from the app (FreezeWatch): step trail, ANR main-thread
+ * stack, phone model. Stored in R2 under diag/<day>/; read with
+ * `cf r2 objects list/get` in cloudflare/. Write-only from the internet.
+ */
+async function storeDiag(request: Request): Promise<Response> {
+	const length = Number(request.headers.get("content-length") ?? "0");
+	if (length > DIAG_MAX_BYTES) {
+		return new Response("Too large", { status: 413 });
+	}
+	const body = await request.text();
+	if (body.length > DIAG_MAX_BYTES) {
+		return new Response("Too large", { status: 413 });
+	}
+	try {
+		JSON.parse(body);
+	} catch {
+		return new Response("Bad JSON", { status: 400 });
+	}
+	const now = new Date();
+	const day = now.toISOString().slice(0, 10);
+	const key = `diag/${day}/${now.getTime()}-${crypto.randomUUID()}.json`;
+	await env.RELEASES.put(key, body, {
+		httpMetadata: { contentType: "application/json" },
+	});
+	return new Response("ok", { status: 201 });
+}
 
 async function serveObject(
 	request: Request,

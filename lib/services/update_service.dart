@@ -11,6 +11,8 @@ import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'diag/freeze_watch.dart';
+
 /// OTA-style self-updates: the app checks a published manifest for a newer
 /// build, downloads it in the background, verifies its SHA-256 against the
 /// manifest, and surfaces an Install banner when ready. Failures never stop
@@ -398,6 +400,7 @@ class UpdateService {
         );
       }
       final total = response.contentLength;
+      FreezeWatch.mark('update download $version');
       var received = 0;
       var lastReported = -1;
       final sink = part.openWrite();

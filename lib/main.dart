@@ -13,6 +13,7 @@ import 'services/admin/install_id_service.dart';
 import 'services/admin/license_service.dart';
 import 'services/admin/usage_recorder.dart';
 import 'services/cloud/firebase_init.dart';
+import 'services/diag/freeze_watch.dart';
 import 'services/identity_label.dart';
 import 'services/sync_event_bus.dart';
 import 'services/sync_service.dart';
@@ -24,6 +25,9 @@ import 'ui/widgets/update_banner.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  unawaited(FreezeWatch.instance.start());
+  WidgetsBinding.instance
+      .addPostFrameCallback((_) => FreezeWatch.mark('first frame'));
 
   FlutterError.onError = (details) {
     FlutterError.presentError(details);

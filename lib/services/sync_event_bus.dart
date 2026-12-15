@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'diag/freeze_watch.dart';
 
 /// "Local data changed" notification for the UI providers.
 class SyncEvent {
@@ -68,6 +69,8 @@ class SyncEventBus {
     _reasons.clear();
     _pending = null;
     _pendingAll = false;
+    FreezeWatch.mark(
+        'refresh ${event.collections.isEmpty ? 'all' : event.collections.join(',')}');
     if (!_controller.isClosed) _controller.add(event);
   }
 

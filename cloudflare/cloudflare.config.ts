@@ -22,7 +22,7 @@ export default defineConfig({
 		assets: {
 			htmlHandling: "auto-trailing-slash",
 			notFoundHandling: "single-page-application",
-			runWorkerFirst: ["/updates/manifest.json", "/download/alex-pos.apk", "/releases/*"],
+			runWorkerFirst: ["/updates/manifest.json", "/download/alex-pos.apk", "/releases/*", "/diag"],
 		},
 		env: {
 			RELEASES: bindings.r2({ name: "alex-releases" }),

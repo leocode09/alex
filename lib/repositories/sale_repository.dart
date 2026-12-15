@@ -15,6 +15,7 @@ import '../services/admin/install_id_service.dart';
 import '../services/admin/usage_recorder.dart';
 import '../services/customer_ledger.dart';
 import '../services/db/app_database.dart';
+import '../services/diag/freeze_watch.dart';
 import 'customer_credit_repository.dart';
 import 'customer_payment_repository.dart';
 import 'json_blob_store.dart';
@@ -287,6 +288,7 @@ class SaleRepository {
         if (rows.length < _ledgerPageRows || generation != _generation) break;
       }
       if (generation != _generation) continue; // A write landed: read again.
+      FreezeWatch.mark('ledger read ${raw.length}');
       final sales = raw.length > _decodeInIsolateThreshold
           ? await compute(_decodeSaleRows, raw)
           : _decodeSaleRows(raw);

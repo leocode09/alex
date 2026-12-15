@@ -19,6 +19,7 @@ import 'account_service.dart';
 import 'cloud_entity_mapper.dart';
 import 'firebase_init.dart';
 import 'firestore_paths.dart';
+import '../diag/freeze_watch.dart';
 
 enum CloudSyncStatus {
   disabled,
@@ -729,6 +730,7 @@ class CloudSyncService extends ChangeNotifier {
           SetOptions(merge: true),
         );
       }
+      FreezeWatch.mark('cloud push batch ${chunk.length}');
       commits.add(batch.commit().then((_) async {
         final saleVersions = <String, DateTime>{};
         await SyncService.clearPendingCloudRelay(chunk.map((w) => w.key));
@@ -963,6 +965,7 @@ class CloudSyncService extends ChangeNotifier {
       var pageQuery = query.orderBy(orderBy).limit(firstSyncPageSize);
       if (last != null) pageQuery = pageQuery.startAfterDocument(last);
       final page = await pageQuery.get(server);
+      FreezeWatch.mark('cloud page $collection ${page.docs.length}');
       if (gen != _generation) return null;
       if (page.docs.isNotEmpty) {
         final imported =
@@ -1021,6 +1024,8 @@ class CloudSyncService extends ChangeNotifier {
           change.doc,
     ];
     final fromCache = snap.metadata.isFromCache;
+    FreezeWatch.mark('cloud snapshot $collection ${snap.docs.length} '
+        'changes ${docs.length}${fromCache ? ' cache' : ''}');
     // Only a server snapshot proves nothing older is missing: a cache
     // snapshot may lack other devices' writes, and a cursor advanced past
     // them would skip them on every later start.
