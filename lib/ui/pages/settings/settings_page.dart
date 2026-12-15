@@ -91,6 +91,27 @@ class SettingsPage extends ConsumerWidget {
                     }
                   },
                 ),
+              if (available('/bluetooth-sync'))
+                _buildSettingTile(
+                  context,
+                  'Bluetooth Sync',
+                  'Sync with a paired phone, no Wi-Fi needed',
+                  Icons.bluetooth,
+                  onTap: () async {
+                    if (await PinProtection.requirePinIfNeeded(
+                      context,
+                      isRequired: () =>
+                          PinService().isPinRequired(PinKeys.dataSync),
+                      title: 'Bluetooth Sync',
+                      subtitle: 'Enter PIN to sync over Bluetooth',
+                    )) {
+                      if (!context.mounted) {
+                        return;
+                      }
+                      context.push('/bluetooth-sync');
+                    }
+                  },
+                ),
               if (available('/cloud-sync'))
                 _buildSettingTile(
                   context,

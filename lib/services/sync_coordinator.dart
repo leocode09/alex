@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/account_state.dart';
 import '../models/license_policy.dart';
 import 'admin/license_service.dart';
+import 'bluetooth_sync_service.dart';
 import 'cloud/account_service.dart';
 import 'cloud/cloud_sync_service.dart';
 import 'data_sync_triggers.dart';
@@ -265,6 +266,12 @@ class SyncCoordinator {
   Future<void> _applyLan(SyncPlan plan, AccountState account) async {
     final lan = LanSyncService();
     final target = plan.lanShopId;
+    // Bluetooth sync follows the shop rule of LAN sharing, not its switch.
+    unawaited(BluetoothSyncService()
+        .setShop(ShopPeerGate.evaluate(account).shopId)
+        .catchError((Object e) {
+      debugPrint('SyncCoordinator: Bluetooth sync failed to start: $e');
+    }));
     if (target == null) {
       _lanShopId = null;
       if (lan.isRunning ||

@@ -182,6 +182,11 @@ class _LanManagerPageState extends State<LanManagerPage> {
                 icon: const Icon(Icons.sync),
                 label: const Text('Sync now'),
               ),
+              OutlinedButton.icon(
+                onPressed: () => context.push('/bluetooth-sync'),
+                icon: const Icon(Icons.bluetooth),
+                label: const Text('Bluetooth sync'),
+              ),
             ],
           ),
           const SizedBox(height: AppTokens.space2),

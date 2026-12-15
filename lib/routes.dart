@@ -67,6 +67,7 @@ import 'ui/pages/settings/about_page.dart';
 import 'ui/pages/settings/bonus_rule_page.dart';
 import 'ui/pages/lan/lan_manager_page.dart';
 import 'ui/pages/cloud/cloud_sync_page.dart';
+import 'ui/pages/lan/bluetooth_sync_page.dart';
 
 // Hardware
 import 'ui/pages/hardware/printer_page.dart';
@@ -358,6 +359,12 @@ final routerProvider = Provider<GoRouter>((ref) {
           _animatedRoute(
             path: '/lan',
             builder: (context, state) => const LanManagerPage(),
+          ),
+
+          // Bluetooth sync (paired phones, no Wi-Fi needed)
+          _animatedRoute(
+            path: '/bluetooth-sync',
+            builder: (context, state) => const BluetoothSyncPage(),
           ),
 
           // Cloud sync (Firestore backup + live two-way sync)

@@ -363,7 +363,9 @@ bool _isHiddenByPreferences(String path, PinState pin) {
   if (_under(path, '/hardware')) {
     return !pin.isFeatureVisible('hardwareSetup');
   }
-  if (_under(path, '/lan') || _under(path, '/cloud-sync')) {
+  if (_under(path, '/lan') ||
+      _under(path, '/bluetooth-sync') ||
+      _under(path, '/cloud-sync')) {
     return !pin.isFeatureVisible('dataSync');
   }
   return false;

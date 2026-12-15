@@ -14,9 +14,11 @@ class MainActivity : FlutterActivity() {
     private val lanChannelName = "alex/lan"
 
     private var multicastLock: WifiManager.MulticastLock? = null
+    private var bluetoothSync: BluetoothSync? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        bluetoothSync = BluetoothSync(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, timeGuardChannelName)
             .setMethodCallHandler { call, result ->
@@ -49,6 +51,8 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        bluetoothSync?.dispose()
+        bluetoothSync = null
         releaseLanMulticastLock()
         super.onDestroy()
     }
