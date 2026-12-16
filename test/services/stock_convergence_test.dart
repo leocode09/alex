@@ -144,6 +144,86 @@ void main() {
       expect(out.looseStock, 8);
       expect(out.looseStock + baseUnitsInPackages(out.packages), 20);
     });
+
+    // A shop's catalog had stocks like 11111111 and 1073741824 cases; 1.0.27
+    // opened them one at a time on the UI isolate and froze the phone.
+    test('huge package counts are refitted at once', () {
+      Product big(int stock, int units, int count) => Product(
+            id: 'p',
+            name: 'P',
+            price: 1,
+            stock: stock,
+            looseStock: 0,
+            packages: [
+              ProductPackage(
+                  id: 'case', name: 'Case', unitsPerPackage: units,
+                  packageCount: count),
+            ],
+          );
+      final clock = Stopwatch()..start();
+      final emptied = ProductRepository.withStock(big(0, 12, 1073741431), 0);
+      final kept = ProductRepository.withStock(
+          big(11111111, 12, 99999998), 11111111);
+      clock.stop();
+      expect(clock.elapsedMilliseconds, lessThan(1000));
+      expect(emptied.packages.single.packageCount, 0);
+      expect(emptied.looseStock, 0);
+      expect(kept.packages.single.packageCount, 925925);
+      expect(kept.looseStock, 11);
+      expect(kept.looseStock + baseUnitsInPackages(kept.packages), 11111111);
+    });
+
+    test('gives what opening one package at a time gave', () {
+      // The 1.0.27 algorithm, kept here as the reference.
+      List<int> oneAtATime(List<ProductPackage> pkgs, int target) {
+        final counts = [for (final p in pkgs) p.packageCount];
+        var inPackages = baseUnitsInPackages(pkgs);
+        if (inPackages > target) {
+          final order = List<int>.generate(pkgs.length, (i) => i)
+            ..sort((a, b) =>
+                pkgs[a].unitsPerPackage.compareTo(pkgs[b].unitsPerPackage));
+          for (final i in order) {
+            while (inPackages > target && counts[i] > 0) {
+              counts[i]--;
+              inPackages -= pkgs[i].unitsPerPackage;
+            }
+            if (inPackages <= target) break;
+          }
+        }
+        return [...counts, target - inPackages];
+      }
+
+      var seed = 7;
+      int next(int n) => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) % n;
+      for (var round = 0; round < 2000; round++) {
+        final pkgs = [
+          for (var k = 0; k < 1 + next(3); k++)
+            ProductPackage(
+              id: 'k$k',
+              name: 'K$k',
+              unitsPerPackage: next(4) == 0 ? 0 : 1 + next(24),
+              packageCount: next(30),
+            ),
+        ];
+        final stock = next(400) - 20;
+        final p = Product(
+          id: 'p',
+          name: 'P',
+          price: 1,
+          stock: stock,
+          looseStock: 0,
+          packages: pkgs,
+        );
+        final out = ProductRepository.withStock(p, stock);
+        final target = stock < 0 ? 0 : stock;
+        expect(
+          [...out.packages.map((k) => k.packageCount), out.looseStock],
+          oneAtATime(pkgs, target),
+          reason: 'round $round',
+        );
+        expect(out.stock, target);
+      }
+    });
   });
 
   group('two phones selling the same product (SyncService import)', () {

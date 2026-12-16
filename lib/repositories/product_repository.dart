@@ -148,6 +148,12 @@ class ProductRepository {
   /// `looseStock + Σ packageCount × unitsPerPackage = stock`: the difference
   /// goes to loose units; when packages alone exceed [stock], whole packages
   /// are opened (smallest first) and the remainder kept loose.
+  ///
+  /// The packages to open are counted in one step per package, never one
+  /// at a time: shops type stocks like 11111111 or 999999999 and packages
+  /// like 1073741824 cases, and opening those one by one (1.0.27 and
+  /// before) ran for minutes on the UI isolate, so the first cloud sync of
+  /// such a shop froze the phone ("ALEX isn't responding").
   static Product withStock(Product product, int stock) {
     final target = stock < 0 ? 0 : stock;
     if (product.packages.isEmpty) {
@@ -161,10 +167,16 @@ class ProductRepository {
             .unitsPerPackage
             .compareTo(packages[b].unitsPerPackage));
       for (final i in order) {
-        while (inPackages > target && packages[i].packageCount > 0) {
-          packages[i] =
-              packages[i].copyWith(packageCount: packages[i].packageCount - 1);
-          inPackages -= packages[i].unitsPerPackage;
+        final pkg = packages[i];
+        if (pkg.packageCount > 0) {
+          final units = pkg.unitsPerPackage;
+          final excess = inPackages - target;
+          // A package holding no units frees nothing: it is emptied, as
+          // opening it one at a time used to do.
+          var open = units > 0 ? (excess + units - 1) ~/ units : pkg.packageCount;
+          if (open > pkg.packageCount) open = pkg.packageCount;
+          packages[i] = pkg.copyWith(packageCount: pkg.packageCount - open);
+          inPackages -= open * units;
         }
         if (inPackages <= target) break;
       }
