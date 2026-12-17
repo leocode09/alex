@@ -103,8 +103,9 @@ class PlatformBtTransport implements BtTransport {
 ///     (everything the first time) as the LAN sync frames, then `bt_done`.
 ///  3. Each side imports what it got ([SyncService.importData], sliced so
 ///     the screen never freezes), answers `bt_ack`, and the link closes.
-/// Phones synced once are re-synced every [autoInterval] while the app is
-/// open. Imports reach the cloud through the usual relay.
+/// While the shop is set, every paired phone is synced on start and again
+/// every [autoInterval]. That pass cannot be turned off. Imports reach the
+/// cloud through the usual relay.
 class BluetoothSyncService extends ChangeNotifier {
   factory BluetoothSyncService() => _instance;
   BluetoothSyncService._(this._transport,
@@ -140,7 +141,6 @@ class BluetoothSyncService extends ChangeNotifier {
   static const Duration _linkTimeout = Duration(minutes: 5);
   static const Duration _deltaGrace = Duration(minutes: 2);
   static const String _peersKey = 'bt_sync_peers_v1';
-  static const String _autoKey = 'bt_sync_auto_v1';
 
   final BtTransport _transport;
   final Future<SyncData> Function(DateTime? since)? _exporter;
@@ -155,7 +155,7 @@ class BluetoothSyncService extends ChangeNotifier {
   String? _shopKey;
   String? _deviceId;
   bool _listening = false;
-  bool _autoSync = true;
+  bool _autoRunning = false;
   final Map<String, _BtPeer> _peers = {};
   final List<String> _logs = [];
   String? _lastError;
@@ -163,7 +163,6 @@ class BluetoothSyncService extends ChangeNotifier {
 
   bool get isEnabled => _shopKey != null;
   bool get isListening => _listening;
-  bool get autoSync => _autoSync;
   String? get lastError => _lastError;
   List<String> get logs => List.unmodifiable(_logs);
   bool isSyncing(String address) => _syncing.contains(address);
@@ -197,6 +196,9 @@ class BluetoothSyncService extends ChangeNotifier {
     await _loadPeers();
     _eventsSub ??= _transport.events.listen(_onEvent, onError: (_) {});
     await startListening();
+    // Sync now, then keep going. The pass is part of being on: a saved
+    // "auto off" preference must not stop it.
+    await _autoRun();
     _autoTimer?.cancel();
     _autoTimer = Timer.periodic(autoInterval, (_) => unawaited(_autoRun()));
   }
@@ -245,15 +247,13 @@ class BluetoothSyncService extends ChangeNotifier {
 
   Future<void> openBluetoothSettings() => _transport.openSettings();
 
-  Future<void> setAutoSync(bool value) async {
-    _autoSync = value;
-    (await _prefs()).setBool(_autoKey, value);
-    notifyListeners();
-  }
-
   /// Syncs both ways with the paired phone at [address]. Completes when the
   /// exchange ends; true when both sides imported.
-  Future<bool> syncWith(BtDevice device) async {
+  ///
+  /// [quiet] is for the always-on pass trying a paired device that has never
+  /// synced (a headset, a printer). A miss there must not cover the status
+  /// line; a phone this shop has synced before still reports the failure.
+  Future<bool> syncWith(BtDevice device, {bool quiet = false}) async {
     if (_shopKey == null) {
       _log('Bluetooth sync is off: this phone is not in a shop yet.');
       return false;
@@ -261,14 +261,16 @@ class BluetoothSyncService extends ChangeNotifier {
     if (!_syncing.add(device.address)) return false;
     notifyListeners();
     try {
-      _log('Connecting to ${device.name}...');
+      if (!quiet) _log('Connecting to ${device.name}...');
       final int id;
       try {
         id = await _transport.connect(device.address);
       } catch (e) {
-        _lastError = 'Could not reach ${device.name}. Is ALEX open on it, '
-            'with Bluetooth on? (${_plain(e)})';
-        _log(_lastError!);
+        if (!quiet) {
+          _lastError = 'Could not reach ${device.name}. Is ALEX open on it, '
+              'with Bluetooth on? (${_plain(e)})';
+          _log(_lastError!);
+        }
         return false;
       }
       final link = _links[id] ??
@@ -281,11 +283,32 @@ class BluetoothSyncService extends ChangeNotifier {
   }
 
   Future<void> _autoRun() async {
-    if (!_autoSync || _shopKey == null) return;
-    for (final peer in _peers.values.toList()) {
-      if (_syncing.contains(peer.address)) continue;
-      if (_links.values.any((l) => l.address == peer.address)) continue;
-      await syncWith(BtDevice(name: peer.name, address: peer.address));
+    if (_autoRunning || _shopKey == null) return;
+    _autoRunning = true;
+    try {
+      if (!_listening) {
+        await startListening();
+        if (!_listening || _shopKey == null) return;
+      }
+      final known = _peers.values.map((p) => p.address).toSet();
+      final devices = <BtDevice>[
+        for (final peer in _peers.values)
+          BtDevice(name: peer.name, address: peer.address),
+      ];
+      try {
+        for (final device in await _transport.bondedDevices()) {
+          if (_shopKey == null) return;
+          if (!known.contains(device.address)) devices.add(device);
+        }
+      } catch (_) {}
+      for (final device in devices) {
+        if (_shopKey == null) return;
+        if (_syncing.contains(device.address)) continue;
+        if (_links.values.any((l) => l.address == device.address)) continue;
+        await syncWith(device, quiet: !known.contains(device.address));
+      }
+    } finally {
+      _autoRunning = false;
     }
   }
 
@@ -540,7 +563,6 @@ class BluetoothSyncService extends ChangeNotifier {
 
   Future<void> _loadPeers() async {
     final prefs = await _prefs();
-    _autoSync = prefs.getBool(_autoKey) ?? true;
     final raw = prefs.getString(_peersKey);
     if (raw == null) return;
     try {

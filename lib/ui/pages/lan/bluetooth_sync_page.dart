@@ -131,9 +131,9 @@ class _BluetoothSyncPageState extends State<BluetoothSyncPage>
                           )
                         : _service.isListening
                             ? (
-                                'Ready',
-                                'Other phones of this shop can sync with '
-                                    'this phone while ALEX is open.',
+                                'On',
+                                'Paired phones of this shop sync on their '
+                                    'own while ALEX is open.',
                                 Colors.green
                               )
                             : ('Not ready', null, extras.danger);
@@ -235,17 +235,11 @@ class _BluetoothSyncPageState extends State<BluetoothSyncPage>
                       child: const Text('Sync'),
                     ),
             ),
-          const Divider(),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('Sync automatically'),
-            subtitle: Text(
-              'Every few minutes with phones synced before, while ALEX is '
-              'open on both.',
-              style: TextStyle(color: muted, fontSize: 12),
-            ),
-            value: _service.autoSync,
-            onChanged: _service.setAutoSync,
+          const SizedBox(height: AppTokens.space1),
+          Text(
+            'Sync stays on. ALEX keeps sharing with these phones while it '
+            'is open.',
+            style: TextStyle(color: muted, fontSize: 12),
           ),
         ],
       ),
@@ -257,9 +251,8 @@ class _BluetoothSyncPageState extends State<BluetoothSyncPage>
     const steps = [
       'Turn on Bluetooth on both phones.',
       'Pair them once in the phone\'s Bluetooth settings.',
-      'Open ALEX on both phones (same shop).',
-      'Tap Sync next to the other phone. Both phones get each other\'s '
-          'changes.',
+      'Open ALEX on both phones (same shop). They sync on their own.',
+      'Tap Sync next to a phone to share again right now.',
     ];
     return _panel(
       child: Column(

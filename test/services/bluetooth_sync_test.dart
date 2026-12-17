@@ -159,9 +159,7 @@ void main() {
 
     final phones = await a.pairedPhones();
     expect(phones.single.address, 'BB');
-    expect(await a.syncWith(phones.single), isTrue);
-    await pumpEventQueue();
-
+    // Opening the shop syncs paired phones without a tap.
     expect(gotB.expand((d) => d.products).length, 30);
     expect(gotA.expand((d) => d.products).length, 2000);
     expect(askedSince, isNull, reason: 'first sync sends everything');
