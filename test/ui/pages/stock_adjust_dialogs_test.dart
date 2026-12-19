@@ -13,6 +13,7 @@ class _RecordingNotifier extends ProductNotifier {
   _RecordingNotifier(Ref ref) : super(ref.read(productRepositoryProvider), ref);
 
   final calls = <String>[];
+  final notes = <String?>[];
 
   @override
   Future<bool> applyStockChanges(
@@ -23,8 +24,11 @@ class _RecordingNotifier extends ProductNotifier {
     String? note,
     bool recordMovement = true,
     bool absorbInventoryDrift = true,
+    Map<String, Map<String, int>> sealedPackages = const {},
   }) async {
-    calls.add('delta $stockChanges $movementReason');
+    calls.add('delta $stockChanges $movementReason'
+        '${sealedPackages.isEmpty ? '' : ' sealed $sealedPackages'}');
+    notes.add(note);
     return true;
   }
 
@@ -49,6 +53,17 @@ class _RecordingNotifier extends ProductNotifier {
 }
 
 final _soap = Product(id: 'soap', name: 'Soap', price: 2, stock: 7);
+final _drink = Product(
+  id: 'drink',
+  name: 'Drink',
+  price: 1,
+  stock: 10,
+  looseStock: 10,
+  packages: [
+    ProductPackage(id: 'crate', name: 'Crate', unitsPerPackage: 24),
+    ProductPackage(id: 'pack', name: 'Pack', unitsPerPackage: 6),
+  ],
+);
 final _rice =
     Product(id: 'rice', name: 'Rice', price: 5, stock: 40, sku: 'GR-9');
 
@@ -57,9 +72,10 @@ final _rice =
 class _Handle {
   _Handle(this.container);
   final ProviderContainer container;
-  List<String> get calls =>
-      (container.read(productNotifierProvider.notifier) as _RecordingNotifier)
-          .calls;
+  _RecordingNotifier get _notifier =>
+      container.read(productNotifierProvider.notifier) as _RecordingNotifier;
+  List<String> get calls => _notifier.calls;
+  List<String?> get notes => _notifier.notes;
 }
 
 Future<_Handle> _pump(
@@ -136,12 +152,54 @@ void main() {
     expect(notifier.calls, isEmpty);
   });
 
+  testWidgets('Add takes whole packages and works out the units',
+      (tester) async {
+    final notifier = await _pump(
+        tester, (context, ref) => showStockAdjustDialog(context, ref, _drink));
+
+    await tester.enterText(
+        find.byKey(const ValueKey('stock-adjust-pkg-crate')), '3');
+    await tester.enterText(
+        find.byKey(const ValueKey('stock-adjust-pkg-pack')), '2');
+    await tester.enterText(
+        find.byKey(const ValueKey('stock-adjust-value')), '5');
+    await tester.pump();
+    expect(find.text('Adds 89 units. New stock: 99'), findsOneWidget);
+
+    await tester.tap(find.widgetWithText(FilledButton, 'Add'));
+    await tester.pumpAndSettle();
+    expect(notifier.calls, [
+      'delta {drink: 89} restock sealed {drink: {crate: 3, pack: 2}}',
+    ]);
+    expect(notifier.notes.single,
+        'Added 3 Crate, 2 Pack, 5 singles (89 units) from inventory');
+    expect(find.text('Added 3 Crate, 2 Pack, 5 singles (89 units) to Drink'),
+        findsOneWidget);
+  });
+
+  testWidgets('Set counts packages too', (tester) async {
+    final notifier = await _pump(
+        tester,
+        (context, ref) => showStockAdjustDialog(context, ref, _drink,
+            initialMode: StockAdjustMode.set));
+
+    await tester.enterText(
+        find.byKey(const ValueKey('stock-adjust-pkg-crate')), '2');
+    await tester.enterText(
+        find.byKey(const ValueKey('stock-adjust-value')), '1');
+    await tester.pump();
+    expect(find.text('New stock: 49 units'), findsOneWidget);
+    await tester.tap(find.widgetWithText(FilledButton, 'Set'));
+    await tester.pumpAndSettle();
+    expect(notifier.calls, ['set drink 49 stock_set']);
+  });
+
   testWidgets('variance picks the product from a searchable list',
       (tester) async {
     final notifier = await _pump(
         tester,
-        (context, ref) => showRecordVarianceDialog(context, ref,
-            products: [_soap, _rice]));
+        (context, ref) =>
+            showRecordVarianceDialog(context, ref, products: [_soap, _rice]));
 
     await tester.tap(find.byKey(const ValueKey('variance-product')));
     await tester.pumpAndSettle();

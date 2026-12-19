@@ -262,6 +262,7 @@ class ProductNotifier extends StateNotifier<AsyncValue<void>> {
     String? note,
     bool recordMovement = true,
     bool absorbInventoryDrift = true,
+    Map<String, Map<String, int>> sealedPackages = const {},
   }) async {
     state = const AsyncValue.loading();
     try {
@@ -272,6 +273,7 @@ class ProductNotifier extends StateNotifier<AsyncValue<void>> {
         note: note,
         recordMovement: recordMovement,
         absorbInventoryDrift: absorbInventoryDrift,
+        sealedPackages: sealedPackages,
       );
       state = const AsyncValue.data(null);
       _invalidateProductCaches();

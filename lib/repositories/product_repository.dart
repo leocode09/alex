@@ -125,7 +125,8 @@ class ProductRepository {
   ) =>
       _locked(() async {
         final products = await getAllProducts();
-        final updates = await compute({for (final p in products) p.id: p.stock});
+        final updates =
+            await compute({for (final p in products) p.id: p.stock});
         if (updates.isEmpty) return const <String>[];
         final changed = <String>[];
         final updated = <Product>[];
@@ -163,9 +164,8 @@ class ProductRepository {
     var inPackages = baseUnitsInPackages(packages);
     if (inPackages > target) {
       final order = List<int>.generate(packages.length, (i) => i)
-        ..sort((a, b) => packages[a]
-            .unitsPerPackage
-            .compareTo(packages[b].unitsPerPackage));
+        ..sort((a, b) =>
+            packages[a].unitsPerPackage.compareTo(packages[b].unitsPerPackage));
       for (final i in order) {
         final pkg = packages[i];
         if (pkg.packageCount > 0) {
@@ -173,7 +173,8 @@ class ProductRepository {
           final excess = inPackages - target;
           // A package holding no units frees nothing: it is emptied, as
           // opening it one at a time used to do.
-          var open = units > 0 ? (excess + units - 1) ~/ units : pkg.packageCount;
+          var open =
+              units > 0 ? (excess + units - 1) ~/ units : pkg.packageCount;
           if (open > pkg.packageCount) open = pkg.packageCount;
           packages[i] = pkg.copyWith(packageCount: pkg.packageCount - open);
           inPackages -= open * units;
@@ -186,6 +187,28 @@ class ProductRepository {
       looseStock: target - inPackages,
       packages: packages,
     );
+  }
+
+  /// [product] with [received] whole packages (package id → count) moved
+  /// from its loose units into those packages' sealed counts, as far as
+  /// the loose units cover them. Stock does not change.
+  static Product withSealedPackages(
+    Product product,
+    Map<String, int>? received,
+  ) {
+    if (received == null || received.isEmpty) return product;
+    var loose = product.looseStock;
+    final packages = [
+      for (final pkg in product.packages)
+        () {
+          final count = received[pkg.id] ?? 0;
+          final units = count * pkg.unitsPerPackage;
+          if (count <= 0 || units <= 0 || units > loose) return pkg;
+          loose -= units;
+          return pkg.copyWith(packageCount: pkg.packageCount + count);
+        }(),
+    ];
+    return product.copyWith(looseStock: loose, packages: packages);
   }
 
   /// [product] unchanged when its buckets add up to its stock, otherwise
@@ -232,22 +255,22 @@ class ProductRepository {
 
   // Insert product
   Future<int> insertProduct(Product product) => _orZero(() => _locked(() async {
-    if (product.stock < 0) {
-      return 0;
-    }
+        if (product.stock < 0) {
+          return 0;
+        }
 
-    final products = await getAllProducts();
-    if (products.any((p) => p.id == product.id)) {
-      return 0;
-    }
+        final products = await getAllProducts();
+        if (products.any((p) => p.id == product.id)) {
+          return 0;
+        }
 
-    products.add(withStock(product, product.stock));
-    final success = await _saveProducts(products);
-    if (success) {
-      unawaited(UsageRecorder().recordProductEdited());
-    }
-    return success ? 1 : 0;
-  }));
+        products.add(withStock(product, product.stock));
+        final success = await _saveProducts(products);
+        if (success) {
+          unawaited(UsageRecorder().recordProductEdited());
+        }
+        return success ? 1 : 0;
+      }));
 
   /// Saves an edited product. With [keepStock] the stock is the one
   /// stored now (read inside the lock), not the form's possibly stale
@@ -255,80 +278,83 @@ class ProductRepository {
   /// refitted so `looseStock + Σ packages = stock` holds.
   Future<int> updateProduct(Product product, {bool keepStock = false}) =>
       _orZero(() => _locked(() async {
-    if (product.stock < 0) {
-      return 0;
-    }
+            if (product.stock < 0) {
+              return 0;
+            }
 
-    final products = await getAllProducts();
-    final index = products.indexWhere((p) => p.id == product.id);
+            final products = await getAllProducts();
+            final index = products.indexWhere((p) => p.id == product.id);
 
-    if (index == -1) return 0;
+            if (index == -1) return 0;
 
-    final previous = products[index];
-    final now = DateTime.now();
-    final updatedProduct = withStock(
-      product.copyWith(updatedAt: now),
-      keepStock ? previous.stock : product.stock,
-    );
+            final previous = products[index];
+            final now = DateTime.now();
+            final updatedProduct = withStock(
+              product.copyWith(updatedAt: now),
+              keepStock ? previous.stock : product.stock,
+            );
 
-    products[index] = updatedProduct;
-    final success = await _saveProducts(products);
-    if (success) {
-      unawaited(UsageRecorder().recordProductEdited());
-      // Other phones take stock only from movements (StockReconciler), so a
-      // stock typed into the product form is logged as an absolute set.
-      if (previous.stock != updatedProduct.stock) {
-        await _inventoryMovementRepo.addMovement(InventoryMovement(
-          id: _uuid.v4(),
-          productId: updatedProduct.id,
-          productName: updatedProduct.name,
-          delta: updatedProduct.stock - previous.stock,
-          stockBefore: previous.stock,
-          stockAfter: updatedProduct.stock,
-          reason: 'stock_set',
-          note: 'Edited on the product form',
-          unitPrice: updatedProduct.price,
-          unitCost: updatedProduct.costPrice,
-          createdAt: now,
-        ));
-      }
-    }
-    return success ? 1 : 0;
-  }));
+            products[index] = updatedProduct;
+            final success = await _saveProducts(products);
+            if (success) {
+              unawaited(UsageRecorder().recordProductEdited());
+              // Other phones take stock only from movements (StockReconciler), so a
+              // stock typed into the product form is logged as an absolute set.
+              if (previous.stock != updatedProduct.stock) {
+                await _inventoryMovementRepo.addMovement(InventoryMovement(
+                  id: _uuid.v4(),
+                  productId: updatedProduct.id,
+                  productName: updatedProduct.name,
+                  delta: updatedProduct.stock - previous.stock,
+                  stockBefore: previous.stock,
+                  stockAfter: updatedProduct.stock,
+                  reason: 'stock_set',
+                  note: 'Edited on the product form',
+                  unitPrice: updatedProduct.price,
+                  unitCost: updatedProduct.costPrice,
+                  createdAt: now,
+                ));
+              }
+            }
+            return success ? 1 : 0;
+          }));
 
   // Delete product and record its ID as a tombstone for sync propagation
   Future<int> deleteProduct(String id) => _orZero(() => _locked(() async {
-    final products = await getAllProducts();
-    final initialLength = products.length;
-    products.removeWhere((p) => p.id == id);
+        final products = await getAllProducts();
+        final initialLength = products.length;
+        products.removeWhere((p) => p.id == id);
 
-    if (products.length == initialLength) return 0;
+        if (products.length == initialLength) return 0;
 
-    final success = await _saveProducts(products);
-    if (success) {
-      await _deleted.addAll([id]);
-      unawaited(UsageRecorder().recordProductEdited());
-    }
-    return success ? 1 : 0;
-  }));
+        final success = await _saveProducts(products);
+        if (success) {
+          await _deleted.addAll([id]);
+          unawaited(UsageRecorder().recordProductEdited());
+        }
+        return success ? 1 : 0;
+      }));
 
   Future<List<String>> getDeletedProductIds() => _deleted.readAll();
 
   /// Returns whether any local product was actually removed.
   Future<bool> applyDeletedProductIds(List<String> ids) => _locked(() async {
-    if (ids.isEmpty) return false;
-    final deletedSet = ids.toSet();
-    final products = await getAllProducts();
-    final filtered = products.where((p) => !deletedSet.contains(p.id)).toList();
-    final removed = filtered.length < products.length;
-    if (removed && !await _saveProducts(filtered)) {
-      throw const StockOperationException('Failed to save deleted products.');
-    }
-    if (!await _deleted.addAll(ids)) {
-      throw const StockOperationException('Failed to save deleted products.');
-    }
-    return removed;
-  });
+        if (ids.isEmpty) return false;
+        final deletedSet = ids.toSet();
+        final products = await getAllProducts();
+        final filtered =
+            products.where((p) => !deletedSet.contains(p.id)).toList();
+        final removed = filtered.length < products.length;
+        if (removed && !await _saveProducts(filtered)) {
+          throw const StockOperationException(
+              'Failed to save deleted products.');
+        }
+        if (!await _deleted.addAll(ids)) {
+          throw const StockOperationException(
+              'Failed to save deleted products.');
+        }
+        return removed;
+      });
 
   /// Sets the stock to [newStock]. The current stock is read inside the
   /// write lock, so the logged change is anchored at the real value.
@@ -337,33 +363,34 @@ class ProductRepository {
     int newStock, {
     String reason = 'stock_set',
     String? note,
-  }) => _locked(() async {
-    if (newStock < 0) {
-      return 0;
-    }
+  }) =>
+      _locked(() async {
+        if (newStock < 0) {
+          return 0;
+        }
 
-    final product = await getProductById(id);
-    if (product == null) {
-      return 0;
-    }
+        final product = await getProductById(id);
+        if (product == null) {
+          return 0;
+        }
 
-    final delta = newStock - product.stock;
-    if (delta == 0) {
-      return 1;
-    }
+        final delta = newStock - product.stock;
+        if (delta == 0) {
+          return 1;
+        }
 
-    try {
-      await applyStockChanges(
-        {id: delta},
-        reason: reason,
-        note: note ?? 'Stock changed from ${product.stock} to $newStock',
-      );
-      return 1;
-    } catch (e) {
-      debugPrint('Error updating stock for $id: $e');
-      return 0;
-    }
-  });
+        try {
+          await applyStockChanges(
+            {id: delta},
+            reason: reason,
+            note: note ?? 'Stock changed from ${product.stock} to $newStock',
+          );
+          return 1;
+        } catch (e) {
+          debugPrint('Error updating stock for $id: $e');
+          return 0;
+        }
+      });
 
   // Apply multiple stock changes in one validated write.
   // Positive value increases stock, negative value decreases stock.
@@ -373,86 +400,98 @@ class ProductRepository {
     String? referenceId,
     String? note,
     bool recordMovement = true,
+
     /// When true (default), adjusts [Product.looseStock] so bucket sum matches [Product.stock]
     /// after the delta. Set false for sales, then call [reconcilePackageBucketsAfterSale].
     bool absorbInventoryDrift = true,
-  }) => _locked(() async {
-    final changes = <String, int>{};
-    stockChanges.forEach((productId, delta) {
-      if (delta == 0) {
-        return;
-      }
-      changes[productId] = (changes[productId] ?? 0) + delta;
-    });
 
-    changes.removeWhere((_, delta) => delta == 0);
-    if (changes.isEmpty) {
-      return;
-    }
+    /// For additions: whole packages received, by product id then package
+    /// id. Their units are part of the product's delta; they land in the
+    /// package's sealed count instead of loose units.
+    Map<String, Map<String, int>> sealedPackages = const {},
+  }) =>
+      _locked(() async {
+        final changes = <String, int>{};
+        stockChanges.forEach((productId, delta) {
+          if (delta == 0) {
+            return;
+          }
+          changes[productId] = (changes[productId] ?? 0) + delta;
+        });
 
-    final products = await getAllProducts();
-    final productsById = {for (final product in products) product.id: product};
-    final updatedProducts = Map<String, Product>.from(productsById);
-    final now = DateTime.now();
-    final movements = <InventoryMovement>[];
+        changes.removeWhere((_, delta) => delta == 0);
+        if (changes.isEmpty) {
+          return;
+        }
 
-    for (final entry in changes.entries) {
-      final productId = entry.key;
-      final delta = entry.value;
-      final existing = updatedProducts[productId];
+        final products = await getAllProducts();
+        final productsById = {
+          for (final product in products) product.id: product
+        };
+        final updatedProducts = Map<String, Product>.from(productsById);
+        final now = DateTime.now();
+        final movements = <InventoryMovement>[];
 
-      if (existing == null) {
-        throw StockOperationException('Product not found: $productId');
-      }
+        for (final entry in changes.entries) {
+          final productId = entry.key;
+          final delta = entry.value;
+          final existing = updatedProducts[productId];
 
-      final newStock = existing.stock + delta;
-      if (newStock < 0) {
-        throw StockOperationException(
-          'Insufficient stock for ${existing.name}. Available: ${existing.stock}, requested: ${-delta}.',
-        );
-      }
+          if (existing == null) {
+            throw StockOperationException('Product not found: $productId');
+          }
 
-      // Refit the buckets: a decrease takes loose units first, then
-      // opens the smallest packages; an increase lands in loose units.
-      updatedProducts[productId] = absorbInventoryDrift
-          ? withStock(existing.copyWith(updatedAt: now), newStock)
-          : existing.copyWith(stock: newStock, updatedAt: now);
+          final newStock = existing.stock + delta;
+          if (newStock < 0) {
+            throw StockOperationException(
+              'Insufficient stock for ${existing.name}. Available: ${existing.stock}, requested: ${-delta}.',
+            );
+          }
 
-      if (recordMovement) {
-        movements.add(
-          InventoryMovement(
-            id: _uuid.v4(),
-            productId: existing.id,
-            productName: existing.name,
-            delta: delta,
-            stockBefore: existing.stock,
-            stockAfter: newStock,
-            reason: reason,
-            referenceId: referenceId,
-            note: note,
-            unitPrice: existing.price,
-            unitCost: existing.costPrice,
-            createdAt: now,
-          ),
-        );
-      }
-    }
+          // Refit the buckets: a decrease takes loose units first, then
+          // opens the smallest packages; an increase lands in loose units.
+          final refitted = absorbInventoryDrift
+              ? withStock(existing.copyWith(updatedAt: now), newStock)
+              : existing.copyWith(stock: newStock, updatedAt: now);
+          updatedProducts[productId] = absorbInventoryDrift && delta > 0
+              ? withSealedPackages(refitted, sealedPackages[productId])
+              : refitted;
 
-    final productList = updatedProducts.values.toList();
-    final success = await _saveProducts(productList);
-    if (!success) {
-      throw const StockOperationException('Failed to save stock changes.');
-    }
+          if (recordMovement) {
+            movements.add(
+              InventoryMovement(
+                id: _uuid.v4(),
+                productId: existing.id,
+                productName: existing.name,
+                delta: delta,
+                stockBefore: existing.stock,
+                stockAfter: newStock,
+                reason: reason,
+                referenceId: referenceId,
+                note: note,
+                unitPrice: existing.price,
+                unitCost: existing.costPrice,
+                createdAt: now,
+              ),
+            );
+          }
+        }
 
-    if (recordMovement && movements.isNotEmpty) {
-      final movementSaved =
-          await _inventoryMovementRepo.addMovements(movements);
-      if (!movementSaved) {
-        debugPrint(
-            'Warning: stock changes were applied but movement logging failed.');
-      }
-    }
-  });
+        final productList = updatedProducts.values.toList();
+        final success = await _saveProducts(productList);
+        if (!success) {
+          throw const StockOperationException('Failed to save stock changes.');
+        }
+
+        if (recordMovement && movements.isNotEmpty) {
+          final movementSaved =
+              await _inventoryMovementRepo.addMovements(movements);
+          if (!movementSaved) {
+            debugPrint(
+                'Warning: stock changes were applied but movement logging failed.');
+          }
+        }
+      });
 
   /// Records a physical count. The expected stock is read inside the
   /// write lock, so the variance is anchored at the real value.
@@ -462,59 +501,62 @@ class ProductRepository {
     String reasonCode = 'count',
     String? referenceId,
     String? note,
-  }) => _locked(() async {
-    if (countedStock < 0) {
-      throw const StockOperationException('Counted stock cannot be negative.');
-    }
+  }) =>
+      _locked(() async {
+        if (countedStock < 0) {
+          throw const StockOperationException(
+              'Counted stock cannot be negative.');
+        }
 
-    final product = await getProductById(productId);
-    if (product == null) {
-      throw StockOperationException('Product not found: $productId');
-    }
+        final product = await getProductById(productId);
+        if (product == null) {
+          throw StockOperationException('Product not found: $productId');
+        }
 
-    final normalizedReason = _normalizeVarianceReason(reasonCode);
-    final reason = '${InventoryMovement.varianceReasonPrefix}$normalizedReason';
-    final delta = countedStock - product.stock;
-    final varianceNoteParts = <String>[
-      'Expected: ${product.stock}',
-      'Counted: $countedStock',
-      if (note != null && note.trim().isNotEmpty) note.trim(),
-    ];
-    final varianceNote = varianceNoteParts.join(' | ');
+        final normalizedReason = _normalizeVarianceReason(reasonCode);
+        final reason =
+            '${InventoryMovement.varianceReasonPrefix}$normalizedReason';
+        final delta = countedStock - product.stock;
+        final varianceNoteParts = <String>[
+          'Expected: ${product.stock}',
+          'Counted: $countedStock',
+          if (note != null && note.trim().isNotEmpty) note.trim(),
+        ];
+        final varianceNote = varianceNoteParts.join(' | ');
 
-    if (delta == 0) {
-      final movementSaved = await _inventoryMovementRepo.addMovement(
-        InventoryMovement(
-          id: _uuid.v4(),
-          productId: product.id,
-          productName: product.name,
-          delta: 0,
-          stockBefore: product.stock,
-          stockAfter: countedStock,
+        if (delta == 0) {
+          final movementSaved = await _inventoryMovementRepo.addMovement(
+            InventoryMovement(
+              id: _uuid.v4(),
+              productId: product.id,
+              productName: product.name,
+              delta: 0,
+              stockBefore: product.stock,
+              stockAfter: countedStock,
+              reason: reason,
+              referenceId: referenceId,
+              note: varianceNote,
+              unitPrice: product.price,
+              unitCost: product.costPrice,
+            ),
+          );
+
+          if (!movementSaved) {
+            throw const StockOperationException(
+              'Failed to save variance log.',
+            );
+          }
+          return;
+        }
+
+        await applyStockChanges(
+          {productId: delta},
           reason: reason,
           referenceId: referenceId,
           note: varianceNote,
-          unitPrice: product.price,
-          unitCost: product.costPrice,
-        ),
-      );
-
-      if (!movementSaved) {
-        throw const StockOperationException(
-          'Failed to save variance log.',
+          recordMovement: true,
         );
-      }
-      return;
-    }
-
-    await applyStockChanges(
-      {productId: delta},
-      reason: reason,
-      referenceId: referenceId,
-      note: varianceNote,
-      recordMovement: true,
-    );
-  });
+      });
 
   String _normalizeVarianceReason(String reasonCode) {
     var normalized = reasonCode.trim().toLowerCase();
@@ -537,115 +579,117 @@ class ProductRepository {
   Future<void> reconcilePackageBucketsAfterSale({
     required List<SaleItem> deduct,
     List<SaleItem> reverseFirst = const [],
-  }) => _locked(() async {
-    if (reverseFirst.isEmpty && deduct.isEmpty) {
-      return;
-    }
-
-    final productIds = <String>{};
-    for (final i in reverseFirst) {
-      productIds.add(i.productId);
-    }
-    for (final i in deduct) {
-      productIds.add(i.productId);
-    }
-
-    final products = await getAllProducts();
-    final byId = {for (final p in products) p.id: p};
-    final now = DateTime.now();
-    var changed = false;
-
-    for (final productId in productIds) {
-      final p = byId[productId];
-      if (p == null) {
-        continue;
-      }
-
-      var loose = p.looseStock;
-      final pkgs = p.packages.map((x) => x.copyWith()).toList();
-
-      void addBack(SaleItem item) {
-        final q = item.quantity;
-        if (item.packageId != null) {
-          final idx = pkgs.indexWhere((x) => x.id == item.packageId);
-          if (idx >= 0) {
-            pkgs[idx] =
-                pkgs[idx].copyWith(packageCount: pkgs[idx].packageCount + q);
-          } else {
-            loose += item.baseUnitsSold;
-          }
-        } else {
-          loose += q;
+  }) =>
+      _locked(() async {
+        if (reverseFirst.isEmpty && deduct.isEmpty) {
+          return;
         }
-      }
 
-      void remove(SaleItem item) {
-        final q = item.quantity;
-        if (item.packageId != null) {
-          final idx = pkgs.indexWhere((x) => x.id == item.packageId);
-          if (idx >= 0) {
-            pkgs[idx] = pkgs[idx].copyWith(
-              packageCount: (pkgs[idx].packageCount - q).clamp(0, 1 << 30),
-            );
-          } else {
-            loose -= item.baseUnitsSold;
-          }
-        } else {
-          loose -= q;
+        final productIds = <String>{};
+        for (final i in reverseFirst) {
+          productIds.add(i.productId);
         }
-      }
+        for (final i in deduct) {
+          productIds.add(i.productId);
+        }
 
-      for (final item in reverseFirst.where((e) => e.productId == productId)) {
-        addBack(item);
-      }
-      for (final item in deduct.where((e) => e.productId == productId)) {
-        remove(item);
-      }
+        final products = await getAllProducts();
+        final byId = {for (final p in products) p.id: p};
+        final now = DateTime.now();
+        var changed = false;
 
-      // Singles sold beyond the loose units open packages (smallest
-      // first); the buckets always add up to the stock.
-      byId[productId] = withStock(
-        p.copyWith(
-          looseStock: loose < 0 ? 0 : loose,
-          packages: pkgs,
-          updatedAt: now,
-        ),
-        p.stock,
-      );
-      changed = true;
-    }
+        for (final productId in productIds) {
+          final p = byId[productId];
+          if (p == null) {
+            continue;
+          }
 
-    if (!changed) {
-      return;
-    }
+          var loose = p.looseStock;
+          final pkgs = p.packages.map((x) => x.copyWith()).toList();
 
-    final list = byId.values.toList();
-    final success = await _saveProducts(list);
-    if (!success) {
-      throw const StockOperationException(
-        'Failed to save package bucket reconciliation.',
-      );
-    }
-  });
+          void addBack(SaleItem item) {
+            final q = item.quantity;
+            if (item.packageId != null) {
+              final idx = pkgs.indexWhere((x) => x.id == item.packageId);
+              if (idx >= 0) {
+                pkgs[idx] = pkgs[idx]
+                    .copyWith(packageCount: pkgs[idx].packageCount + q);
+              } else {
+                loose += item.baseUnitsSold;
+              }
+            } else {
+              loose += q;
+            }
+          }
+
+          void remove(SaleItem item) {
+            final q = item.quantity;
+            if (item.packageId != null) {
+              final idx = pkgs.indexWhere((x) => x.id == item.packageId);
+              if (idx >= 0) {
+                pkgs[idx] = pkgs[idx].copyWith(
+                  packageCount: (pkgs[idx].packageCount - q).clamp(0, 1 << 30),
+                );
+              } else {
+                loose -= item.baseUnitsSold;
+              }
+            } else {
+              loose -= q;
+            }
+          }
+
+          for (final item
+              in reverseFirst.where((e) => e.productId == productId)) {
+            addBack(item);
+          }
+          for (final item in deduct.where((e) => e.productId == productId)) {
+            remove(item);
+          }
+
+          // Singles sold beyond the loose units open packages (smallest
+          // first); the buckets always add up to the stock.
+          byId[productId] = withStock(
+            p.copyWith(
+              looseStock: loose < 0 ? 0 : loose,
+              packages: pkgs,
+              updatedAt: now,
+            ),
+            p.stock,
+          );
+          changed = true;
+        }
+
+        if (!changed) {
+          return;
+        }
+
+        final list = byId.values.toList();
+        final success = await _saveProducts(list);
+        if (!success) {
+          throw const StockOperationException(
+            'Failed to save package bucket reconciliation.',
+          );
+        }
+      });
 
   /// Moves every product in category [from] to [to] (a category rename).
   /// Returns how many products changed.
   Future<int> renameCategory(String from, String to) => _locked(() async {
-    if (from == to) return 0;
-    final products = await getAllProducts();
-    final now = DateTime.now();
-    var changed = 0;
-    for (var i = 0; i < products.length; i++) {
-      if (products[i].category == from) {
-        products[i] = products[i].copyWith(category: to, updatedAt: now);
-        changed++;
-      }
-    }
-    if (changed > 0 && !await _saveProducts(products)) {
-      throw const StockOperationException('Failed to rename the category.');
-    }
-    return changed;
-  });
+        if (from == to) return 0;
+        final products = await getAllProducts();
+        final now = DateTime.now();
+        var changed = 0;
+        for (var i = 0; i < products.length; i++) {
+          if (products[i].category == from) {
+            products[i] = products[i].copyWith(category: to, updatedAt: now);
+            changed++;
+          }
+        }
+        if (changed > 0 && !await _saveProducts(products)) {
+          throw const StockOperationException('Failed to rename the category.');
+        }
+        return changed;
+      });
 
   // Check if barcode exists (for validation)
   Future<bool> barcodeExists(String barcode, {String? excludeId}) async {
