@@ -14,6 +14,7 @@ rules_version = '2';
 //     /members/{uid}             role + approval state
 //     /private/lan               LAN pairing key (approved + pending members)
 //     /settings/{id}             shop PIN + app settings (owner writes)
+//     /devices/{installId}       phone list for per-phone PIN settings
 //     /usageDaily/{day}          usage counters (approved members)
 //     /<entity>/{id}             synced POS data (approved members)
 //   /devices/{installId}         device report + admin block/overrides

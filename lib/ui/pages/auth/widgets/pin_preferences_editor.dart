@@ -17,6 +17,7 @@ class PinPreferencesEditor extends StatelessWidget {
     required this.values,
     required this.onChanged,
     this.showVisibility = true,
+    this.enabled = true,
   });
 
   final Map<String, bool> values;
@@ -25,14 +26,17 @@ class PinPreferencesEditor extends StatelessWidget {
   /// Show the "show in the app" switch on groups that can be hidden.
   final bool showVisibility;
 
+  /// False shows [values] without letting them change (a phone that
+  /// follows the default).
+  final bool enabled;
+
   bool _required(String key) =>
       values[key] ?? PinFeatures.defaults[key] ?? false;
 
   bool _groupVisible(PinFeatureGroup g) =>
       g.keys.any((k) => values[PinState.visibleKey(k)] ?? true);
 
-  void _set(String key, bool value) =>
-      onChanged({...values, key: value});
+  void _set(String key, bool value) => onChanged({...values, key: value});
 
   // Legacy keys too, so staff phones on older releases follow the switch.
   void _setGroupVisible(PinFeatureGroup g, bool visible) => onChanged({
@@ -77,12 +81,13 @@ class PinPreferencesEditor extends StatelessWidget {
                     title: Text(group.hideLabel!),
                     subtitle: Text(
                       _groupVisible(group)
-                          ? 'Shown on this device and staff devices'
+                          ? 'Shown in the app'
                           : 'Hidden from navigation',
                       style: TextStyle(color: extras.muted),
                     ),
                     value: _groupVisible(group),
-                    onChanged: (v) => _setGroupVisible(group, v),
+                    onChanged:
+                        enabled ? (v) => _setGroupVisible(group, v) : null,
                   ),
                   Divider(height: 1, color: extras.border),
                 ],
@@ -94,7 +99,7 @@ class PinPreferencesEditor extends StatelessWidget {
                       style: TextStyle(color: extras.muted),
                     ),
                     value: _required(f.key),
-                    onChanged: (v) => _set(f.key, v),
+                    onChanged: enabled ? (v) => _set(f.key, v) : null,
                   ),
               ],
             ),

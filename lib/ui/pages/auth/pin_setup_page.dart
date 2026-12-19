@@ -37,6 +37,9 @@ class _PinSetupPageState extends State<PinSetupPage> {
   bool _saving = false;
   bool _checkingShopPin = false;
   Map<String, bool> _preferences = const {};
+
+  /// The choices are the staff settings of the owner's shop.
+  bool _forShop = false;
   Timer? _confirmTimer;
 
   /// Set when the shop's existing PIN could not be checked (offline / over
@@ -147,9 +150,10 @@ class _PinSetupPageState extends State<PinSetupPage> {
       await _saveChangedPin();
       return;
     }
-    final prefs = await _pinService.getPinPreferences();
+    final prefs = await _pinService.preferencesForSetup();
     if (!mounted) return;
     setState(() {
+      _forShop = _pinService.layoutShopId != null;
       _preferences = prefs;
       _showPreferences = true;
     });
@@ -163,7 +167,8 @@ class _PinSetupPageState extends State<PinSetupPage> {
     final messenger = ScaffoldMessenger.of(context);
     if (!saved) {
       messenger.showSnackBar(
-        const SnackBar(content: Text('Only the shop owner can change the PIN.')),
+        const SnackBar(
+            content: Text('Only the shop owner can change the PIN.')),
       );
       return;
     }
@@ -295,8 +300,12 @@ class _PinSetupPageState extends State<PinSetupPage> {
         padding: const EdgeInsets.all(AppTokens.space3),
         children: [
           Text(
-            'You can change these later in Settings → Security → '
-            'PIN Preferences.',
+            _forShop
+                ? 'These apply to staff phones. Your own phone keeps full '
+                    'access. You can change both, and give any phone its own '
+                    'settings, in Settings → Security → PIN Preferences.'
+                : 'You can change these later in Settings → Security → '
+                    'PIN Preferences.',
             style: Theme.of(context)
                 .textTheme
                 .bodyMedium

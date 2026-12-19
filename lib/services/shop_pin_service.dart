@@ -7,9 +7,42 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'cloud/firebase_init.dart';
 import 'cloud/firestore_paths.dart';
+import 'pin_layout.dart';
 
-/// The owner-published shop PIN: the 4-digit PIN plus its preference map.
-typedef ShopPinConfig = ({String pin, Map<String, bool> preferences});
+/// The owner-published shop PIN: the 4-digit PIN, the settings for staff
+/// phones ([preferences]) and each phone's own settings ([devices]).
+@immutable
+class ShopPinConfig {
+  const ShopPinConfig({
+    required this.pin,
+    this.preferences = const {},
+    this.devices = const {},
+  });
+
+  final String pin;
+
+  /// Staff phones without their own settings (every phone before 1.0.32).
+  final Map<String, bool> preferences;
+
+  /// Each phone's own settings, keyed by install id.
+  final Map<String, DevicePinSettings> devices;
+
+  PinLayout get layout =>
+      PinLayout(staffDefault: preferences, devices: devices);
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'pin': pin,
+        'preferences': preferences,
+        'devices': layout.devicesJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      other is ShopPinConfig && other.pin == pin && other.layout == layout;
+
+  @override
+  int get hashCode => Object.hash(pin, layout);
+}
 
 /// Outcome of reading the shop PIN doc.
 enum ShopPinLookup {
@@ -61,7 +94,9 @@ class ShopPinFetchResult {
 
 /// Firestore-backed shop PIN config shared from owner to staff devices.
 ///
-/// Doc: `/shops/{shopId}/settings/pin` = `{pin, preferences, updatedAt}`.
+/// Doc: `/shops/{shopId}/settings/pin` =
+/// `{pin, preferences, devices: {installId: {name, preferences}}, updatedAt}`
+/// (see [PinLayout]).
 /// Reads are one-shot [fetch]es or a [watch] that only the shop-PIN
 /// waiting page holds; the write ([publish]) is fire-and-forget.
 class ShopPinService {
@@ -164,23 +199,36 @@ class ShopPinService {
   /// starts the Firestore write; the returned future completes with the
   /// server ack (true) or failure (false). It may take arbitrarily long
   /// offline, so callers on user-facing paths must not await it.
+  ///
+  /// `devices` is written whole (a phone sent back to the default loses
+  /// its entry); other fields of the doc are kept.
   Future<bool> publish({
     required String shopId,
     required String pin,
-    required Map<String, bool> preferences,
+    required PinLayout layout,
   }) {
     if (!FirebaseInit.available || pin.length != 4) {
       return Future.value(false);
     }
-    final config = (pin: pin, preferences: Map<String, bool>.from(preferences));
+    final config = ShopPinConfig(
+      pin: pin,
+      preferences: Map<String, bool>.from(layout.staffDefault),
+      devices: Map<String, DevicePinSettings>.from(layout.devices),
+    );
     unawaited(_storeCachedConfig(shopId, config));
     try {
       return _doc(shopId)
-          .set(<String, dynamic>{
-            'pin': pin,
-            'preferences': preferences,
-            'updatedAt': FieldValue.serverTimestamp(),
-          }, SetOptions(merge: true))
+          .set(
+              <String, dynamic>{
+                ...config.toJson(),
+                'updatedAt': FieldValue.serverTimestamp(),
+              },
+              SetOptions(mergeFields: const [
+                'pin',
+                'preferences',
+                'devices',
+                'updatedAt',
+              ]))
           .then((_) => true)
           .catchError((Object e) {
             _log('publish', e);
@@ -202,7 +250,11 @@ class ShopPinService {
     if (pin is! String || pin.length != 4) {
       return null;
     }
-    return (pin: pin, preferences: _decodePreferences(config['preferences']));
+    return ShopPinConfig(
+      pin: pin,
+      preferences: _decodePreferences(config['preferences']),
+      devices: PinLayout.parseDevices(config['devices']),
+    );
   }
 
   Future<Map<String, dynamic>?> _cachedConfig(String shopId) async {
@@ -228,17 +280,9 @@ class ShopPinService {
   }
 
   Future<void> _storeCachedConfig(String shopId, ShopPinConfig config) async {
-    final encoded = <String, dynamic>{
-      'pin': config.pin,
-      'preferences': config.preferences,
-    };
+    final encoded = config.toJson();
     final previous = _memCache[shopId];
-    if (previous != null &&
-        previous['pin'] == config.pin &&
-        mapEquals(
-          _decodePreferences(previous['preferences']),
-          config.preferences,
-        )) {
+    if (previous != null && parseConfig(previous) == config) {
       return;
     }
     _memCache[shopId] = encoded;

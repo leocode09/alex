@@ -179,7 +179,7 @@ void main() {
 
   group('applyRemoteShopPin', () {
     const found = ShopPinFetchResult.found(
-      (pin: '4321', preferences: {'login': true}),
+      ShopPinConfig(pin: '4321', preferences: {'login': true}),
     );
 
     test('staff import a found PIN once', () async {
@@ -246,12 +246,16 @@ void main() {
         () async {
       await setUpPrefs(const {});
       account = _owner;
-      expect(await service.setPin('2468', preferences: {PinKeys.login: false}), isTrue);
+      expect(await service.setPin('2468', preferences: {PinKeys.login: false}),
+          isTrue);
       final s = service.current;
       expect(s.isPinSet, isTrue);
-      expect(s.requireLoginPin, isFalse);
       expect(s.shopId, _shop);
       expect(isShopPinReadyFor(_owner, s), isTrue);
+      // The first-run choices are the staff settings: the owner's own
+      // phone keeps asking for the PIN when ALEX starts.
+      expect(service.layout.staffDefault[PinKeys.login], isFalse);
+      expect(s.requireLoginPin, isTrue);
     });
 
     test('local-only install manages its own PIN', () async {
@@ -324,8 +328,8 @@ void main() {
 
   group('wrong-PIN lockout', () {
     test('free attempts, then escalating waits', () {
-      expect(PinService.lockoutAfter(PinService.freeAttempts - 1),
-          Duration.zero);
+      expect(
+          PinService.lockoutAfter(PinService.freeAttempts - 1), Duration.zero);
       expect(PinService.lockoutAfter(PinService.freeAttempts),
           const Duration(seconds: 30));
       expect(PinService.lockoutAfter(PinService.freeAttempts + 1),
@@ -334,7 +338,8 @@ void main() {
           const Duration(minutes: 15));
     });
 
-    test('locks after repeated failures, survives a restart, resets on '
+    test(
+        'locks after repeated failures, survives a restart, resets on '
         'success', () async {
       await setUpPrefs(_storedPin('1234'));
       account = AccountState.firebaseDown;
@@ -361,8 +366,7 @@ void main() {
       expect(prefs.getInt('pin_failed_count'), isNull);
     });
 
-    test('a clock moved back restarts the wait from the step length',
-        () async {
+    test('a clock moved back restarts the wait from the step length', () async {
       await setUpPrefs(_storedPin('1234'));
       account = AccountState.firebaseDown;
       var now = DateTime(2026, 12, 10, 9);
@@ -385,7 +389,7 @@ void main() {
 
   group('a PIN change keeps an unlocked session', () {
     const changed = ShopPinFetchResult.found(
-      (pin: '9999', preferences: {'login': true}),
+      ShopPinConfig(pin: '9999', preferences: {'login': true}),
     );
 
     test('owner changing the PIN stays unlocked', () async {
@@ -406,8 +410,7 @@ void main() {
       expect(service.current.sessionVerified, isTrue);
     });
 
-    test('another owner phone adopting the cloud PIN stays unlocked',
-        () async {
+    test('another owner phone adopting the cloud PIN stays unlocked', () async {
       await setUpPrefs(_storedPin('1234', shopId: _shop));
       account = _owner;
       expect(await service.verifyPin('1234'), isTrue);

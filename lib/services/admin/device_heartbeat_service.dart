@@ -14,6 +14,7 @@ import '../cloud/account_service.dart';
 import '../cloud/firebase_init.dart';
 import '../cloud/firestore_paths.dart';
 import '../identity_label.dart';
+import '../shop_device_registry.dart';
 import 'device_report_gate.dart';
 import 'install_id_service.dart';
 
@@ -38,6 +39,8 @@ class DeviceHeartbeatService {
   static const String _fingerprintPrefKey = 'device_report_fingerprint';
   static const String _reportedAtPrefKey = 'device_report_at_ms';
   static const String _firstSeenSentPrefKey = 'device_report_first_seen_sent';
+  static const String _shopFingerprintPrefKey = 'shop_device_fingerprint';
+  static const String _shopReportedAtPrefKey = 'shop_device_reported_at_ms';
 
   /// Written by the old 5-minute heartbeat, which also set `firstSeenAt`.
   static const String _legacyFirstSeenPrefKey = 'install_first_seen_iso';
@@ -69,7 +72,7 @@ class DeviceHeartbeatService {
     AccountService().watch().listen(
       (state) {
         final key = '${state.uid}|${state.linkedShopId}|${state.shopName}|'
-            '${state.displayName}|${state.stage == AccountStage.unknown}';
+            '${state.displayName}|${state.stage.name}|${state.role?.name}';
         if (key == _accountKey) {
           return;
         }
@@ -143,6 +146,14 @@ class DeviceHeartbeatService {
     final prefs = await SharedPreferences.getInstance();
     final lastMs = prefs.getInt(_reportedAtPrefKey);
     final now = DateTime.now();
+    await _registerInShop(
+      prefs: prefs,
+      account: account,
+      uid: uid,
+      installId: installId,
+      platform: platform,
+      now: now,
+    );
     if (!DeviceReportGate.shouldReport(
       fingerprint: fingerprint,
       lastFingerprint: prefs.getString(_fingerprintPrefKey),
@@ -187,6 +198,66 @@ class DeviceHeartbeatService {
       unawaited(_forgetReport(prefs, fingerprint,
           firstSeenWasIncluded: includeFirstSeen));
     });
+  }
+
+  /// Lists this phone in its shop (`/shops/{shopId}/devices/{installId}`)
+  /// so the owner can give it its own PIN settings. Approved members
+  /// only, with the same cadence as the install report: when who uses it
+  /// changes, else at most every 12 h.
+  Future<void> _registerInShop({
+    required SharedPreferences prefs,
+    required AccountState account,
+    required String uid,
+    required String installId,
+    required _PlatformInfo platform,
+    required DateTime now,
+  }) async {
+    final shopId = account.linkedShopId;
+    if (shopId == null ||
+        account.stage != AccountStage.approved ||
+        !(account.isOwner || account.isStaff)) {
+      return;
+    }
+    final memberName = _clean(account.displayName);
+    final fingerprint = DeviceReportGate.fingerprint(
+      uid: uid,
+      shopId: shopId,
+      shopName: account.isOwner ? 'owner' : 'staff',
+      deviceName: '${memberName ?? ''}|${platform.model ?? ''}',
+      appVersion: platform.appVersion,
+    );
+    final lastMs = prefs.getInt(_shopReportedAtPrefKey);
+    if (!DeviceReportGate.shouldReport(
+      fingerprint: fingerprint,
+      lastFingerprint: prefs.getString(_shopFingerprintPrefKey),
+      lastReportedAt:
+          lastMs == null ? null : DateTime.fromMillisecondsSinceEpoch(lastMs),
+      now: now,
+    )) {
+      return;
+    }
+    await prefs.setString(_shopFingerprintPrefKey, fingerprint);
+    await prefs.setInt(_shopReportedAtPrefKey, now.millisecondsSinceEpoch);
+    unawaited(ShopDeviceRegistry.register(
+      shopId: shopId,
+      installId: installId,
+      payload: ShopDeviceRegistry.selfPayload(
+        uid: uid,
+        owner: account.isOwner,
+        memberName: memberName,
+        model: platform.model,
+        platform: platform.platform,
+        appVersion: platform.appVersion,
+      ),
+    ).catchError((Object e) async {
+      if (kDebugMode) {
+        debugPrint('DeviceHeartbeatService shop listing rejected: $e');
+      }
+      if (prefs.getString(_shopFingerprintPrefKey) == fingerprint) {
+        await prefs.remove(_shopFingerprintPrefKey);
+        await prefs.remove(_shopReportedAtPrefKey);
+      }
+    }));
   }
 
   Future<void> _forgetReport(

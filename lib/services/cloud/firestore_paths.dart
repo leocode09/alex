@@ -47,6 +47,12 @@ class FirestorePaths {
   static const String privateSubcollection = 'private';
   static const String lanKeyDoc = 'lan';
 
+  /// `/shops/{shopId}/devices/{installId}`: each approved member's phone
+  /// lists itself (name, role, model, last seen) so the owner can give it
+  /// its own PIN settings. Covered by the generic synced-data rule; never
+  /// synced.
+  static const String shopDevicesSubcollection = 'devices';
+
   /// Top-level `/shopCodes/{CODE}` → `{shopId, name}` lookup used to join a
   /// shop by its code. Readable by direct get only (no listing), so shop
   /// owners' details are never exposed through a directory.

@@ -6,14 +6,17 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/account_state.dart';
 import '../models/license_policy.dart';
+import 'admin/install_id_service.dart';
 import 'admin/license_service.dart';
 import 'cloud/account_service.dart';
 import 'cloud/firebase_init.dart';
 import 'pin_features.dart';
+import 'pin_layout.dart';
 import 'pin_state.dart';
 import 'shop_pin_service.dart';
 
 export 'pin_features.dart';
+export 'pin_layout.dart' show PinLayout, DevicePinSettings;
 export 'pin_state.dart' show PinState;
 
 /// Local PIN storage + the owner→staff shop PIN hand-off.
@@ -25,6 +28,13 @@ export 'pin_state.dart' show PinState;
 /// Network work is isolated in [refreshShopPin] (called by the sync
 /// coordinator) and [applyRemoteShopPin] (used by the shop-PIN waiting
 /// page's live listener). [ensurePinReady] is local-only.
+///
+/// [current]`.preferences` is what THIS phone uses. In a cloud shop it
+/// comes from the shop's [PinLayout] (kept in [layout]): the phone's own
+/// settings when the owner gave it some, otherwise the staff settings on
+/// a staff phone and full access on an owner phone. The owner edits the
+/// layout and publishes it whole; changing the staff settings never
+/// changes an owner phone.
 class PinService {
   PinService._();
   static final PinService instance = PinService._();
@@ -35,6 +45,9 @@ class PinService {
   static const String _pinPreferencesKey = 'pin_preferences';
   static const String _usesShopPinKey = 'pin_uses_shop_owner';
   static const String _pinShopIdKey = 'pin_shop_id';
+
+  /// The shop's [PinLayout] as last published or imported (JSON).
+  static const String _pinLayoutKey = 'pin_layout';
 
   /// Shop id whose PIN was changed locally by the owner but whose
   /// Firestore copy has not been acknowledged yet. While set, the local
@@ -58,6 +71,7 @@ class PinService {
 
   final ValueNotifier<PinState> _state = ValueNotifier(PinState.initial);
   String? _pin;
+  PinLayout _layout = const PinLayout();
   String? _publishPendingShopId;
   Future<void>? _loading;
   int _localRevision = 0;
@@ -70,6 +84,18 @@ class PinService {
 
   AccountState get _account =>
       debugAccountOverride?.call() ?? AccountService().current;
+
+  /// Test hook replacing [InstallIdService.ensure].
+  @visibleForTesting
+  Future<String> Function()? debugInstallId;
+
+  /// This phone's id in the shop's [PinLayout].
+  Future<String> thisDeviceId() =>
+      debugInstallId?.call() ?? InstallIdService.ensure();
+
+  /// The shop's PIN layout as this phone last saw it (synchronous; empty
+  /// until [load]).
+  PinLayout get layout => _layout;
 
   /// Live PIN state for the router gate and UI.
   ValueListenable<PinState> get state => _state;
@@ -106,14 +132,25 @@ class PinService {
           ? null
           : DateTime.fromMillisecondsSinceEpoch(lockedMs);
       final shopId = prefs.getString(_pinShopIdKey);
+      final preferences = _decodeStoredPreferences(
+        prefs.getString(_pinPreferencesKey),
+      );
+      // Before 1.0.32 every phone used one shared map, which is what staff
+      // phones still get by default. It is saved as the layout at the
+      // first write ([_storeLayout]), before an owner phone moves to its
+      // own settings.
+      final storedLayout = _decodeLayout(prefs.getString(_pinLayoutKey));
+      _layoutSaved = storedLayout != null;
+      _layout = storedLayout ??
+          (prefs.containsKey(_pinPreferencesKey)
+              ? PinLayout(staffDefault: preferences)
+              : const PinLayout());
       _state.value = PinState(
         loaded: true,
         isPinSet: pinSetFlag && validPin,
         usesShopOwnerPin: prefs.getBool(_usesShopPinKey) ?? false,
         shopId: shopId != null && shopId.isNotEmpty ? shopId : null,
-        preferences: _decodeStoredPreferences(
-          prefs.getString(_pinPreferencesKey),
-        ),
+        preferences: preferences,
         sessionVerified: _state.value.sessionVerified,
       );
     } catch (e) {
@@ -122,7 +159,7 @@ class PinService {
       // treated as "no PIN".
       _state.value = _state.value.copyWith(
         loaded: true,
-        preferences: _withDefaultPreferences(const {}),
+        preferences: completePinPreferences(const {}),
       );
     } finally {
       _loading = null;
@@ -271,6 +308,11 @@ class PinService {
       return current.isPinSet;
     }
     if (isShopPinReadyFor(a, current)) {
+      if (a.isOwner) {
+        // A phone updated from a release where the owner phone followed
+        // the staff settings (or whose role changed) moves to its own.
+        await _applyOwnSettings(owner: true);
+      }
       return true;
     }
     final shopId = a.linkedShopId!;
@@ -279,23 +321,13 @@ class PinService {
       if (cached == null) {
         return isShopPinReadyFor(a, current);
       }
-      await _storeShopPin(
-        pin: cached.pin,
-        preferences: cached.preferences,
-        inherited: true,
-        shopId: shopId,
-      );
+      await _adopt(cached, inherited: true, shopId: shopId);
       return isShopPinReadyFor(a, current);
     }
     if (a.isOwner) {
       final cached = await ShopPinService().loadCachedForStaff(shopId);
       if (cached != null) {
-        await _storeShopPin(
-          pin: cached.pin,
-          preferences: cached.preferences,
-          inherited: false,
-          shopId: shopId,
-        );
+        await _adopt(cached, inherited: false, shopId: shopId);
       } else if (current.usesShopOwnerPin) {
         // Former staff device turned owner: the inherited PIN belongs to
         // another shop. The owner creates this shop's PIN instead.
@@ -396,12 +428,7 @@ class PinService {
       final config = result.config;
       if (account.isStaff) {
         if (config != null) {
-          await _storeShopPin(
-            pin: config.pin,
-            preferences: config.preferences,
-            inherited: true,
-            shopId: shopId,
-          );
+          await _adopt(config, inherited: true, shopId: shopId);
         }
         // Missing: the owner has not published (yet). Keep whatever was
         // imported earlier rather than locking staff out.
@@ -420,12 +447,7 @@ class PinService {
       if (config != null) {
         // Cloud is the shop's truth (another owner device may have
         // changed it). Writes only when something differs.
-        await _storeShopPin(
-          pin: config.pin,
-          preferences: config.preferences,
-          inherited: false,
-          shopId: shopId,
-        );
+        await _adopt(config, inherited: false, shopId: shopId);
         return;
       }
       if (hasLocal && !result.fromCache) {
@@ -467,12 +489,14 @@ class PinService {
       await prefs.setBool(_pinSetKey, false);
       await prefs.remove(_pinPreferencesKey);
       await prefs.remove(_pinShopIdKey);
+      await prefs.remove(_pinLayoutKey);
       _pin = null;
+      _layout = const PinLayout();
       _setState(current.copyWith(
         isPinSet: false,
         usesShopOwnerPin: false,
         shopId: null,
-        preferences: _withDefaultPreferences(const {}),
+        preferences: completePinPreferences(const {}),
         sessionVerified: false,
       ));
     } else {
@@ -494,7 +518,7 @@ class PinService {
     if (pin.length != 4) {
       return false;
     }
-    final merged = _withDefaultPreferences(preferences);
+    final merged = completePinPreferences(preferences);
     final s = current;
     final pinChanged = !s.isPinSet || _pin != pin;
     if (!pinChanged &&
@@ -536,23 +560,116 @@ class PinService {
     return true;
   }
 
+  /// Takes a published shop PIN: the PIN, the shop's layout, and the
+  /// settings it gives this phone.
+  Future<void> _adopt(
+    ShopPinConfig config, {
+    required bool inherited,
+    required String shopId,
+  }) async {
+    final layout = config.layout;
+    await _storeLayout(layout);
+    await _storeShopPin(
+      pin: config.pin,
+      preferences: layout.effectiveFor(await thisDeviceId(), owner: !inherited),
+      inherited: inherited,
+      shopId: shopId,
+    );
+  }
+
+  /// Re-derives this phone's settings from the stored layout.
+  Future<void> _applyOwnSettings({required bool owner}) async {
+    await _storeLayout(_layout);
+    final effective = _layout.effectiveFor(await thisDeviceId(), owner: owner);
+    final pin = _pin;
+    if (current.isPinSet && pin != null) {
+      await _storeShopPin(
+        pin: pin,
+        preferences: effective,
+        inherited: current.usesShopOwnerPin,
+        shopId: current.shopId,
+      );
+    } else {
+      await _storeOwnPreferences(effective);
+    }
+  }
+
+  /// Saves [next] as the shop's layout. True when it differs from the
+  /// previous one.
+  Future<bool> _storeLayout(PinLayout next) async {
+    final previous = _layout;
+    if (next == previous && _layoutSaved) return false;
+    _layout = next;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_pinLayoutKey, jsonEncode(next.toJson()));
+      _layoutSaved = true;
+    } catch (e) {
+      _debug('layout save failed: $e');
+    }
+    return next != previous;
+  }
+
+  bool _layoutSaved = false;
+
+  /// This phone's settings without touching the PIN (no PIN set yet).
+  Future<bool> _storeOwnPreferences(Map<String, bool> preferences) async {
+    final merged = completePinPreferences(preferences);
+    if (mapEquals(current.preferences, merged)) return false;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_pinPreferencesKey, jsonEncode(merged));
+    _setState(current.copyWith(preferences: merged));
+    return true;
+  }
+
   // ---------------------------------------------------------------------
   // Owner / local writes
   // ---------------------------------------------------------------------
 
+  /// An owner whose PIN belongs to (and is published for) a shop.
+  static bool _ownsShop(AccountState a) => a.isOwner && a.linkedShopId != null;
+
+  /// The shop whose [layout] this phone edits: set for the shop's owner,
+  /// null elsewhere (staff, local-only installs).
+  String? get layoutShopId =>
+      _ownsShop(_account) ? _account.linkedShopId : null;
+
+  /// The choices first-run PIN setup starts from: the staff settings for
+  /// a shop owner, this phone's own otherwise.
+  Future<Map<String, bool>> preferencesForSetup() async {
+    await load();
+    if (_ownsShop(_account)) {
+      return completePinPreferences(_layout.staffDefault);
+    }
+    return Map<String, bool>.from(current.preferences);
+  }
+
   /// Saves a new PIN with its preferences (merged over the current ones,
-  /// so visibility flags and keys unknown to this version are kept).
-  /// Returns false only when this device may not manage the PIN;
-  /// publishing to the shop happens in the background (retried by
-  /// [refreshShopPin] until acknowledged).
+  /// so visibility flags and keys unknown to this version are kept). For
+  /// a shop owner [preferences] are the staff settings: the owner's own
+  /// phone keeps its own. Returns false only when this device may not
+  /// manage the PIN; publishing to the shop happens in the background
+  /// (retried by [refreshShopPin] until acknowledged).
   Future<bool> setPin(String pin, {Map<String, bool>? preferences}) async {
     if (pin.length != 4 || !await canManagePinSettings()) {
       return false;
     }
-    await _writeOwnPin(
-      pin: pin,
-      preferences: {...current.preferences, ...?preferences},
-    );
+    if (_ownsShop(_account)) {
+      await _writeOwnPin(
+        pin: pin,
+        layout: preferences == null
+            ? _layout
+            : _layout.withStaffDefault({
+                ...completePinPreferences(_layout.staffDefault),
+                ...preferences,
+              }),
+      );
+    } else {
+      await _writeOwnPin(
+        pin: pin,
+        localPreferences: {...current.preferences, ...?preferences},
+      );
+    }
     return true;
   }
 
@@ -561,46 +678,89 @@ class PinService {
     if (pin.length != 4 || !await canManagePinSettings()) {
       return false;
     }
-    await _writeOwnPin(pin: pin, preferences: current.preferences);
+    await _writeOwnPin(pin: pin);
     return true;
   }
 
-  /// Saves PIN preferences. Returns false when this device may not
-  /// manage the PIN.
+  /// Saves THIS phone's settings. For a shop owner they become the phone's
+  /// own entry in the layout (staff phones are untouched). Returns false
+  /// when this device may not manage the PIN.
   Future<bool> updatePinPreferences(Map<String, bool> preferences) async {
     if (!await canManagePinSettings()) {
       return false;
     }
+    if (_ownsShop(_account)) {
+      final id = await thisDeviceId();
+      return updatePinLayout(_layout.withDevice(
+        id,
+        DevicePinSettings(
+          name: _layout.devices[id]?.name,
+          preferences: completePinPreferences(preferences),
+        ),
+      ));
+    }
     final pin = _pin;
     if (!current.isPinSet || pin == null) {
       // Preferences without a PIN: store locally only.
-      final merged = _withDefaultPreferences(preferences);
-      if (mapEquals(current.preferences, merged)) return true;
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(_pinPreferencesKey, jsonEncode(merged));
-      _setState(current.copyWith(preferences: merged));
+      await _storeOwnPreferences(preferences);
       return true;
     }
-    await _writeOwnPin(pin: pin, preferences: preferences);
+    await _writeOwnPin(pin: pin, localPreferences: preferences);
+    return true;
+  }
+
+  /// Saves the shop's whole PIN layout (staff settings and each phone's
+  /// own) and publishes it with the PIN. Owners of a shop only.
+  Future<bool> updatePinLayout(PinLayout layout) async {
+    if (!await canManagePinSettings() || !_ownsShop(_account)) {
+      return false;
+    }
+    final pin = _pin;
+    if (!current.isPinSet || pin == null) {
+      // No PIN yet: kept on this phone and published with the PIN.
+      await _storeLayout(layout);
+      await _storeOwnPreferences(
+        layout.effectiveFor(await thisDeviceId(), owner: true),
+      );
+      return true;
+    }
+    await _writeOwnPin(pin: pin, layout: layout);
     return true;
   }
 
   /// Stores a PIN the user manages themselves (owner / local-only) and,
-  /// for an owner of a cloud shop, publishes it in the background.
+  /// for an owner of a cloud shop, publishes it with the shop's layout in
+  /// the background. A shop owner's phone takes its settings from
+  /// [layout] (default: the stored one); any other self-managed PIN uses
+  /// [localPreferences] (default: the current ones).
   Future<void> _writeOwnPin({
     required String pin,
-    required Map<String, bool> preferences,
+    PinLayout? layout,
+    Map<String, bool>? localPreferences,
   }) async {
     final account = _account;
-    final shopId = account.isOwner ? account.linkedShopId : null;
     // Only an owner's PIN is bound to (and published for) a shop; any other
     // self-managed PIN is local to this device.
-    final changed = await _storeShopPin(
-      pin: pin,
-      preferences: preferences,
-      inherited: false,
-      shopId: shopId,
-    );
+    final shopId = _ownsShop(account) ? account.linkedShopId : null;
+    final bool changed;
+    if (shopId != null) {
+      final next = layout ?? _layout;
+      final layoutChanged = await _storeLayout(next);
+      final pinChanged = await _storeShopPin(
+        pin: pin,
+        preferences: next.effectiveFor(await thisDeviceId(), owner: true),
+        inherited: false,
+        shopId: shopId,
+      );
+      changed = layoutChanged || pinChanged;
+    } else {
+      changed = await _storeShopPin(
+        pin: pin,
+        preferences: localPreferences ?? current.preferences,
+        inherited: false,
+        shopId: null,
+      );
+    }
     if (shopId == null || account.firebaseUnavailable) {
       return;
     }
@@ -636,7 +796,7 @@ class PinService {
         .publish(
       shopId: shopId,
       pin: pin,
-      preferences: Map<String, bool>.from(current.preferences),
+      layout: _layout,
     )
         .then((ok) async {
       if (!ok ||
@@ -683,33 +843,22 @@ class PinService {
 
   static Map<String, bool> _decodeStoredPreferences(String? raw) {
     if (raw == null) {
-      return _withDefaultPreferences(const {});
+      return completePinPreferences(const {});
     }
     try {
-      final decoded = jsonDecode(raw);
-      final sanitized = <String, bool>{};
-      if (decoded is Map) {
-        for (final entry in decoded.entries) {
-          if (entry.value is bool) {
-            sanitized['${entry.key}'] = entry.value as bool;
-          }
-        }
-      }
-      return _withDefaultPreferences(sanitized);
+      return completePinPreferences(decodePinPreferences(jsonDecode(raw)));
     } catch (_) {
-      return _withDefaultPreferences(const {});
+      return completePinPreferences(const {});
     }
   }
 
-  static Map<String, bool> _withDefaultPreferences(
-    Map<String, bool> preferences,
-  ) {
-    return Map<String, bool>.unmodifiable(<String, bool>{
-      ...PinFeatures.defaults,
-      for (final key in PinFeatures.defaults.keys)
-        PinState.visibleKey(key): true,
-      ...preferences,
-    });
+  static PinLayout? _decodeLayout(String? raw) {
+    if (raw == null) return null;
+    try {
+      return PinLayout.fromJson(jsonDecode(raw));
+    } catch (_) {
+      return null;
+    }
   }
 
   static void _debug(String message) {
@@ -724,6 +873,9 @@ class PinService {
   void resetForTest() {
     _state.value = PinState.initial;
     _pin = null;
+    _layout = const PinLayout();
+    _layoutSaved = false;
+    debugInstallId = null;
     _publishPendingShopId = null;
     _loading = null;
     _localRevision = 0;
