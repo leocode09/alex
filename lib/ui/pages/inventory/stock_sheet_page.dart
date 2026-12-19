@@ -15,9 +15,17 @@ import '../../design_system/app_theme_extensions.dart';
 import '../../design_system/app_tokens.dart';
 import '../../design_system/widgets/app_search_field.dart';
 
-const double _rowHeight = 48;
+const double _rowHeight = 52;
 const double _headingHeight = 52;
-const double _cellWidth = 68;
+const double _cellWidth = 72;
+
+/// Counts this large are shortened in the day cells ("11.1M", "240K").
+const int _shortenFrom = 100000;
+final NumberFormat _compact = NumberFormat.compact();
+
+/// A count as it fits a day cell.
+String _cellNumber(int value) =>
+    value.abs() < _shortenFrom ? '$value' : _compact.format(value);
 
 /// Below this body height the header collapses to just the search field.
 const double _compactBelowHeight = 480;
@@ -47,24 +55,34 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
     setState(() => _query = value.trim());
   }
 
-  // Memoised on (rows, query) so a selection tap doesn't refilter.
+  /// Show only products that are low or out of stock.
+  bool _lowOnly = false;
+
+  // Memoised on (rows, query, low only) so a selection tap doesn't refilter.
   List<StockSheetRow>? _filterInput;
   String? _filterQuery;
+  bool? _filterLowOnly;
   List<StockSheetRow> _filtered = const [];
 
   /// Rows whose product matches the search ([productMatchesQuery]: name,
-  /// barcode, SKU or category).
+  /// barcode, SKU or category) and, with [_lowOnly], needs reordering.
   List<StockSheetRow> _filter(List<StockSheetRow> rows) {
-    if (identical(rows, _filterInput) && _query == _filterQuery) {
+    if (identical(rows, _filterInput) &&
+        _query == _filterQuery &&
+        _lowOnly == _filterLowOnly) {
       return _filtered;
     }
     _filterInput = rows;
     _filterQuery = _query;
-    return _filtered = _query.isEmpty
+    _filterLowOnly = _lowOnly;
+    return _filtered = _query.isEmpty && !_lowOnly
         ? rows
         : [
             for (final row in rows)
-              if (productMatchesQuery(row.product, _query)) row,
+              if ((_query.isEmpty ||
+                      productMatchesQuery(row.product, _query)) &&
+                  (!_lowOnly || StockLevels.needsReorder(row.product.stock)))
+                row,
           ];
   }
 
@@ -251,6 +269,14 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
             style: TextStyle(fontWeight: FontWeight.w600)),
         centerTitle: false,
         actions: [
+          IconButton(
+            tooltip: 'How it works',
+            icon: const Icon(Icons.help_outline),
+            onPressed: () => showDialog<void>(
+              context: context,
+              builder: (_) => const _HowItWorksDialog(),
+            ),
+          ),
           PopupMenuButton<int>(
             tooltip: 'Days shown',
             initialValue: dayCount,
@@ -322,66 +348,75 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
     AppThemeExtras extras,
     bool compact,
   ) {
+    final searchText = _searchController.text.trim();
+    final String noMatch;
+    if (_lowOnly && searchText.isEmpty) {
+      noMatch = 'No products are low or out of stock.';
+    } else if (_lowOnly) {
+      noMatch = 'No low or out of stock products match "$searchText".';
+    } else {
+      noMatch = 'No products match "$searchText".';
+    }
+    // The children are keyed: the search field must stay the same element
+    // when the figures line disappears (the keyboard opening), or it loses
+    // focus and the keyboard closes again at once.
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         if (!compact)
           Padding(
-            padding: const EdgeInsets.all(AppTokens.space3),
-            child: Row(
+            key: const ValueKey('stock-sheet-figures'),
+            padding: const EdgeInsets.fromLTRB(
+                AppTokens.space3, AppTokens.space2, AppTokens.space3, 0),
+            child: Wrap(
+              spacing: AppTokens.space4,
+              runSpacing: AppTokens.space1,
               children: [
-                _StatPanel(
-                  icon: Icons.sell_outlined,
-                  label: 'Sold today',
-                  value: '${sheet.soldToday}',
-                ),
-                const SizedBox(width: AppTokens.space2),
-                _StatPanel(
-                  icon: Icons.local_shipping_outlined,
-                  label: 'Delivered today',
-                  value: '${sheet.deliveredToday}',
-                ),
-                const SizedBox(width: AppTokens.space2),
-                _StatPanel(
-                  icon: Icons.warning_amber_rounded,
-                  label: 'Low or out',
-                  value: '${low.length}',
-                  isWarning: low.isNotEmpty,
-                ),
+                _InlineStat(label: 'Sold today', value: sheet.soldToday),
+                _InlineStat(
+                    label: 'Delivered today', value: sheet.deliveredToday),
               ],
             ),
           ),
-        if (!compact && low.isNotEmpty) _LowStockNotice(products: low),
         Padding(
-          padding: EdgeInsets.fromLTRB(
-              AppTokens.space3,
-              compact ? AppTokens.space2 : 0,
-              AppTokens.space3,
-              AppTokens.space1),
-          child: AppSearchField(
-            controller: _searchController,
-            hintText: 'Search products…',
-            onChanged: _onSearchChanged,
+          key: const ValueKey('stock-sheet-search'),
+          padding: const EdgeInsets.fromLTRB(AppTokens.space3, AppTokens.space2,
+              AppTokens.space3, AppTokens.space2),
+          child: Row(
+            children: [
+              Expanded(
+                child: AppSearchField(
+                  controller: _searchController,
+                  hintText: 'Search products…',
+                  onChanged: _onSearchChanged,
+                ),
+              ),
+              if (low.isNotEmpty || _lowOnly) ...[
+                const SizedBox(width: AppTokens.space2),
+                FilterChip(
+                  key: const ValueKey('stock-sheet-low-only'),
+                  avatar: Icon(
+                    Icons.warning_amber_rounded,
+                    size: 18,
+                    color: extras.warning,
+                  ),
+                  label: Text('Low or out ${low.length}'),
+                  tooltip: 'Show only products that are low or out of stock',
+                  selected: _lowOnly,
+                  showCheckmark: false,
+                  onSelected: (value) => setState(() => _lowOnly = value),
+                ),
+              ],
+            ],
           ),
         ),
-        if (!compact)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(
-                AppTokens.space3, 0, AppTokens.space3, AppTokens.space2),
-            child: Text(
-              'Type into Today to record a physical count. Earlier days show '
-              'end-of-day stock from sales, deliveries and counts.',
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(color: extras.muted, fontSize: 12),
-            ),
-          ),
         Expanded(
+          key: const ValueKey('stock-sheet-table'),
           child: rows.isEmpty
               ? Padding(
                   padding: const EdgeInsets.all(AppTokens.space3),
                   child: Text(
-                    'No products match "${_searchController.text.trim()}".',
+                    noMatch,
                     textAlign: TextAlign.center,
                     style: TextStyle(color: extras.muted),
                   ),
@@ -389,10 +424,12 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
               : _buildTable(sheet, rows),
         ),
         _DeliveryBar(
+          key: const ValueKey('stock-sheet-delivery'),
           product: selected?.product,
           deliveredToday: selected?.cells.last.delivered ?? 0,
           onAdd: (quantity) => _addDelivery(selected!.product, quantity),
           onEdit: (current) => _editDelivery(selected!.product, current),
+          onClose: () => setState(() => _selectedProductId = null),
         ),
       ],
     );
@@ -543,93 +580,79 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
   }
 }
 
-class _StatPanel extends StatelessWidget {
-  const _StatPanel({
-    required this.icon,
-    required this.label,
-    required this.value,
-    this.isWarning = false,
-  });
+/// "Sold today 9831" on the figures line.
+class _InlineStat extends StatelessWidget {
+  const _InlineStat({required this.label, required this.value});
 
-  final IconData icon;
   final String label;
-  final String value;
-  final bool isWarning;
+  final int value;
 
   @override
   Widget build(BuildContext context) {
-    final extras = context.appExtras;
-    final color = isWarning ? extras.warning : null;
-    return Expanded(
-      child: Container(
-        padding: const EdgeInsets.all(AppTokens.space2),
-        decoration: BoxDecoration(
-          color: extras.panel,
-          border: Border.all(color: extras.border, width: AppTokens.border),
-          borderRadius: BorderRadius.circular(AppTokens.radiusM),
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(
+          label,
+          style: TextStyle(fontSize: 13, color: context.appExtras.muted),
         ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Icon(icon, size: 18, color: color ?? extras.muted),
-            const SizedBox(height: AppTokens.space1),
-            Text(
-              value,
-              style: TextStyle(
-                fontSize: 18,
-                fontWeight: FontWeight.w600,
-                color: color,
-              ),
-            ),
-            Text(
-              label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontSize: 12, color: extras.muted),
-            ),
-          ],
+        const SizedBox(width: AppTokens.space1),
+        Text(
+          '$value',
+          style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
         ),
-      ),
+      ],
     );
   }
 }
 
-class _LowStockNotice extends StatelessWidget {
-  const _LowStockNotice({required this.products});
-
-  final List<Product> products;
+/// What the columns and small figures mean (they used to be explained in
+/// a line above the table).
+class _HowItWorksDialog extends StatelessWidget {
+  const _HowItWorksDialog();
 
   @override
   Widget build(BuildContext context) {
     final extras = context.appExtras;
-    final out = products.where((product) => product.stock <= 0).toList();
-    final lowOnly = products.where((product) => product.stock > 0).toList();
-    final counts = [
-      if (out.isNotEmpty) '${out.length} out of stock',
-      if (lowOnly.isNotEmpty) '${lowOnly.length} low',
-    ].join(', ');
-    // Empty shelves first, since those are losing sales right now.
-    final names =
-        [...out, ...lowOnly].map((product) => product.name).join(', ');
-
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(
-          AppTokens.space3, 0, AppTokens.space3, AppTokens.space2),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Icon(Icons.warning_amber_rounded, color: extras.warning, size: 18),
-          const SizedBox(width: AppTokens.space1),
-          Expanded(
-            child: Text(
-              '$counts: $names',
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(color: extras.warning, fontSize: 13),
-            ),
+    Widget line(Widget leading, String text) => Padding(
+          padding: const EdgeInsets.only(bottom: AppTokens.space2),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SizedBox(width: 36, child: Center(child: leading)),
+              const SizedBox(width: AppTokens.space2),
+              Expanded(child: Text(text)),
+            ],
           ),
-        ],
+        );
+    const small = TextStyle(fontSize: 13, fontWeight: FontWeight.w600);
+    return AlertDialog(
+      title: const Text('How the stock sheet works'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            line(Icon(Icons.edit_outlined, color: extras.muted),
+                'Type into the Today column to record what you counted.'),
+            line(Icon(Icons.history, color: extras.muted),
+                'Earlier days show the stock left at the end of each day.'),
+            line(Text('+12', style: small.copyWith(color: extras.success)),
+                'Delivered that day.'),
+            line(Text('−8', style: small.copyWith(color: extras.muted)),
+                'Sold that day.'),
+            line(Icon(Icons.check, size: 16, color: extras.success),
+                'Counted that day.'),
+            line(Icon(Icons.local_shipping_outlined, color: extras.muted),
+                'Tap a product to record a delivery for it.'),
+          ],
+        ),
       ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('OK'),
+        ),
+      ],
     );
   }
 }
@@ -739,43 +762,46 @@ class _DayHeading extends StatelessWidget {
   }
 }
 
-/// Small delivered (+) and sold (−) figures around a cell's count.
-class _CellBadges extends StatelessWidget {
-  const _CellBadges({required this.cell});
+/// The small line under a cell's count: counted (✓), delivered (+) and
+/// sold (−) that day, shortened so it never runs past the cell.
+class _CellFigures extends StatelessWidget {
+  const _CellFigures({required this.cell});
 
   final StockSheetCell cell;
 
   @override
   Widget build(BuildContext context) {
     final extras = context.appExtras;
-    return IgnorePointer(
-      child: Stack(
-        children: [
-          if (cell.delivered > 0)
-            Positioned(
-              right: 4,
-              top: 2,
-              child: Text(
-                '+${cell.delivered}',
-                style: TextStyle(color: extras.success, fontSize: 10),
+    if (!cell.counted && cell.delivered <= 0 && cell.sold <= 0) {
+      return const SizedBox(height: 14);
+    }
+    return SizedBox(
+      height: 14,
+      child: FittedBox(
+        fit: BoxFit.scaleDown,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (cell.counted)
+              Icon(Icons.check, size: 11, color: extras.success),
+            if (cell.delivered > 0)
+              Padding(
+                padding: const EdgeInsets.only(left: 2),
+                child: Text(
+                  '+${_cellNumber(cell.delivered)}',
+                  style: TextStyle(color: extras.success, fontSize: 11),
+                ),
               ),
-            ),
-          if (cell.sold > 0)
-            Positioned(
-              right: 4,
-              bottom: 2,
-              child: Text(
-                '−${cell.sold}',
-                style: TextStyle(color: extras.muted, fontSize: 10),
+            if (cell.sold > 0)
+              Padding(
+                padding: const EdgeInsets.only(left: 3),
+                child: Text(
+                  '−${_cellNumber(cell.sold)}',
+                  style: TextStyle(color: extras.muted, fontSize: 11),
+                ),
               ),
-            ),
-          if (cell.counted)
-            Positioned(
-              left: 4,
-              top: 3,
-              child: Icon(Icons.check, size: 10, color: extras.success),
-            ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -790,24 +816,34 @@ class _PastCell extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final extras = context.appExtras;
+    final count = cell.count;
     return SizedBox(
       width: _cellWidth,
       height: _rowHeight,
       child: InkWell(
         onTap: onTap,
-        child: Stack(
-          children: [
-            Center(
-              child: Text(
-                cell.count?.toString() ?? '–',
-                style: TextStyle(
-                  color: cell.count == null ? extras.muted : null,
-                  fontSize: 14,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 5),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Tooltip(
+                  message: count == null ? 'No record' : '$count',
+                  child: Text(
+                    count == null ? '–' : _cellNumber(count),
+                    maxLines: 1,
+                    style: TextStyle(
+                      color: count == null ? extras.muted : null,
+                      fontSize: 14,
+                    ),
+                  ),
                 ),
               ),
-            ),
-            Positioned.fill(child: _CellBadges(cell: cell)),
-          ],
+              _CellFigures(cell: cell),
+            ],
+          ),
         ),
       ),
     );
@@ -927,9 +963,9 @@ class _TodayCellState extends State<_TodayCell> {
             ),
             borderRadius: BorderRadius.circular(AppTokens.radiusS),
           ),
-          child: Stack(
+          child: Column(
             children: [
-              Positioned.fill(
+              Expanded(
                 child: Semantics(
                   label: widget.label,
                   child: TextField(
@@ -943,11 +979,15 @@ class _TodayCellState extends State<_TodayCell> {
                     // The sheet decides where focus goes next (down a row),
                     // not the default traversal order.
                     onEditingComplete: () {},
-                    onChanged: (_) => _edited = true,
+                    // Rebuilds so a long count shrinks as it is typed.
+                    onChanged: (_) => setState(() => _edited = true),
                     onSubmitted: (_) => widget.onSubmitted(),
                     textAlign: TextAlign.center,
-                    style: const TextStyle(
-                        fontSize: 14, fontWeight: FontWeight.w600),
+                    style: TextStyle(
+                      // Long counts shrink to stay inside the cell.
+                      fontSize: _controller.text.length > 6 ? 11 : 14,
+                      fontWeight: FontWeight.w600,
+                    ),
                     decoration: const InputDecoration(
                       hintText: '–',
                       filled: false,
@@ -955,12 +995,13 @@ class _TodayCellState extends State<_TodayCell> {
                       enabledBorder: InputBorder.none,
                       focusedBorder: InputBorder.none,
                       isDense: true,
-                      contentPadding: EdgeInsets.fromLTRB(6, 12, 6, 8),
+                      contentPadding: EdgeInsets.fromLTRB(2, 7, 2, 0),
                     ),
                   ),
                 ),
               ),
-              Positioned.fill(child: _CellBadges(cell: widget.cell)),
+              _CellFigures(cell: widget.cell),
+              const SizedBox(height: 2),
             ],
           ),
         ),
@@ -972,13 +1013,18 @@ class _TodayCellState extends State<_TodayCell> {
 /// Records a delivery for the selected product, dated now.
 class _DeliveryBar extends StatefulWidget {
   const _DeliveryBar({
+    super.key,
     required this.product,
     required this.deliveredToday,
     required this.onAdd,
     required this.onEdit,
+    required this.onClose,
   });
 
   final Product? product;
+
+  /// Puts the product down (the bar goes back to its hint).
+  final VoidCallback onClose;
 
   /// Units delivered today for [product]; when positive it can be edited.
   final int deliveredToday;
@@ -1019,38 +1065,68 @@ class _DeliveryBarState extends State<_DeliveryBar> {
     final extras = context.appExtras;
     final product = widget.product;
     final enabled = product != null && !_saving;
+    final border = BoxDecoration(
+      border: Border(
+        top: BorderSide(color: extras.border, width: AppTokens.border),
+      ),
+    );
+
+    if (product == null) {
+      // Nothing picked: one quiet line instead of a disabled form.
+      return Material(
+        color: extras.panel,
+        child: SafeArea(
+          top: false,
+          child: Container(
+            decoration: border,
+            padding: const EdgeInsets.symmetric(
+                horizontal: AppTokens.space3, vertical: AppTokens.space2),
+            child: Row(
+              children: [
+                Icon(Icons.local_shipping_outlined,
+                    size: 18, color: extras.muted),
+                const SizedBox(width: AppTokens.space2),
+                Expanded(
+                  child: Text(
+                    'Tap a product to record a delivery',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 13, color: extras.muted),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
 
     return Material(
       color: extras.panel,
       child: SafeArea(
         top: false,
         child: Container(
-          decoration: BoxDecoration(
-            border: Border(
-              top: BorderSide(color: extras.border, width: AppTokens.border),
-            ),
-          ),
-          padding: const EdgeInsets.all(AppTokens.space2),
+          decoration: border,
+          padding: const EdgeInsets.fromLTRB(AppTokens.space1, AppTokens.space2,
+              AppTokens.space2, AppTokens.space2),
           child: Row(
             children: [
-              Icon(Icons.local_shipping_outlined, color: extras.muted),
-              const SizedBox(width: AppTokens.space2),
+              IconButton(
+                tooltip: 'Close',
+                icon: const Icon(Icons.close),
+                onPressed: _saving ? null : widget.onClose,
+              ),
               Expanded(
                 child: Text(
-                  product == null
-                      ? 'Tap a product to record a delivery'
-                      : 'Delivery for ${product.name}',
+                  'Delivery for ${product.name}',
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 13,
-                    color: product == null ? extras.muted : null,
-                  ),
+                  style: const TextStyle(fontSize: 13),
                 ),
               ),
               const SizedBox(width: AppTokens.space2),
               SizedBox(
-                width: 76,
+                width: 72,
                 child: TextField(
                   controller: _controller,
                   enabled: enabled,
@@ -1075,7 +1151,7 @@ class _DeliveryBarState extends State<_DeliveryBar> {
                       )
                     : const Text('Add'),
               ),
-              if (product != null && widget.deliveredToday > 0) ...[
+              if (widget.deliveredToday > 0) ...[
                 const SizedBox(width: AppTokens.space1),
                 OutlinedButton.icon(
                   onPressed: _saving

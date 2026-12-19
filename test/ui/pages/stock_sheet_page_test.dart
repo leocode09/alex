@@ -127,6 +127,103 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('the search keeps focus when the keyboard opens', (tester) async {
+    tester.view.physicalSize = const Size(360, 640);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [stockSheetProvider.overrideWith((ref) async => sheet)],
+        child: MaterialApp(
+            theme: AppTheme.lightTheme, home: const StockSheetPage()),
+      ),
+    );
+    await tester.pump();
+    expect(find.text('Sold today'), findsOneWidget);
+
+    final search = find.descendant(
+      of: find.byType(AppSearchField),
+      matching: find.byType(EditableText),
+    );
+    await tester.tap(search);
+    await tester.pump();
+    // The keyboard comes up: the figures line makes room for it.
+    tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+    await tester.pump();
+    expect(find.text('Sold today'), findsNothing);
+    expect(tester.widget<EditableText>(search).focusNode.hasFocus, isTrue);
+
+    await tester.enterText(search, 'soap');
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('Rice'), findsNothing);
+    expect(find.text('Soap'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('"Low or out" shows only the products to reorder',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(420, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [stockSheetProvider.overrideWith((ref) async => sheet)],
+        child: MaterialApp(
+            theme: AppTheme.lightTheme, home: const StockSheetPage()),
+      ),
+    );
+    await tester.pump();
+
+    await tester.tap(find.byKey(const ValueKey('stock-sheet-low-only')));
+    await tester.pump();
+    expect(find.text('Rice'), findsOneWidget);
+    expect(find.text('Soap'), findsNothing);
+
+    await tester.tap(find.byKey(const ValueKey('stock-sheet-low-only')));
+    await tester.pump();
+    expect(find.text('Soap'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('huge counts are shortened to fit their cell', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(420, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final huge = StockSheet.build(
+      products: [
+        Product(
+          id: 'p1',
+          name: 'Tissue',
+          price: 1,
+          stock: 11111111,
+          createdAt: DateTime(2020),
+        ),
+      ],
+      // A movement a few days back makes the earlier days known.
+      movements: [
+        InventoryMovement(
+          id: 'm1',
+          productId: 'p1',
+          productName: 'Tissue',
+          delta: 1,
+          stockBefore: 11111110,
+          stockAfter: 11111111,
+          reason: stockSheetDeliveryReason,
+          createdAt: now.subtract(const Duration(days: 3)),
+        ),
+      ],
+      now: now,
+    );
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [stockSheetProvider.overrideWith((ref) async => huge)],
+        child: MaterialApp(
+            theme: AppTheme.lightTheme, home: const StockSheetPage()),
+      ),
+    );
+    await tester.pump();
+    expect(find.text('11.1M'), findsWidgets);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('a long sheet builds only the visible rows, scrolled together',
       (tester) async {
     await tester.binding.setSurfaceSize(const Size(420, 900));
