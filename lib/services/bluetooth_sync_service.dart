@@ -226,8 +226,11 @@ class BluetoothSyncService extends ChangeNotifier {
   /// An open link sends a tiny ping this often, so a dead link is noticed.
   static const Duration pingInterval = Duration(minutes: 2);
 
-  static const Duration _firstRoundTimeout = Duration(minutes: 5);
-  static const Duration _ackTimeout = Duration(minutes: 3);
+  // Generous: a big shop's first exchange (thousands of records, imported
+  // in slices) can take minutes over Bluetooth. A link that really died is
+  // noticed sooner, by its socket.
+  static const Duration _firstRoundTimeout = Duration(minutes: 15);
+  static const Duration _ackTimeout = Duration(minutes: 10);
   /// How soon a dropped link is dialled again (tests shorten it).
   static Duration reconnectDelay = const Duration(seconds: 5);
   static const Duration _retryRoundDelay = Duration(seconds: 30);
