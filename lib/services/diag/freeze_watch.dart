@@ -5,6 +5,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:path_provider/path_provider.dart';
 
+import '../app_activity.dart';
+
 /// Finds out why a phone freezes ("ALEX isn't responding").
 ///
 /// On Android the UI isolate shares the main thread, so a long piece of
@@ -65,14 +67,28 @@ class FreezeWatch {
       if (!diag.existsSync()) diag.createSync(recursive: true);
       _file = File('${diag.path}/trail.txt');
       _mark('start');
-      _lastTickMs = _clock.elapsedMilliseconds;
-      _timer = Timer.periodic(_tick, (_) => _onTick());
+      _startTicking();
       _lifecycle = AppLifecycleListener(
         onStateChange: (state) => _mark('app ${state.name}'),
       );
+      // Idle in the background: no point waking the phone 4 times a second
+      // (the native watchdog still sees real freezes).
+      AppActivity.instance.idle.addListener(() {
+        if (AppActivity.instance.isIdle) {
+          _timer?.cancel();
+          _timer = null;
+        } else if (_timer == null) {
+          _startTicking();
+        }
+      });
     } catch (e) {
       debugPrint('FreezeWatch: $e');
     }
+  }
+
+  void _startTicking() {
+    _lastTickMs = _clock.elapsedMilliseconds;
+    _timer = Timer.periodic(_tick, (_) => _onTick());
   }
 
   void _onTick() {

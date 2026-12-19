@@ -11,12 +11,14 @@ import '../models/account_state.dart';
 import '../models/license_policy.dart';
 import '../models/sync_data.dart';
 import 'admin/install_id_service.dart';
+import 'app_activity.dart';
 import 'bluetooth_sync_service.dart';
 import 'cloud/account_service.dart';
 import 'cloud/cloud_sync_service.dart';
 import 'cloud/shop_lan_key_service.dart';
 import 'identity_label.dart';
 import 'lan_known_peers.dart';
+import 'peer_import_batcher.dart';
 import 'shop_peer_gate.dart';
 import 'sync_frame_codec.dart';
 import 'sync_message_utils.dart';
@@ -188,6 +190,7 @@ class LanSyncService extends ChangeNotifier {
   String? _shopId;
 
   final SyncService _syncService = SyncService();
+  int _healthChecks = 0;
   final RecentMessageCache _messageCache =
       RecentMessageCache(ttl: const Duration(minutes: 3));
   final SyncChunkAssembler _chunkAssembler = SyncChunkAssembler();
@@ -406,7 +409,11 @@ class LanSyncService extends ChangeNotifier {
       _lastError = null;
       _retryAttempts = 0;
       if (discoveryPort != null) {
+        var ticks = 0;
         _announceTimer = Timer.periodic(announceInterval, (_) {
+          // Idle in the background: every 10 s, still well within the
+          // peers' [peerTimeout].
+          if (AppActivity.instance.isIdle && ticks++ % 5 != 0) return;
           if (gen == _generation) _sendLanAnnounce();
         });
       }
@@ -1604,34 +1611,49 @@ class LanSyncService extends ChangeNotifier {
   }) async {
     // Tombstone- or settings-only deltas still carry changes.
     if (!data.hasContent) return;
-    _importQueue = _importQueue.then((_) async {
-      try {
-        FreezeWatch.mark('lan import');
-        final result = await _syncService.importData(data);
-        if (result.success && result.changed) {
-          // Relay what peers sent to the cloud (no-op unless cloud sync
-          // runs). Records older than the push watermark are queued by
-          // SyncService.pendingCloudRelay.
-          CloudSyncService().triggerSync(reason: 'lan_import');
-          // And on to phones linked over Bluetooth.
-          BluetoothSyncService().triggerSync(reason: 'lan_import');
-        }
-        _addLog(
-          result.success
-              ? 'Applied sync data (${_formatImportSummary(result)}).'
-              : 'Import failed: ${result.message}',
-          deviceId: sourceDeviceId ?? data.deviceId,
-          deviceName: sourceDeviceName,
-        );
-      } catch (e) {
-        _addLog(
-          'Import failed: $e',
-          deviceId: sourceDeviceId ?? data.deviceId,
-          deviceName: sourceDeviceName,
-        );
-      }
-    });
+    if (PeerImportBatcher.instance.holding) {
+      // Idle in the background: imported with the next gathered batch. Not
+      // awaited, so this link keeps reading (pings) meanwhile. If ALEX is
+      // closed first, peers send the whole history when it reconnects.
+      unawaited(_importNow(data,
+          sourceDeviceId: sourceDeviceId, sourceDeviceName: sourceDeviceName));
+      return;
+    }
+    _importQueue = _importQueue.then((_) => _importNow(data,
+        sourceDeviceId: sourceDeviceId, sourceDeviceName: sourceDeviceName));
     return _importQueue;
+  }
+
+  Future<void> _importNow(
+    SyncData data, {
+    String? sourceDeviceId,
+    String? sourceDeviceName,
+  }) async {
+    try {
+      FreezeWatch.mark('lan import');
+      final result = await PeerImportBatcher.instance.import(data);
+      if (result.success && result.changed) {
+        // Relay what peers sent to the cloud (no-op unless cloud sync
+        // runs). Records older than the push watermark are queued by
+        // SyncService.pendingCloudRelay.
+        CloudSyncService().triggerSync(reason: 'lan_import');
+        // And on to phones linked over Bluetooth.
+        BluetoothSyncService().triggerSync(reason: 'lan_import');
+      }
+      _addLog(
+        result.success
+            ? 'Applied sync data (${_formatImportSummary(result)}).'
+            : 'Import failed: ${result.message}',
+        deviceId: sourceDeviceId ?? data.deviceId,
+        deviceName: sourceDeviceName,
+      );
+    } catch (e) {
+      _addLog(
+        'Import failed: $e',
+        deviceId: sourceDeviceId ?? data.deviceId,
+        deviceName: sourceDeviceName,
+      );
+    }
   }
 
   // ---------------------------------------------------------------------
@@ -1876,9 +1898,13 @@ class LanSyncService extends ChangeNotifier {
   void _runConnectionHealthCheck() {
     if (!_running) return;
     final gen = _generation;
-    unawaited(refreshLocalAddresses().then((changed) {
-      if (changed && gen == _generation) _onLocalAddressesChanged();
-    }));
+    // Listing the network interfaces every 10 s is wasted while idle in the
+    // background: once a minute then.
+    if (!AppActivity.instance.isIdle || _healthChecks++ % 6 == 0) {
+      unawaited(refreshLocalAddresses().then((changed) {
+        if (changed && gen == _generation) _onLocalAddressesChanged();
+      }));
+    }
 
     final now = DateTime.now();
     _messageCache.prune(now);

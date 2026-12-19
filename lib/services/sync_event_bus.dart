@@ -1,6 +1,8 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+
+import 'app_activity.dart';
 import 'diag/freeze_watch.dart';
 
 /// "Local data changed" notification for the UI providers.
@@ -31,8 +33,21 @@ class SyncEvent {
 /// [coalesceWindow] of the first one are merged into a single event (union
 /// of their collections), so a cloud first sync that imports nine
 /// collections back to back reloads each provider once, not nine times.
+///
+/// While ALEX is idle in the background ([AppActivity]) nothing is shown,
+/// so events are held and merged, and delivered as one when the app comes
+/// back: reloading every screen after each import cost processor time
+/// Android counts against a background app.
 class SyncEventBus {
-  SyncEventBus._();
+  SyncEventBus._() {
+    AppActivity.instance.idle.addListener(() {
+      if (!AppActivity.instance.isIdle && _held) {
+        _held = false;
+        _timer?.cancel();
+        _flush();
+      }
+    });
+  }
 
   static final SyncEventBus instance = SyncEventBus._();
 
@@ -45,6 +60,7 @@ class SyncEventBus {
   final List<String> _reasons = <String>[];
   Set<String>? _pending;
   bool _pendingAll = false;
+  bool _held = false;
 
   Stream<SyncEvent> get stream => _controller.stream;
 
@@ -62,6 +78,11 @@ class SyncEventBus {
 
   void _flush() {
     _timer = null;
+    if (AppActivity.instance.isIdle) {
+      // Kept pending (merged with what comes next) until the app is back.
+      _held = true;
+      return;
+    }
     final event = SyncEvent(
       reason: _reasons.isEmpty ? null : _reasons.join(','),
       collections: _pendingAll ? const <String>{} : (_pending ?? const {}),

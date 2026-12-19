@@ -12,6 +12,7 @@ import 'services/admin/device_heartbeat_service.dart';
 import 'services/admin/install_id_service.dart';
 import 'services/admin/license_service.dart';
 import 'services/admin/usage_recorder.dart';
+import 'services/app_activity.dart';
 import 'services/cloud/firebase_init.dart';
 import 'services/diag/freeze_watch.dart';
 import 'services/identity_label.dart';
@@ -26,6 +27,9 @@ import 'ui/widgets/update_banner.dart';
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   unawaited(FreezeWatch.instance.start());
+  // Idle mode after a while in the background (no reloads, gathered peer
+  // imports, paused cloud listeners): see AppActivity.
+  AppActivity.instance.attach();
   WidgetsBinding.instance
       .addPostFrameCallback((_) => FreezeWatch.mark('first frame'));
 

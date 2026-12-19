@@ -19,6 +19,7 @@ import 'account_service.dart';
 import 'cloud_entity_mapper.dart';
 import 'firebase_init.dart';
 import 'firestore_paths.dart';
+import '../app_activity.dart';
 import '../diag/freeze_watch.dart';
 
 enum CloudSyncStatus {
@@ -65,7 +66,9 @@ class CloudSyncAction {
 /// Only the sync coordinator calls [start] / [stop]. [triggerSync] never
 /// starts the service. Public APIs never throw.
 class CloudSyncService extends ChangeNotifier {
-  CloudSyncService._internal();
+  CloudSyncService._internal() {
+    AppActivity.instance.idle.addListener(_onIdleChanged);
+  }
 
   static final CloudSyncService _instance = CloudSyncService._internal();
 
@@ -144,6 +147,10 @@ class CloudSyncService extends ChangeNotifier {
   /// [relistenAfterDocs]); their next cache snapshot does not mean offline.
   final Set<String> _relistened = {};
   final Set<String> _relistening = {};
+
+  /// Collections whose listener is paused while ALEX is idle (see
+  /// [_onIdleChanged]).
+  final Set<String> _pausedListeners = {};
   Timer? _reattachTimer;
   int _listenerFailures = 0;
   Future<void> _snapshotQueue = Future<void>.value();
@@ -342,6 +349,7 @@ class CloudSyncService extends ChangeNotifier {
     _reattachTimer?.cancel();
     _reattachTimer = null;
     _deadListeners.clear();
+    _pausedListeners.clear();
     _awaitingServerSnapshot.clear();
     final subs = <StreamSubscription<Object?>>[
       ..._listeners.values,
@@ -810,12 +818,45 @@ class CloudSyncService extends ChangeNotifier {
         .collection(collection);
   }
 
+  /// Idle in the background, every snapshot would still be decoded on the
+  /// main thread and imported (saves, stock, reloads) as other phones sell:
+  /// processor time Android counts against a background app. So collection
+  /// listeners pause, and re-attach from their cursors when ALEX is back:
+  /// nothing is missed and no extra documents are read. Pushes go on.
+  void _onIdleChanged() {
+    if (AppActivity.instance.isIdle) {
+      // Not during the first download: its cursors are not saved yet.
+      if (!_running || _awaitingServerSnapshot.isNotEmpty) return;
+      for (final collection in _listeners.keys.toList()) {
+        _pausedListeners.add(collection);
+        unawaited(_listeners.remove(collection)?.cancel());
+      }
+      if (_pausedListeners.isNotEmpty) FreezeWatch.mark('cloud paused');
+      return;
+    }
+    if (_pausedListeners.isEmpty) return;
+    final paused = Set<String>.of(_pausedListeners);
+    _pausedListeners.clear();
+    if (!_running) return;
+    final gen = _generation;
+    for (final collection in paused) {
+      // Its first snapshot comes from the cache: that is not "offline".
+      _relistened.add(collection);
+      unawaited(_attachCollection(collection, gen));
+    }
+  }
+
   Future<void> _attachCollection(String collection, int gen) async {
     final shopId = _shopId;
     final state = _state;
     if (gen != _generation || shopId == null || state == null) return;
     await _listeners.remove(collection)?.cancel();
     if (gen != _generation) return; // Stopped while cancelling.
+    if (AppActivity.instance.isIdle && state.cursors[collection] != null) {
+      // A retry while idle: attached when ALEX is back.
+      _pausedListeners.add(collection);
+      return;
+    }
     final col = _collection(shopId, collection);
 
     var cursorMs = state.cursors[collection];

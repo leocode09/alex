@@ -235,6 +235,44 @@ class SyncData {
         SyncCollections.customerPayments: deletedCustomerPaymentIds,
       };
 
+  /// One payload holding all of [parts] (oldest first): the newest version
+  /// of each record (the later part on a tie), every tombstone, and the
+  /// newest shop settings. Importing it once does what importing the parts
+  /// one by one would, for a fraction of the work.
+  static SyncData merge(List<SyncData> parts) {
+    if (parts.length == 1) return parts.single;
+    final records = <String, SyncRecord>{};
+    final tombstones = <String, Set<String>>{};
+    ShopAppSettings? settings;
+    for (final part in parts) {
+      for (final record in part.records()) {
+        final have = records[record.key];
+        if (have == null || !record.version.isBefore(have.version)) {
+          records[record.key] = record;
+        }
+      }
+      part.tombstonesByCollection().forEach((collection, ids) {
+        if (ids.isEmpty) return;
+        tombstones.putIfAbsent(collection, () => <String>{}).addAll(ids);
+      });
+      final s = part.shopAppSettings;
+      if (s != null && (settings == null || !s.updatedAt.isBefore(settings.updatedAt))) {
+        settings = s;
+      }
+    }
+    final builder = SyncDataBuilder();
+    records.values.forEach(builder.add);
+    tombstones.forEach((collection, ids) {
+      for (final id in ids) {
+        builder.addTombstone(collection, id);
+      }
+    });
+    return builder.build(
+      deviceId: parts.isEmpty ? '' : parts.last.deviceId,
+      settings: settings,
+    );
+  }
+
   SyncData copyWith({
     List<Product>? products,
     List<Category>? categories,

@@ -12,6 +12,7 @@ import 'cloud/cloud_sync_service.dart';
 import 'cloud/shop_lan_key_service.dart';
 import 'identity_label.dart';
 import 'lan_sync_service.dart';
+import 'peer_import_batcher.dart';
 import 'printer_service.dart';
 import 'sync_frame_codec.dart';
 import 'sync_message_utils.dart';
@@ -748,10 +749,16 @@ class BluetoothSyncService extends ChangeNotifier {
     if (data == null) return;
     final batch = data;
     link.received += _countOf(batch);
+    if (!batch.hasContent) return;
+    // Started now, not after the previous batch: while ALEX is idle in the
+    // background the batches of a round are gathered into one import
+    // (PeerImportBatcher), and imports keep their order anyway.
+    final importing =
+        (_importer?.call(batch) ?? PeerImportBatcher.instance.import(batch))
+            .catchError((Object e) =>
+                SyncResult(success: false, message: 'Sync failed: $e'));
     link.imports = link.imports.then((ok) async {
-      if (!batch.hasContent) return ok;
-      final result =
-          await (_importer?.call(batch) ?? SyncService().importData(batch));
+      final result = await importing;
       if (result.success && result.changed) {
         if (_importer == null) {
           CloudSyncService().triggerSync(reason: 'bluetooth_import');
