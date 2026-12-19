@@ -4,8 +4,11 @@ import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothServerSocket
 import android.bluetooth.BluetoothSocket
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -25,8 +28,11 @@ import java.util.concurrent.atomic.AtomicInteger
  * Every phone listens (server) while sharing is on; a phone that syncs
  * connects (client) to a paired phone. Each connection gets an id; bytes
  * flow to Dart as "data" events and from Dart through "write". The Dart
- * side (BluetoothSyncService) does the shop check and the sync protocol.
- * Only bonded (paired) phones can connect: secure RFCOMM needs a bond.
+ * side (BluetoothSyncService) does the shop check and the sync protocol,
+ * keeps links open and picks which paired devices to dial (it gets each
+ * device's Bluetooth class here). Events without an id: "adapter" (on/off)
+ * and "server_closed". Only bonded (paired) phones can connect: secure
+ * RFCOMM needs a bond.
  */
 class BluetoothSync(
     private val context: Context,
@@ -46,9 +52,34 @@ class BluetoothSync(
     private val writers = ConcurrentHashMap<Int, ExecutorService>()
     private val nextId = AtomicInteger(1)
 
+    /** Tells Dart when Bluetooth is turned on or off, so sync restarts at once. */
+    private val adapterReceiver = object : BroadcastReceiver() {
+        override fun onReceive(c: Context?, intent: Intent?) {
+            if (intent?.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
+            when (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)) {
+                BluetoothAdapter.STATE_ON -> emit(mapOf("type" to "adapter", "on" to true))
+                BluetoothAdapter.STATE_OFF -> {
+                    stopServer()
+                    emit(mapOf("type" to "adapter", "on" to false))
+                }
+            }
+        }
+    }
+    private var receiverRegistered = false
+
     init {
         MethodChannel(messenger, "alex/bt_sync").setMethodCallHandler(this)
         EventChannel(messenger, "alex/bt_sync/events").setStreamHandler(this)
+        try {
+            val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
+            if (Build.VERSION.SDK_INT >= 33) {
+                context.registerReceiver(adapterReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                context.registerReceiver(adapterReceiver, filter)
+            }
+            receiverRegistered = true
+        } catch (_: Exception) {
+        }
     }
 
     private fun adapter(): BluetoothAdapter? =
@@ -82,11 +113,19 @@ class BluetoothSync(
                 "bondedDevices" -> {
                     val a = adapter()
                     if (a == null || !a.isEnabled) {
-                        result.success(emptyList<Map<String, String>>())
+                        result.success(emptyList<Map<String, Any>>())
                         return
                     }
+                    // The class says what a device is (phone, computer,
+                    // printer, keyboard...), so Dart only syncs with devices
+                    // that can run ALEX. -1: the device gave no class.
                     result.success(a.bondedDevices.map {
-                        mapOf("name" to (it.name ?: it.address), "address" to it.address)
+                        mapOf(
+                            "name" to (it.name ?: it.address),
+                            "address" to it.address,
+                            "major" to (it.bluetoothClass?.majorDeviceClass ?: -1),
+                            "type" to it.type,
+                        )
                     })
                 }
                 "startServer" -> result.success(startServer())
@@ -130,7 +169,11 @@ class BluetoothSync(
                 }
                 register(socket, true)
             }
-            if (server === listening) server = null
+            if (server === listening) {
+                server = null
+                // Bluetooth went off or the socket died: Dart listens again.
+                emit(mapOf("type" to "server_closed"))
+            }
         }.apply { isDaemon = true; name = "alex-bt-accept" }.start()
         return true
     }
@@ -230,6 +273,13 @@ class BluetoothSync(
     }
 
     fun dispose() {
+        if (receiverRegistered) {
+            receiverRegistered = false
+            try {
+                context.unregisterReceiver(adapterReceiver)
+            } catch (_: Exception) {
+            }
+        }
         stopServer()
     }
 }

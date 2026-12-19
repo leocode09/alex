@@ -3,6 +3,7 @@ import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../providers/printer_provider.dart';
+import '../../services/bluetooth_sync_service.dart';
 
 /// Scans for Bluetooth receipt printers and connects to the one tapped.
 /// The printer is remembered for later prints.
@@ -17,11 +18,37 @@ class _PrinterDialogState extends ConsumerState<PrinterDialog> {
   bool _isConnecting = false;
   String? _error;
 
+  /// Paired phones and computers (the ones Bluetooth shop sync uses): never
+  /// printers, so the list leaves them out.
+  Set<String> _shopDeviceAddresses = const {};
+  Set<String> _shopDeviceNames = const {};
+
   @override
   void initState() {
     super.initState();
     _startScan();
+    _loadShopDevices();
   }
+
+  Future<void> _loadShopDevices() async {
+    try {
+      final phones = await BluetoothSyncService().pairedPhones();
+      if (!mounted) return;
+      setState(() {
+        _shopDeviceAddresses = {
+          for (final p in phones) p.address.toUpperCase(),
+        };
+        _shopDeviceNames = {
+          for (final p in phones)
+            if (p.name.trim().isNotEmpty) p.name.trim(),
+        };
+      });
+    } catch (_) {}
+  }
+
+  bool _isShopDevice(BluetoothDevice device) =>
+      _shopDeviceAddresses.contains(device.remoteId.str.toUpperCase()) ||
+      _shopDeviceNames.contains(device.platformName.trim());
 
   Future<void> _startScan() async {
     try {
@@ -94,7 +121,9 @@ class _PrinterDialogState extends ConsumerState<PrinterDialog> {
                         }
 
                         final results = snapshot.data!
-                            .where((r) => r.device.platformName.isNotEmpty)
+                            .where((r) =>
+                                r.device.platformName.isNotEmpty &&
+                                !_isShopDevice(r.device))
                             .toList();
 
                         if (results.isEmpty) {

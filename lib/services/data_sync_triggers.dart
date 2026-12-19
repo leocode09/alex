@@ -1,11 +1,12 @@
 import 'package:flutter/foundation.dart';
 
+import 'bluetooth_sync_service.dart';
 import 'cloud/cloud_sync_service.dart';
 import 'lan_sync_service.dart';
 
 /// Fan-out for "local data changed" notifications.
 ///
-/// Both transports only mark themselves dirty and debounce a push; neither
+/// Every transport only marks itself dirty and debounces a push; none
 /// starts or does network work inline (starting/stopping is the
 /// `SyncCoordinator`'s job). [trigger] is synchronous and fire-and-forget:
 /// it returns nothing to await, so it can never hold up a mutation.
@@ -17,6 +18,10 @@ class DataSyncTriggers {
     _safeTrigger(
       'lan',
       () => LanSyncService().triggerSync(reason: normalizedReason),
+    );
+    _safeTrigger(
+      'bluetooth',
+      () => BluetoothSyncService().triggerSync(reason: normalizedReason),
     );
     _safeTrigger(
       'cloud',

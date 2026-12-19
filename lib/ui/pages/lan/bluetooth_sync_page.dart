@@ -20,6 +20,7 @@ class _BluetoothSyncPageState extends State<BluetoothSyncPage>
     with WidgetsBindingObserver {
   final BluetoothSyncService _service = BluetoothSyncService();
   List<BtDevice> _phones = const [];
+  List<BtDevice> _leftOut = const [];
   bool _available = true;
   bool _enabled = false;
   bool _permitted = true;
@@ -57,13 +58,16 @@ class _BluetoothSyncPageState extends State<BluetoothSyncPage>
     var available = true;
     var enabled = false;
     var phones = const <BtDevice>[];
+    var leftOut = const <BtDevice>[];
     try {
       final state = await _service.adapterState();
       available = state.available;
       enabled = state.enabled;
       if (enabled && permitted) {
         await _service.startListening();
-        phones = await _service.pairedPhones();
+        final devices = await _service.pairedDevices();
+        phones = devices.phones;
+        leftOut = devices.leftOut;
       }
     } catch (_) {}
     if (!mounted) return;
@@ -72,6 +76,7 @@ class _BluetoothSyncPageState extends State<BluetoothSyncPage>
       _available = available;
       _enabled = enabled;
       _phones = phones;
+      _leftOut = leftOut;
       _loading = false;
     });
   }
@@ -132,8 +137,15 @@ class _BluetoothSyncPageState extends State<BluetoothSyncPage>
                         : _service.isListening
                             ? (
                                 'On',
-                                'Paired phones of this shop sync on their '
-                                    'own while ALEX is open.',
+                                switch (_service.connectedCount) {
+                                  0 => 'Looking for paired phones of this '
+                                      'shop. They connect on their own when '
+                                      'ALEX is open on them.',
+                                  1 => 'Connected to 1 phone. Changes sync '
+                                      'as they happen.',
+                                  final n => 'Connected to $n phones. '
+                                      'Changes sync as they happen.',
+                                },
                                 Colors.green
                               )
                             : ('Not ready', null, extras.danger);
@@ -202,11 +214,11 @@ class _BluetoothSyncPageState extends State<BluetoothSyncPage>
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          _title(context, 'Paired phones'),
+          _title(context, 'Phones and computers'),
           const SizedBox(height: AppTokens.space1),
           if (_phones.isEmpty)
             Text(
-              'No paired phone. Pair the other phone in Bluetooth settings, '
+              'No paired phone. Pair the other phones in Bluetooth settings, '
               'then come back.',
               style: TextStyle(color: muted),
             ),
@@ -214,13 +226,23 @@ class _BluetoothSyncPageState extends State<BluetoothSyncPage>
             ListTile(
               contentPadding: EdgeInsets.zero,
               dense: true,
-              leading: const Icon(Icons.smartphone, size: 20),
+              leading: Icon(
+                phone.kind == BtDeviceKind.computer
+                    ? Icons.computer
+                    : Icons.smartphone,
+                size: 20,
+                color: _service.isConnected(phone.address)
+                    ? Colors.green
+                    : null,
+              ),
               title: Text(phone.name),
               subtitle: Text(
-                switch (_service.lastSyncedWith(phone.address)) {
-                  null => 'Never synced',
-                  final at => 'Last synced ${format.format(at)}',
-                },
+                _service.isConnected(phone.address)
+                    ? 'Connected. Changes sync as they happen.'
+                    : switch (_service.lastSyncedWith(phone.address)) {
+                        null => 'Never synced',
+                        final at => 'Last synced ${format.format(at)}',
+                      },
               ),
               trailing: _service.isSyncing(phone.address)
                   ? const SizedBox(
@@ -232,15 +254,24 @@ class _BluetoothSyncPageState extends State<BluetoothSyncPage>
                       onPressed: _service.isEnabled
                           ? () => _service.syncWith(phone)
                           : null,
-                      child: const Text('Sync'),
+                      child: const Text('Sync now'),
                     ),
             ),
           const SizedBox(height: AppTokens.space1),
           Text(
-            'Sync stays on. ALEX keeps sharing with these phones while it '
-            'is open.',
+            'Sync stays on. ALEX finds these phones by itself, keeps them '
+            'connected while it is open, and syncs with several at once.',
             style: TextStyle(color: muted, fontSize: 12),
           ),
+          if (_leftOut.isNotEmpty) ...[
+            const SizedBox(height: AppTokens.space1),
+            Text(
+              'Left out (printers, keyboards, mice, headsets and other '
+              'devices that cannot run ALEX): '
+              '${_leftOut.map((d) => d.name).join(', ')}.',
+              style: TextStyle(color: muted, fontSize: 12),
+            ),
+          ],
         ],
       ),
     );
@@ -249,10 +280,13 @@ class _BluetoothSyncPageState extends State<BluetoothSyncPage>
   Widget _howPanel(BuildContext context) {
     final muted = context.appExtras.muted;
     const steps = [
-      'Turn on Bluetooth on both phones.',
-      'Pair them once in the phone\'s Bluetooth settings.',
-      'Open ALEX on both phones (same shop). They sync on their own.',
-      'Tap Sync next to a phone to share again right now.',
+      'Turn on Bluetooth on the phones.',
+      'Pair each phone with the others once in the phone\'s Bluetooth '
+          'settings.',
+      'Open ALEX on them (same shop). They find each other, stay connected '
+          'and send each change as it happens. A phone that goes out of '
+          'range reconnects when it is back.',
+      'Sync now is there if you want to share right away.',
     ];
     return _panel(
       child: Column(

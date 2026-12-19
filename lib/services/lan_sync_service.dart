@@ -11,6 +11,7 @@ import '../models/account_state.dart';
 import '../models/license_policy.dart';
 import '../models/sync_data.dart';
 import 'admin/install_id_service.dart';
+import 'bluetooth_sync_service.dart';
 import 'cloud/account_service.dart';
 import 'cloud/cloud_sync_service.dart';
 import 'cloud/shop_lan_key_service.dart';
@@ -1612,6 +1613,8 @@ class LanSyncService extends ChangeNotifier {
           // runs). Records older than the push watermark are queued by
           // SyncService.pendingCloudRelay.
           CloudSyncService().triggerSync(reason: 'lan_import');
+          // And on to phones linked over Bluetooth.
+          BluetoothSyncService().triggerSync(reason: 'lan_import');
         }
         _addLog(
           result.success

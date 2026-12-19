@@ -150,6 +150,18 @@ class PrinterService {
     }
   }
 
+  /// Bluetooth address of the printer this device prints to, or null.
+  /// Bluetooth shop sync leaves it out, so it never dials the printer.
+  static Future<String?> rememberedPrinterAddress() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final id = (prefs.getString(_kLastPrinterId) ?? '').trim();
+      return id.isEmpty ? null : id.toUpperCase();
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// Name of the printer this device last used, or null.
   Future<String?> lastPrinterName() async {
     final prefs = await SharedPreferences.getInstance();
