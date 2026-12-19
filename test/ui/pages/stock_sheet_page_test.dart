@@ -145,7 +145,7 @@ void main() {
       of: find.byType(AppSearchField),
       matching: find.byType(EditableText),
     );
-    await tester.tap(search);
+    await tester.tap(find.byType(AppSearchField));
     await tester.pump();
     // The keyboard comes up: the figures line makes room for it.
     tester.view.viewInsets = const FakeViewPadding(bottom: 300);
@@ -221,6 +221,63 @@ void main() {
     );
     await tester.pump();
     expect(find.text('11.1M'), findsWidgets);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a product with packages counts and receives in packages',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(420, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final packed = StockSheet.build(
+      products: [
+        Product(
+          id: 'p1',
+          name: 'Drink',
+          price: 1,
+          stock: 30,
+          looseStock: 6,
+          packages: [
+            ProductPackage(
+                id: 'crate',
+                name: 'Crate',
+                unitsPerPackage: 24,
+                packageCount: 1),
+          ],
+          createdAt: DateTime(2020),
+        ),
+      ],
+      movements: const [],
+      now: now,
+    );
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [stockSheetProvider.overrideWith((ref) async => packed)],
+        child: MaterialApp(
+            theme: AppTheme.lightTheme, home: const StockSheetPage()),
+      ),
+    );
+    await tester.pump();
+
+    await tester.tap(find.text('Drink'));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('stock-sheet-count')), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('stock-sheet-add-delivery')));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+        find.byKey(const ValueKey('package-qty-pkg-crate')), '2');
+    await tester.enterText(
+        find.byKey(const ValueKey('package-qty-value')), '3');
+    await tester.pump();
+    expect(find.text('Adds 51 units. New stock: 81'), findsOneWidget);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const ValueKey('stock-sheet-count')));
+    await tester.pumpAndSettle();
+    expect(find.text('Count Drink'), findsOneWidget);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
   });
 

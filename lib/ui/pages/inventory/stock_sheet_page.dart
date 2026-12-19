@@ -14,6 +14,7 @@ import '../../../services/stock_sheet.dart';
 import '../../design_system/app_theme_extensions.dart';
 import '../../design_system/app_tokens.dart';
 import '../../design_system/widgets/app_search_field.dart';
+import 'widgets/package_quantity.dart';
 
 const double _rowHeight = 52;
 const double _headingHeight = 52;
@@ -213,20 +214,61 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
     return saved;
   }
 
-  Future<bool> _addDelivery(Product product, int quantity) async {
+  Future<bool> _addDelivery(Product product, PackageQuantity quantity) async {
     if (!await _ensureUnlocked()) return false;
+    final what = quantity.packages.isEmpty
+        ? '${quantity.units}'
+        : quantity.describe(product);
     final saved =
         await ref.read(productNotifierProvider.notifier).applyStockChanges(
-      {product.id: quantity},
+      {product.id: quantity.units},
       syncReason: 'product_delivery_recorded',
       movementReason: stockSheetDeliveryReason,
       referenceId: 'stock_sheet_${DateTime.now().millisecondsSinceEpoch}',
       note: 'Delivery from daily stock sheet',
+      sealedPackages: quantity.packages.isEmpty
+          ? const {}
+          : {product.id: quantity.packages},
     );
     _showMessage(saved
-        ? 'Added $quantity to ${product.name}.'
+        ? 'Added $what to ${product.name}.'
         : 'Could not record the delivery for ${product.name}.');
     return saved;
+  }
+
+  /// A delivery of [product] typed in its packages and single units.
+  Future<void> _addDeliveryInPackages(Product product) async {
+    if (!await _ensureUnlocked() || !mounted) return;
+    final quantity = await showPackageQuantityDialog(
+      context,
+      product: product,
+      title: 'Delivery for ${product.name}',
+      message: 'Type the packages and loose units received.',
+      unitsLabel: 'Units delivered',
+      totalText: (total) =>
+          'Adds $total units. New stock: ${product.stock + total}',
+      confirmLabel: 'Add',
+    );
+    if (quantity == null || !mounted) return;
+    await _addDelivery(product, quantity);
+  }
+
+  /// Today's count of [product] typed in its packages and single units.
+  Future<void> _countInPackages(Product product) async {
+    if (!await _ensureUnlocked() || !mounted) return;
+    final quantity = await showPackageQuantityDialog(
+      context,
+      product: product,
+      title: 'Count ${product.name}',
+      message: 'Expected stock: ${product.stock}. Type the packages and loose '
+          'units you counted.',
+      unitsLabel: 'Counted stock',
+      totalText: (total) => 'Counted: $total units',
+      confirmLabel: 'Save',
+      allowZero: true,
+    );
+    if (quantity == null || !mounted) return;
+    await _saveCount(product, quantity.units);
   }
 
   /// Corrects today's delivered quantity for [product] (currently
@@ -234,10 +276,26 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
   /// so the change syncs like any other stock change.
   Future<void> _editDelivery(Product product, int current) async {
     if (!await _ensureUnlocked() || !mounted) return;
-    final total = await showDialog<int>(
-      context: context,
-      builder: (_) => _EditDeliveryDialog(product: product, current: current),
-    );
+    final int? total;
+    if (countablePackages(product).isEmpty) {
+      total = await showDialog<int>(
+        context: context,
+        builder: (_) => _EditDeliveryDialog(product: product, current: current),
+      );
+    } else {
+      final quantity = await showPackageQuantityDialog(
+        context,
+        product: product,
+        title: 'Edit delivery',
+        message: 'Delivered today: $current units. Type the whole of '
+            "today's delivery; stock changes by the difference.",
+        unitsLabel: 'Delivered today',
+        totalText: (t) => 'Delivered today: $t units',
+        confirmLabel: 'Save',
+        allowZero: true,
+      );
+      total = quantity?.units;
+    }
     if (total == null || total == current || !mounted) return;
     final delta = total - current;
     if (product.stock + delta < 0) {
@@ -427,7 +485,12 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
           key: const ValueKey('stock-sheet-delivery'),
           product: selected?.product,
           deliveredToday: selected?.cells.last.delivered ?? 0,
-          onAdd: (quantity) => _addDelivery(selected!.product, quantity),
+          onAdd: (quantity) => _addDelivery(
+            selected!.product,
+            PackageQuantity(units: quantity, singles: quantity),
+          ),
+          onAddPackages: () => _addDeliveryInPackages(selected!.product),
+          onCount: () => _countInPackages(selected!.product),
           onEdit: (current) => _editDelivery(selected!.product, current),
           onClose: () => setState(() => _selectedProductId = null),
         ),
@@ -1019,9 +1082,16 @@ class _DeliveryBar extends StatefulWidget {
     required this.onAdd,
     required this.onEdit,
     required this.onClose,
+    required this.onAddPackages,
+    required this.onCount,
   });
 
   final Product? product;
+
+  /// A product with packages: the delivery and the count are typed in a
+  /// dialog with one box per package.
+  final VoidCallback onAddPackages;
+  final VoidCallback onCount;
 
   /// Puts the product down (the bar goes back to its hint).
   final VoidCallback onClose;
@@ -1101,6 +1171,80 @@ class _DeliveryBarState extends State<_DeliveryBar> {
       );
     }
 
+    final editButton = widget.deliveredToday > 0
+        ? OutlinedButton.icon(
+            onPressed:
+                _saving ? null : () => widget.onEdit(widget.deliveredToday),
+            icon: const Icon(Icons.edit_outlined, size: 16),
+            label: Text('+${widget.deliveredToday}'),
+          )
+        : null;
+
+    if (countablePackages(product).isNotEmpty) {
+      // Packages: name on top, then Count and Add delivery, each opening
+      // a dialog with one box per package.
+      return Material(
+        color: extras.panel,
+        child: SafeArea(
+          top: false,
+          child: Container(
+            decoration: border,
+            padding: const EdgeInsets.fromLTRB(AppTokens.space1,
+                AppTokens.space1, AppTokens.space2, AppTokens.space2),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  children: [
+                    IconButton(
+                      tooltip: 'Close',
+                      icon: const Icon(Icons.close),
+                      onPressed: widget.onClose,
+                    ),
+                    Expanded(
+                      child: Text(
+                        product.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            fontSize: 14, fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                    if (editButton != null) editButton,
+                  ],
+                ),
+                Padding(
+                  padding: const EdgeInsets.only(left: AppTokens.space2),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          key: const ValueKey('stock-sheet-count'),
+                          onPressed: widget.onCount,
+                          icon: const Icon(Icons.fact_check_outlined, size: 18),
+                          label: const Text('Count'),
+                        ),
+                      ),
+                      const SizedBox(width: AppTokens.space2),
+                      Expanded(
+                        child: FilledButton.icon(
+                          key: const ValueKey('stock-sheet-add-delivery'),
+                          onPressed: widget.onAddPackages,
+                          icon: const Icon(Icons.local_shipping_outlined,
+                              size: 18),
+                          label: const Text('Add delivery'),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
     return Material(
       color: extras.panel,
       child: SafeArea(
@@ -1151,15 +1295,9 @@ class _DeliveryBarState extends State<_DeliveryBar> {
                       )
                     : const Text('Add'),
               ),
-              if (widget.deliveredToday > 0) ...[
+              if (editButton != null) ...[
                 const SizedBox(width: AppTokens.space1),
-                OutlinedButton.icon(
-                  onPressed: _saving
-                      ? null
-                      : () => widget.onEdit(widget.deliveredToday),
-                  icon: const Icon(Icons.edit_outlined, size: 16),
-                  label: Text('+${widget.deliveredToday}'),
-                ),
+                editButton,
               ],
             ],
           ),

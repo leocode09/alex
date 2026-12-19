@@ -13,6 +13,7 @@ import '../../design_system/app_theme_extensions.dart';
 import '../../design_system/app_tokens.dart';
 import '../../design_system/widgets/app_panel.dart';
 import '../../design_system/widgets/app_stat_tile.dart';
+import 'widgets/package_quantity.dart';
 import 'widgets/stock_adjust_dialogs.dart';
 
 /// Restock & Variance: stock alerts, bulk restock and physical counts.
@@ -39,8 +40,7 @@ class InventoryPage extends ConsumerWidget {
     // Derived providers keep the fold/sort/filter work out of build(): they
     // recompute once per underlying list change instead of on every frame.
     final varianceStats =
-        ref.watch(inventoryVarianceStatsProvider).asData?.value ??
-            _emptyStats;
+        ref.watch(inventoryVarianceStatsProvider).asData?.value ?? _emptyStats;
     final totalUnits =
         ref.watch(inventoryTotalUnitsProvider).asData?.value ?? 0;
     final lowStockItems =
@@ -255,24 +255,29 @@ class _Content extends ConsumerWidget {
       return;
     }
     if (!context.mounted) return;
-    final quantity = await showDialog<int>(
+    final received = await showDialog<Map<String, PackageQuantity>>(
       context: context,
-      builder: (_) => _BulkRestockDialog(count: items.length),
+      builder: (_) => _BulkRestockDialog(products: items),
     );
-    if (quantity == null || !context.mounted) return;
+    if (received == null || received.isEmpty || !context.mounted) return;
 
     final success =
         await ref.read(productNotifierProvider.notifier).applyStockChanges(
-      {for (final item in items) item.id: quantity},
-      syncReason: 'product_bulk_restocked',
-      movementReason: 'bulk_restock',
-      note: 'Bulk restock of $quantity units from inventory page',
-    );
+              {for (final e in received.entries) e.key: e.value.units},
+              syncReason: 'product_bulk_restocked',
+              movementReason: 'bulk_restock',
+              note: 'Bulk restock from inventory page',
+              sealedPackages: {
+                for (final e in received.entries)
+                  if (e.value.packages.isNotEmpty) e.key: e.value.packages,
+              },
+            );
     if (!context.mounted) return;
+    final units = received.values.fold<int>(0, (sum, q) => sum + q.units);
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(success
-            ? 'Restocked ${items.length} products by $quantity units'
+            ? 'Restocked ${received.length} products, $units units in all'
             : 'Bulk restock failed'),
       ),
     );
@@ -451,64 +456,122 @@ class _ActionTile extends StatelessWidget {
       onTap: onTap,
       child: ListTile(
         leading: Icon(icon, color: Theme.of(context).colorScheme.primary),
-        title:
-            Text(title, style: const TextStyle(fontWeight: FontWeight.w500)),
+        title: Text(title, style: const TextStyle(fontWeight: FontWeight.w500)),
         trailing: Icon(Icons.chevron_right, color: context.appExtras.muted),
       ),
     );
   }
 }
 
+/// Restock several products at once: one number for all of them, and
+/// for each product its own packages and units (which win over the one
+/// number). Resolves to what each product received.
 class _BulkRestockDialog extends StatefulWidget {
-  const _BulkRestockDialog({required this.count});
+  const _BulkRestockDialog({required this.products});
 
-  final int count;
+  final List<Product> products;
 
   @override
   State<_BulkRestockDialog> createState() => _BulkRestockDialogState();
 }
 
 class _BulkRestockDialogState extends State<_BulkRestockDialog> {
-  final _controller = TextEditingController();
+  final _all = TextEditingController();
+  late final Map<String, PackageQuantityController> _each = {
+    for (final p in widget.products) p.id: PackageQuantityController(p),
+  };
   String? _error;
 
   @override
   void dispose() {
-    _controller.dispose();
+    _all.dispose();
+    for (final c in _each.values) {
+      c.dispose();
+    }
     super.dispose();
   }
 
   void _save() {
-    final quantity = int.tryParse(_controller.text.trim());
-    if (quantity == null || quantity <= 0) {
-      setState(() => _error = 'Enter a valid quantity');
+    final all = int.tryParse(_all.text.trim()) ?? 0;
+    final received = <String, PackageQuantity>{};
+    for (final p in widget.products) {
+      final own = _each[p.id]!;
+      final quantity = own.typedAnything
+          ? own.value
+          : PackageQuantity(units: all, singles: all);
+      if (quantity.units > 0) received[p.id] = quantity;
+    }
+    if (received.isEmpty) {
+      setState(() => _error = 'Enter a quantity');
       return;
     }
-    Navigator.of(context).pop(quantity);
+    Navigator.of(context).pop(received);
   }
 
   @override
   Widget build(BuildContext context) {
+    final extras = context.appExtras;
+    final size = MediaQuery.sizeOf(context);
     return AlertDialog(
       title: const Text('Restock Low Stock'),
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text('Products affected: ${widget.count}'),
-          const SizedBox(height: AppTokens.space2),
-          TextField(
-            controller: _controller,
-            autofocus: true,
-            keyboardType: TextInputType.number,
-            inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-            onSubmitted: (_) => _save(),
-            decoration: InputDecoration(
-              labelText: 'Add units per product',
-              errorText: _error,
+      content: SizedBox(
+        width: 480,
+        height: size.height * 0.6,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text('Products affected: ${widget.products.length}'),
+            const SizedBox(height: AppTokens.space2),
+            TextField(
+              key: const ValueKey('bulk-restock-all'),
+              controller: _all,
+              keyboardType: TextInputType.number,
+              inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+              decoration: const InputDecoration(
+                labelText: 'Same units for every product',
+                helperText: 'Or type each product below',
+              ),
             ),
-          ),
-        ],
+            if (_error != null) ...[
+              const SizedBox(height: AppTokens.space1),
+              Text(_error!, style: TextStyle(color: extras.danger)),
+            ],
+            const SizedBox(height: AppTokens.space2),
+            Divider(height: 1, color: extras.border),
+            Expanded(
+              child: ListView.separated(
+                itemCount: widget.products.length,
+                separatorBuilder: (_, __) =>
+                    Divider(height: 1, color: extras.border),
+                itemBuilder: (context, i) {
+                  final p = widget.products[i];
+                  return Padding(
+                    padding:
+                        const EdgeInsets.symmetric(vertical: AppTokens.space2),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Text(
+                          '${p.name}  ·  ${p.stock} left',
+                          style: const TextStyle(fontWeight: FontWeight.w600),
+                        ),
+                        const SizedBox(height: AppTokens.space1),
+                        PackageQuantityFields(
+                          controller: _each[p.id]!,
+                          keyPrefix: 'bulk-${p.id}',
+                          autofocus: false,
+                          dense: true,
+                          unitsLabel: 'Units',
+                          totalText: (total) => 'Adds $total units',
+                        ),
+                      ],
+                    ),
+                  );
+                },
+              ),
+            ),
+          ],
+        ),
       ),
       actions: [
         TextButton(

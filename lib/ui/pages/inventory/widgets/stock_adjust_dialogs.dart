@@ -1,5 +1,4 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../../helpers/license_gate.dart';
@@ -12,6 +11,7 @@ import '../../../../services/pin_service.dart';
 import '../../../design_system/app_theme_extensions.dart';
 import '../../../design_system/app_tokens.dart';
 import '../../../design_system/widgets/app_search_field.dart';
+import 'package_quantity.dart';
 
 /// The one set of stock dialogs (add / set / record variance), shared by
 /// the product details page and the Restock & Variance page. Each opener
@@ -100,42 +100,16 @@ Future<void> showStockAdjustDialog(
   }
 }
 
-/// Packages of [product] that can be counted whole (each holds units).
-List<ProductPackage> _countablePackages(Product product) => [
-      for (final pkg in product.packages)
-        if (pkg.id != productPackageSingleItemId && pkg.unitsPerPackage > 0)
-          pkg,
-    ];
-
 class _AdjustResult {
   final StockAdjustMode mode;
+  final PackageQuantity quantity;
+
+  const _AdjustResult(this.mode, this.quantity);
 
   /// Total in units (packages counted as their units).
-  final int value;
-
-  /// Whole packages typed, by package id.
-  final Map<String, int> packages;
-
-  /// Units typed outside packages.
-  final int singles;
-
-  const _AdjustResult(
-    this.mode,
-    this.value, {
-    this.packages = const {},
-    this.singles = 0,
-  });
-
-  /// "3 Carton, 5 singles (77 units)", or "5 units" without packages.
-  String describe(Product product) {
-    if (packages.isEmpty) return '$value units';
-    final parts = [
-      for (final pkg in _countablePackages(product))
-        if ((packages[pkg.id] ?? 0) > 0) '${packages[pkg.id]} ${pkg.name}',
-      if (singles > 0) '$singles single${singles == 1 ? '' : 's'}',
-    ];
-    return '${parts.join(', ')} ($value units)';
-  }
+  int get value => quantity.units;
+  Map<String, int> get packages => quantity.packages;
+  String describe(Product product) => quantity.describe(product);
 }
 
 class _StockAdjustDialog extends StatefulWidget {
@@ -151,112 +125,62 @@ class _StockAdjustDialog extends StatefulWidget {
 class _StockAdjustDialogState extends State<_StockAdjustDialog> {
   late StockAdjustMode _mode = widget.mode;
 
-  /// Single units (the only field for a product without packages).
-  late final TextEditingController _controller = TextEditingController(
-    text: widget.mode == StockAdjustMode.set ? '${widget.product.stock}' : '',
+  late final PackageQuantityController _qty = PackageQuantityController(
+    widget.product,
+    initialSingles: _startText(widget.mode),
   );
-
-  late final List<ProductPackage> _packages =
-      _countablePackages(widget.product);
-
-  /// One box per package: how many whole packages.
-  late final Map<String, TextEditingController> _packageControllers = {
-    for (final pkg in _packages) pkg.id: TextEditingController(),
-  };
   String? _error;
+
+  /// Set starts from the current stock when it is typed in units only.
+  String _startText(StockAdjustMode mode) =>
+      mode == StockAdjustMode.set && countablePackages(widget.product).isEmpty
+          ? '${widget.product.stock}'
+          : '';
+
+  @override
+  void initState() {
+    super.initState();
+    _qty.addListener(_clearError);
+  }
+
+  void _clearError() {
+    if (_error != null) setState(() => _error = null);
+  }
 
   @override
   void dispose() {
-    _controller.dispose();
-    for (final c in _packageControllers.values) {
-      c.dispose();
-    }
+    _qty.dispose();
     super.dispose();
   }
-
-  int _read(TextEditingController c) => int.tryParse(c.text.trim()) ?? 0;
-
-  Map<String, int> get _packageCounts => {
-        for (final pkg in _packages)
-          if (_read(_packageControllers[pkg.id]!) > 0)
-            pkg.id: _read(_packageControllers[pkg.id]!),
-      };
-
-  /// Units of everything typed.
-  int get _total {
-    var total = _read(_controller);
-    for (final pkg in _packages) {
-      total += _read(_packageControllers[pkg.id]!) * pkg.unitsPerPackage;
-    }
-    return total;
-  }
-
-  bool get _typedAnything =>
-      _controller.text.trim().isNotEmpty ||
-      _packageControllers.values.any((c) => c.text.trim().isNotEmpty);
 
   void _switchMode(StockAdjustMode mode) {
     setState(() {
       _mode = mode;
+      _qty.reset(_startText(mode));
       _error = null;
-      _controller.text = mode == StockAdjustMode.set && _packages.isEmpty
-          ? '${widget.product.stock}'
-          : '';
-      for (final c in _packageControllers.values) {
-        c.clear();
-      }
     });
   }
 
   void _save() {
     final isAdd = _mode == StockAdjustMode.add;
-    final total = _total;
-    final valid = _typedAnything && (isAdd ? total > 0 : total >= 0);
+    final total = _qty.total;
+    final valid = _qty.typedAnything && (isAdd ? total > 0 : total >= 0);
     if (!valid) {
       setState(() => _error = isAdd
-          ? (_packages.isEmpty
-              ? 'Enter how many units to add'
-              : 'Enter how many packages or units to add')
+          ? (_qty.hasPackages
+              ? 'Enter how many packages or units to add'
+              : 'Enter how many units to add')
           : 'Enter the stock on hand');
       return;
     }
-    Navigator.of(context).pop(_AdjustResult(
-      _mode,
-      total,
-      packages: _packageCounts,
-      singles: _read(_controller),
-    ));
-  }
-
-  Widget _numberField({
-    required Key key,
-    required TextEditingController controller,
-    required String label,
-    String? helper,
-    bool autofocus = false,
-  }) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: AppTokens.space2),
-      child: TextField(
-        key: key,
-        controller: controller,
-        autofocus: autofocus,
-        keyboardType: TextInputType.number,
-        inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-        textInputAction: TextInputAction.next,
-        onChanged: (_) => setState(() => _error = null),
-        onSubmitted: (_) => _save(),
-        decoration: InputDecoration(labelText: label, helperText: helper),
-      ),
-    );
+    Navigator.of(context).pop(_AdjustResult(_mode, _qty.value));
   }
 
   @override
   Widget build(BuildContext context) {
     final isAdd = _mode == StockAdjustMode.add;
     final extras = context.appExtras;
-    final hasPackages = _packages.isNotEmpty;
-    final total = _total;
+    final stock = widget.product.stock;
     return AlertDialog(
       title: Text('Adjust ${widget.product.name}'),
       content: SingleChildScrollView(
@@ -282,11 +206,11 @@ class _StockAdjustDialogState extends State<_StockAdjustDialog> {
             ),
             const SizedBox(height: AppTokens.space3),
             Text(
-              'Current stock: ${widget.product.stock}',
+              'Current stock: $stock',
               style: TextStyle(color: extras.muted),
             ),
             const SizedBox(height: AppTokens.space2),
-            if (hasPackages) ...[
+            if (_qty.hasPackages) ...[
               Text(
                 isAdd
                     ? 'Type the packages and loose units received.'
@@ -294,33 +218,17 @@ class _StockAdjustDialogState extends State<_StockAdjustDialog> {
                 style: TextStyle(color: extras.muted, fontSize: 13),
               ),
               const SizedBox(height: AppTokens.space2),
-              for (final (i, pkg) in _packages.indexed)
-                _numberField(
-                  key: ValueKey('stock-adjust-pkg-${pkg.id}'),
-                  controller: _packageControllers[pkg.id]!,
-                  label: '${pkg.name} (${pkg.unitsPerPackage} each)',
-                  autofocus: i == 0,
-                ),
             ],
-            _numberField(
-              key: const ValueKey('stock-adjust-value'),
-              controller: _controller,
-              label: hasPackages
-                  ? 'Single units'
-                  : isAdd
-                      ? 'Units to add'
-                      : 'New stock quantity',
-              autofocus: !hasPackages,
+            PackageQuantityFields(
+              key: ValueKey(_mode),
+              controller: _qty,
+              keyPrefix: 'stock-adjust',
+              unitsLabel: isAdd ? 'Units to add' : 'New stock quantity',
+              totalText: (total) => isAdd
+                  ? 'Adds $total units. New stock: ${stock + total}'
+                  : 'New stock: $total units',
+              onSubmitted: _save,
             ),
-            if (hasPackages)
-              Text(
-                isAdd
-                    ? 'Adds $total units. New stock: '
-                        '${widget.product.stock + total}'
-                    : 'New stock: $total units',
-                key: const ValueKey('stock-adjust-total'),
-                style: const TextStyle(fontWeight: FontWeight.w600),
-              ),
             if (_error != null) ...[
               const SizedBox(height: AppTokens.space2),
               Text(_error!, style: TextStyle(color: extras.danger)),
@@ -419,7 +327,7 @@ class _VarianceDialog extends StatefulWidget {
 
 class _VarianceDialogState extends State<_VarianceDialog> {
   Product? _product;
-  final _countController = TextEditingController();
+  PackageQuantityController? _count;
   final _noteController = TextEditingController();
   String _reason = InventoryMovement.varianceReasons.keys.first;
   String? _error;
@@ -436,12 +344,21 @@ class _VarianceDialogState extends State<_VarianceDialog> {
 
   void _setProduct(Product? product) {
     _product = product;
-    _countController.text = product == null ? '' : '${product.stock}';
+    _count?.dispose();
+    // Counted in units, it starts from the expected stock; in packages,
+    // from empty boxes.
+    _count = product == null
+        ? null
+        : PackageQuantityController(
+            product,
+            initialSingles:
+                countablePackages(product).isEmpty ? '${product.stock}' : '',
+          );
   }
 
   @override
   void dispose() {
-    _countController.dispose();
+    _count?.dispose();
     _noteController.dispose();
     super.dispose();
   }
@@ -462,7 +379,8 @@ class _VarianceDialogState extends State<_VarianceDialog> {
       setState(() => _error = 'Pick a product');
       return;
     }
-    final counted = int.tryParse(_countController.text.trim());
+    final count = _count;
+    final counted = count != null && count.typedAnything ? count.total : null;
     if (counted == null || counted < 0) {
       setState(() => _error = 'Enter a valid stock count');
       return;
@@ -510,12 +428,15 @@ class _VarianceDialogState extends State<_VarianceDialog> {
                 style: TextStyle(color: extras.muted),
               ),
             const SizedBox(height: AppTokens.space2),
-            TextField(
-              controller: _countController,
-              keyboardType: TextInputType.number,
-              inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-              decoration: const InputDecoration(labelText: 'Counted stock'),
-            ),
+            if (_count != null)
+              PackageQuantityFields(
+                key: ValueKey(product?.id),
+                controller: _count!,
+                keyPrefix: 'variance',
+                autofocus: false,
+                unitsLabel: 'Counted stock',
+                totalText: (total) => 'Counted: $total units',
+              ),
             const SizedBox(height: AppTokens.space2),
             DropdownButtonFormField<String>(
               initialValue: _reason,

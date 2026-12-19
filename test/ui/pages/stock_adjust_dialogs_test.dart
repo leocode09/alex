@@ -194,6 +194,24 @@ void main() {
     expect(notifier.calls, ['set drink 49 stock_set']);
   });
 
+  testWidgets('variance can be counted in packages', (tester) async {
+    final notifier = await _pump(
+        tester,
+        (context, ref) => showRecordVarianceDialog(context, ref,
+            products: [_drink], initialProduct: _drink));
+
+    await tester.enterText(
+        find.byKey(const ValueKey('variance-pkg-crate')), '1');
+    await tester.enterText(
+        find.byKey(const ValueKey('variance-pkg-pack')), '1');
+    await tester.enterText(find.byKey(const ValueKey('variance-value')), '2');
+    await tester.pump();
+    expect(find.text('Counted: 32 units'), findsOneWidget);
+    await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+    await tester.pumpAndSettle();
+    expect(notifier.calls, ['count drink 32 count']);
+  });
+
   testWidgets('variance picks the product from a searchable list',
       (tester) async {
     final notifier = await _pump(
