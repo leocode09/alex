@@ -27,6 +27,7 @@ import '../../../services/sale_ledger_service.dart';
 import '../../../utils/money_format.dart';
 import '../../design_system/app_theme_extensions.dart';
 import '../../design_system/app_tokens.dart';
+import '../../widgets/receipt_paper.dart';
 import '../../design_system/widgets/app_panel.dart';
 import '../../design_system/widgets/app_search_field.dart';
 import '../../widgets/printer_picker_dialog.dart';
@@ -196,7 +197,7 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             for (final line in document.header) _line(line),
-            const _DashedDivider(),
+            const ReceiptDashedRule(),
             for (final item in document.items) _itemRow(context, item),
             if (!widget.readOnly)
               Padding(
@@ -218,7 +219,7 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
                   ),
                 ),
               ),
-            const _DashedDivider(),
+            const ReceiptDashedRule(),
             for (final line in document.footer) _line(line),
           ],
         ),
@@ -226,77 +227,12 @@ class _ReceiptPreviewPageState extends ConsumerState<ReceiptPreviewPage> {
     );
   }
 
-  Widget _line(ReceiptLine line) {
-    switch (line) {
-      case ReceiptTitle(:final text):
-        return Text(
-          text,
-          textAlign: TextAlign.center,
-          style: _mono.copyWith(
-              fontSize: 16, fontWeight: FontWeight.w700, letterSpacing: 1.2),
-        );
-      case ReceiptCentered(:final text, :final bold):
-        return Padding(
-          padding: EdgeInsets.only(top: bold ? 2 : 0),
-          child: Text(
-            text,
-            textAlign: TextAlign.center,
-            style: bold
-                ? _mono.copyWith(
-                    fontWeight: FontWeight.w700, letterSpacing: 0.6)
-                : null,
-          ),
-        );
-      case ReceiptText(:final text, :final indent, :final muted):
-        return Padding(
-          padding: EdgeInsets.only(left: 12.0 * indent),
-          child: Text(
-            text,
-            style: muted
-                ? _mono.copyWith(fontSize: 11, color: AppTokens.mutedText)
-                : null,
-          ),
-        );
-      case ReceiptMeta(:final date, :final reference):
-        return Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            Text(date),
-            Text(reference, style: _mono.copyWith(fontWeight: FontWeight.w600)),
-          ],
-        );
-      case ReceiptPair(:final label, :final value, :final emphasis):
-        final style = switch (emphasis) {
-          ReceiptEmphasis.normal => _mono,
-          ReceiptEmphasis.bold => _mono.copyWith(fontWeight: FontWeight.w700),
-          ReceiptEmphasis.total => _mono.copyWith(
-              fontSize: 18, fontWeight: FontWeight.w700, letterSpacing: 0.8),
-          ReceiptEmphasis.alert => _mono.copyWith(
-              fontSize: 13,
-              fontWeight: FontWeight.w700,
-              color: AppTokens.danger),
-        };
-        return Padding(
-          padding: const EdgeInsets.symmetric(vertical: 1),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Flexible(child: Text(label, style: style)),
-              Text(value, style: style),
-            ],
-          ),
-        );
-      case ReceiptItemLine():
-        return const SizedBox.shrink();
-      case ReceiptDivider():
-        return const _DashedDivider();
-    }
-  }
+  Widget _line(ReceiptLine line) => ReceiptLineView(line: line);
 
   Widget _itemRow(BuildContext context, ReceiptItemLine line) {
     final bold = _mono.copyWith(fontWeight: FontWeight.w600);
-    final amount = Text(line.amount,
-        style: _mono.copyWith(fontWeight: FontWeight.w700));
+    final amount =
+        Text(line.amount, style: _mono.copyWith(fontWeight: FontWeight.w700));
     return InkWell(
       onTap: widget.readOnly
           ? null
@@ -1035,7 +971,8 @@ class _ProfitPanel extends StatelessWidget {
                       ),
                       Text(
                         formatMoney(item.profit!),
-                        style: TextStyle(color: tone(item.profit!), fontSize: 12),
+                        style:
+                            TextStyle(color: tone(item.profit!), fontSize: 12),
                       ),
                     ],
                   ),
@@ -1085,8 +1022,7 @@ class _AddItemDialogState extends ConsumerState<_AddItemDialog> {
         quantity * (entry.isPackage ? entry.package!.unitsPerPackage : 1);
     if (entry.product.stock < unitsNeeded) {
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-            content: Text('Only ${entry.product.stock} units available.')),
+        SnackBar(content: Text('Only ${entry.product.stock} units available.')),
       );
       return;
     }
@@ -1163,8 +1099,8 @@ class _AddItemDialogState extends ConsumerState<_AddItemDialog> {
                         ref.watch(productPopularityProvider).valueOrNull ??
                             ProductPopularity.empty;
                     final entries = buildCatalogEntries(popularity.sort(
-                        products.where(
-                            (p) => productMatchesQuery(p, _searchQuery)),
+                        products
+                            .where((p) => productMatchesQuery(p, _searchQuery)),
                         _searchQuery));
                     if (entries.isEmpty) {
                       return Center(
@@ -1272,40 +1208,6 @@ class _AddItemDialogState extends ConsumerState<_AddItemDialog> {
             ],
           ),
         ),
-      ),
-    );
-  }
-}
-
-/// Thin dashed rule between sections of the receipt preview, like the
-/// dashes a thermal printer draws.
-class _DashedDivider extends StatelessWidget {
-  const _DashedDivider();
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 6),
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          const dashWidth = 4.0;
-          const dashSpace = 3.0;
-          final count =
-              (constraints.maxWidth / (dashWidth + dashSpace)).floor();
-          return Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: List.generate(
-              count,
-              (_) => const SizedBox(
-                width: dashWidth,
-                height: 1,
-                child: DecoratedBox(
-                  decoration: BoxDecoration(color: AppTokens.mutedText),
-                ),
-              ),
-            ),
-          );
-        },
       ),
     );
   }

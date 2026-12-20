@@ -501,6 +501,10 @@ class ProductRepository {
     String reasonCode = 'count',
     String? referenceId,
     String? note,
+
+    /// Whole packages counted on the shelf, by package id (packages left
+    /// out had none): they become the sealed counts, the rest loose.
+    Map<String, int>? countedPackages,
   }) =>
       _locked(() async {
         if (countedStock < 0) {
@@ -546,17 +550,53 @@ class ProductRepository {
               'Failed to save variance log.',
             );
           }
-          return;
+        } else {
+          await applyStockChanges(
+            {productId: delta},
+            reason: reason,
+            referenceId: referenceId,
+            note: varianceNote,
+            recordMovement: true,
+          );
         }
-
-        await applyStockChanges(
-          {productId: delta},
-          reason: reason,
-          referenceId: referenceId,
-          note: varianceNote,
-          recordMovement: true,
-        );
+        if (countedPackages != null) {
+          await _setPackageCounts(productId, countedPackages);
+        }
       });
+
+  /// Puts [counted] whole packages in each package of the product and the
+  /// rest of its stock in loose units. Left alone when the packages hold
+  /// more than the stock. Stock does not change. Call inside the lock.
+  Future<void> _setPackageCounts(
+    String productId,
+    Map<String, int> counted,
+  ) async {
+    final products = await getAllProducts();
+    final index = products.indexWhere((p) => p.id == productId);
+    if (index < 0) return;
+    final product = products[index];
+    var inPackages = 0;
+    final packages = [
+      for (final pkg in product.packages)
+        if (pkg.id == productPackageSingleItemId || pkg.unitsPerPackage <= 0)
+          pkg
+        else
+          () {
+            final count = counted[pkg.id] ?? 0;
+            inPackages += (count < 0 ? 0 : count) * pkg.unitsPerPackage;
+            return pkg.copyWith(packageCount: count < 0 ? 0 : count);
+          }(),
+    ];
+    if (inPackages > product.stock) return;
+    products[index] = product.copyWith(
+      packages: packages,
+      looseStock: product.stock - inPackages,
+      updatedAt: DateTime.now(),
+    );
+    if (!await _saveProducts(products)) {
+      throw const StockOperationException('Failed to save package counts.');
+    }
+  }
 
   String _normalizeVarianceReason(String reasonCode) {
     var normalized = reasonCode.trim().toLowerCase();

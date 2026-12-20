@@ -5,6 +5,12 @@ import 'package:alex/services/stock_sheet.dart';
 import 'package:alex/ui/design_system/widgets/app_search_field.dart';
 import 'package:alex/ui/pages/inventory/stock_sheet_page.dart';
 import 'package:alex/ui/themes/app_theme.dart';
+import 'package:alex/models/sale.dart';
+import 'package:alex/providers/printer_provider.dart';
+import 'package:alex/providers/sale_provider.dart';
+import 'package:alex/services/printer_service.dart';
+import 'package:alex/services/stock_sheet_sales.dart';
+import 'package:alex/utils/money_format.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -63,11 +69,12 @@ void main() {
       expect(find.text('Today'), findsOneWidget);
       expect(find.text('Soap'), findsOneWidget);
       expect(find.text('+4'), findsOneWidget);
-      expect(find.text('Tap a product to record a delivery'), findsOneWidget);
+      expect(find.text('Tap a product to count, sell or add stock'),
+          findsOneWidget);
 
       await tester.tap(find.text('Soap'));
       await tester.pump();
-      expect(find.text('Delivery for Soap'), findsOneWidget);
+      expect(find.byKey(const ValueKey('stock-sheet-sell')), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
   }
@@ -224,63 +231,187 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('a product with packages counts and receives in packages',
+  StockSheet packedSheet() => StockSheet.build(
+        products: [
+          Product(
+            id: 'p1',
+            name: 'Drink',
+            price: 1,
+            costPrice: 0.5,
+            stock: 30,
+            looseStock: 6,
+            packages: [
+              ProductPackage(
+                  id: 'crate',
+                  name: 'Crate',
+                  unitsPerPackage: 24,
+                  packageCount: 1),
+            ],
+            createdAt: DateTime(2020),
+          ),
+        ],
+        movements: const [],
+        now: now,
+      );
+
+  Future<void> pumpPacked(WidgetTester tester) async {
+    await tester.binding.setSurfaceSize(const Size(420, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    MoneyFormat.current = MoneyFormat.defaults;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          stockSheetProvider.overrideWith((ref) async => packedSheet()),
+        ],
+        child: MaterialApp(
+            theme: AppTheme.lightTheme, home: const StockSheetPage()),
+      ),
+    );
+    await tester.pump();
+  }
+
+  String textOf(WidgetTester tester, String key) {
+    final texts = find.descendant(
+        of: find.byKey(ValueKey(key)), matching: find.byType(Text));
+    return tester.widgetList<Text>(texts).map((t) => t.data ?? '').join(' ');
+  }
+
+  testWidgets('packages are rows of their own under the product',
+      (tester) async {
+    await pumpPacked(tester);
+    expect(find.text('Drink'), findsOneWidget);
+    expect(find.text('Crate (24)'), findsOneWidget);
+    expect(find.text('Single'), findsOneWidget);
+    expect(textOf(tester, 'today|p1|crate'), '1');
+    expect(textOf(tester, 'today|p1|__single__'), '6');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a count shows what was sold, its amount and profit',
+      (tester) async {
+    await pumpPacked(tester);
+    await tester.tap(find.byKey(const ValueKey('today|p1')));
+    await tester.pumpAndSettle();
+
+    // The boxes start from what should be on the shelf.
+    final crate = find.byKey(const ValueKey('stock-entry-pkg-crate'));
+    expect(tester.widget<TextField>(crate).controller!.text, '1');
+    expect(find.text('Matches stock'), findsOneWidget);
+
+    await tester.enterText(crate, '0');
+    await tester.pump();
+    expect(textOf(tester, 'stock-entry-sold-units'), contains('24'));
+    expect(textOf(tester, 'stock-entry-amount'), contains(r'$24.00'));
+    expect(textOf(tester, 'stock-entry-profit'), contains(r'$12.00'));
+
+    // Lost instead of sold: no money.
+    await tester.tap(find.byKey(const ValueKey('stock-entry-as-lost')));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('stock-entry-amount')), findsNothing);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('sold shows what is left; delivery the new stock',
+      (tester) async {
+    await pumpPacked(tester);
+    await tester.tap(find.text('Drink'));
+    await tester.pump();
+
+    await tester.tap(find.byKey(const ValueKey('stock-sheet-sell')));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+        find.byKey(const ValueKey('stock-entry-value')), '4');
+    await tester.pump();
+    expect(textOf(tester, 'stock-entry-left'), contains('26'));
+    expect(textOf(tester, 'stock-entry-amount'), contains(r'$4.00'));
+
+    // More than in stock cannot be saved.
+    await tester.enterText(
+        find.byKey(const ValueKey('stock-entry-value')), '31');
+    await tester.pump();
+    expect(
+        tester
+            .widget<FilledButton>(
+                find.byKey(const ValueKey('stock-entry-save')))
+            .onPressed,
+        isNull);
+
+    await tester.tap(find.byKey(const ValueKey('stock-entry-delivery')));
+    await tester.pump();
+    await tester.enterText(
+        find.byKey(const ValueKey('stock-entry-pkg-crate')), '2');
+    await tester.enterText(
+        find.byKey(const ValueKey('stock-entry-value')), '3');
+    await tester.pump();
+    expect(find.text('Delivered: 51 units'), findsOneWidget);
+    expect(textOf(tester, 'stock-entry-new-stock'), contains('81'));
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets("the day's receipt lists what was sold, to share or print",
       (tester) async {
     await tester.binding.setSurfaceSize(const Size(420, 900));
     addTearDown(() => tester.binding.setSurfaceSize(null));
-    final packed = StockSheet.build(
-      products: [
-        Product(
-          id: 'p1',
-          name: 'Drink',
-          price: 1,
-          stock: 30,
-          looseStock: 6,
-          packages: [
-            ProductPackage(
-                id: 'crate',
-                name: 'Crate',
-                unitsPerPackage: 24,
-                packageCount: 1),
-          ],
-          createdAt: DateTime(2020),
-        ),
-      ],
-      movements: const [],
-      now: now,
-    );
+    MoneyFormat.current = MoneyFormat.defaults;
+    final drink = packedSheet().rows.single.product;
+    Sale sale(String id, List<SaleItem> items) => Sale(
+          id: id,
+          items: items,
+          total: items.fold(0.0, (s, i) => s + i.subtotal),
+          paymentMethod: kPaymentCash,
+          employeeId: 'till',
+          createdAt: now,
+        );
+    final printed = <String>[];
+    final printer = PrinterService();
+    printer.debugDocumentPrintOverride =
+        (document) async => printed.add(document.toPlainText());
+    addTearDown(() => printer.debugDocumentPrintOverride = null);
+
     await tester.pumpWidget(
       ProviderScope(
-        overrides: [stockSheetProvider.overrideWith((ref) async => packed)],
+        overrides: [
+          stockSheetProvider.overrideWith((ref) async => packedSheet()),
+          salesProvider.overrideWith((ref) async => [
+                sale('a', [
+                  StockSheetSales.line(drink, sheetSinglePackage, 3),
+                ]),
+                sale('b', [
+                  StockSheetSales.line(drink, drink.packages.single, 1),
+                  StockSheetSales.line(drink, sheetSinglePackage, 2),
+                ]),
+              ]),
+          printerServiceProvider.overrideWithValue(printer),
+        ],
         child: MaterialApp(
             theme: AppTheme.lightTheme, home: const StockSheetPage()),
       ),
     );
     await tester.pump();
 
-    await tester.tap(find.text('Drink'));
-    await tester.pump();
-    expect(find.byKey(const ValueKey('stock-sheet-count')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('stock-sheet-day-receipt')));
+    await tester.pumpAndSettle();
+    expect(find.text('2. Drink (Single)'), findsOneWidget);
+    expect(find.text(r'5 x $1.00'), findsOneWidget);
+    expect(find.text('1. Drink (Crate)'), findsOneWidget);
+    expect(textOf(tester, 'day-receipt-total'), contains(r'$29.00'));
+    expect(textOf(tester, 'day-receipt-profit'), contains(r'$14.50'));
 
-    await tester.tap(find.byKey(const ValueKey('stock-sheet-add-delivery')));
+    await tester.tap(find.byKey(const ValueKey('day-receipt-print')));
     await tester.pumpAndSettle();
-    await tester.enterText(
-        find.byKey(const ValueKey('package-qty-pkg-crate')), '2');
-    await tester.enterText(
-        find.byKey(const ValueKey('package-qty-value')), '3');
-    await tester.pump();
-    expect(find.text('Adds 51 units. New stock: 81'), findsOneWidget);
-    await tester.tap(find.text('Cancel'));
-    await tester.pumpAndSettle();
+    expect(printed.single, contains('DAY SALES'));
+    expect(printed.single, contains(r'$29.00'));
 
-    await tester.tap(find.byKey(const ValueKey('stock-sheet-count')));
+    // The day before had no sales.
+    await tester.tap(find.byTooltip('Day before'));
     await tester.pumpAndSettle();
-    expect(find.text('Count Drink'), findsOneWidget);
-    await tester.tap(find.text('Cancel'));
-    await tester.pumpAndSettle();
+    expect(find.text('Nothing sold'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
-
   testWidgets('a long sheet builds only the visible rows, scrolled together',
       (tester) async {
     await tester.binding.setSurfaceSize(const Size(420, 900));
@@ -313,7 +444,10 @@ void main() {
     expect(find.text('Item 000'), findsOneWidget);
     expect(find.text('Item 299'), findsNothing);
     // Far fewer today cells than products are built.
-    expect(find.byType(TextField).evaluate().length, lessThan(40));
+    final todayCells = find.byWidgetPredicate((w) =>
+        w.key is ValueKey<String> &&
+        (w.key as ValueKey<String>).value.startsWith('today|'));
+    expect(todayCells.evaluate().length, lessThan(40));
 
     final lists = find
         .byType(Scrollable)

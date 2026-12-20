@@ -2,21 +2,34 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
+import 'package:uuid/uuid.dart';
 
 import '../../../helpers/license_gate.dart';
 import '../../../models/license_policy.dart';
 import '../../../helpers/pin_protection.dart';
 import '../../../models/product.dart';
+import '../../../models/sale.dart';
+import '../../../providers/inventory_movement_provider.dart';
 import '../../../providers/product_provider.dart';
+import '../../../providers/sale_provider.dart';
 import '../../../providers/stock_sheet_provider.dart';
+import '../../../services/identity_label.dart';
 import '../../../services/pin_service.dart';
+import '../../../services/sale_ledger_service.dart';
 import '../../../services/stock_sheet.dart';
+import '../../../services/stock_sheet_sales.dart';
+import '../../../utils/money_format.dart';
 import '../../design_system/app_theme_extensions.dart';
 import '../../design_system/app_tokens.dart';
 import '../../design_system/widgets/app_search_field.dart';
+import 'day_receipt_page.dart';
 import 'widgets/package_quantity.dart';
+import 'widgets/stock_entry_dialog.dart';
 
 const double _rowHeight = 52;
+
+/// A package (or the loose units) under its product.
+const double _subRowHeight = 34;
 const double _headingHeight = 52;
 const double _cellWidth = 72;
 
@@ -31,10 +44,32 @@ String _cellNumber(int value) =>
 /// Below this body height the header collapses to just the search field.
 const double _compactBelowHeight = 480;
 
-/// Daily stock sheet (ported from Leonidas): one row per product, one column
-/// per day. Past days are read from the movement log; today's column can be
-/// typed into to record a physical count, and the bar at the bottom records
-/// deliveries for the selected product.
+/// One line of the table: a product, or one of its packages ("Crate
+/// (24)") or its loose units under it.
+class _SheetLine {
+  const _SheetLine(this.row, this.stripe, [this.package]);
+
+  final StockSheetRow row;
+
+  /// The product's position, so its packages share its stripe.
+  final int stripe;
+
+  /// Null for the product itself; [sheetSinglePackage] for loose units.
+  final ProductPackage? package;
+
+  bool get isProduct => package == null;
+  double get height => isProduct ? _rowHeight : _subRowHeight;
+
+  /// What is on the shelf now: whole packages, or loose units.
+  int get now => package!.id == productPackageSingleItemId
+      ? row.product.looseStock
+      : package!.packageCount;
+}
+
+/// Daily stock sheet (ported from Leonidas): one row per product, its
+/// packages under it, one column per day. Past days are read from the
+/// movement log. Tapping today records a count (the gap is sold), a sale
+/// or a delivery; tapping a day opens that day's receipt.
 class StockSheetPage extends ConsumerStatefulWidget {
   const StockSheetPage({super.key});
 
@@ -45,8 +80,12 @@ class StockSheetPage extends ConsumerStatefulWidget {
 class _StockSheetPageState extends ConsumerState<StockSheetPage> {
   String? _selectedProductId;
 
-  /// Set once the PIN has been entered (or isn't needed) on this visit.
+  /// Set once the stock PIN has been entered (or isn't needed) on this
+  /// visit.
   bool _unlocked = false;
+
+  /// Set once the sales PIN has been entered (or isn't needed).
+  bool _salesUnlocked = false;
 
   final TextEditingController _searchController = TextEditingController();
   String _query = '';
@@ -63,28 +102,38 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
   List<StockSheetRow>? _filterInput;
   String? _filterQuery;
   bool? _filterLowOnly;
-  List<StockSheetRow> _filtered = const [];
+  List<_SheetLine> _lines = const [];
 
-  /// Rows whose product matches the search ([productMatchesQuery]: name,
-  /// barcode, SKU or category) and, with [_lowOnly], needs reordering.
-  List<StockSheetRow> _filter(List<StockSheetRow> rows) {
+  /// Lines of the rows whose product matches the search
+  /// ([productMatchesQuery]: name, barcode, SKU or category) and, with
+  /// [_lowOnly], needs reordering; each product's packages under it.
+  List<_SheetLine> _filter(List<StockSheetRow> rows) {
     if (identical(rows, _filterInput) &&
         _query == _filterQuery &&
         _lowOnly == _filterLowOnly) {
-      return _filtered;
+      return _lines;
     }
     _filterInput = rows;
     _filterQuery = _query;
     _filterLowOnly = _lowOnly;
-    return _filtered = _query.isEmpty && !_lowOnly
-        ? rows
-        : [
-            for (final row in rows)
-              if ((_query.isEmpty ||
-                      productMatchesQuery(row.product, _query)) &&
-                  (!_lowOnly || StockLevels.needsReorder(row.product.stock)))
-                row,
-          ];
+    final lines = <_SheetLine>[];
+    var index = 0;
+    for (final row in rows) {
+      if (_query.isNotEmpty && !productMatchesQuery(row.product, _query)) {
+        continue;
+      }
+      if (_lowOnly && !StockLevels.needsReorder(row.product.stock)) continue;
+      lines.add(_SheetLine(row, index));
+      final packages = sheetPackages(row.product);
+      if (packages.isNotEmpty) {
+        for (final pkg in packages) {
+          lines.add(_SheetLine(row, index, pkg));
+        }
+        lines.add(_SheetLine(row, index, sheetSinglePackage));
+      }
+      index++;
+    }
+    return _lines = lines;
   }
 
   // Memoised per sheet.
@@ -99,12 +148,6 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
         if (StockLevels.needsReorder(row.product.stock)) row.product,
     ];
   }
-
-  /// One per product in today's column, so Enter can move down a row.
-  final Map<String, FocusNode> _focusNodes = {};
-
-  FocusNode _focusFor(String productId) =>
-      _focusNodes.putIfAbsent(productId, FocusNode.new);
 
   /// The frozen name column and the day rows scroll together vertically:
   /// each list builds only the rows on screen.
@@ -127,34 +170,11 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
     _syncingScroll = false;
   }
 
-  /// Moves focus to today's cell of row [index], scrolling it into view
-  /// first when it is not built yet (rows are built lazily).
-  void _focusRow(List<StockSheetRow> rows, int index) {
-    final node = _focusFor(rows[index].product.id);
-    if (node.context != null) {
-      node.requestFocus();
-      return;
-    }
-    if (_daysScroll.hasClients) {
-      final position = _daysScroll.position;
-      final top = index * _rowHeight;
-      final target = (top - position.viewportDimension + _rowHeight * 2)
-          .clamp(0.0, position.maxScrollExtent);
-      _daysScroll.jumpTo(target);
-    }
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) node.requestFocus();
-    });
-  }
-
   @override
   void dispose() {
     _searchController.dispose();
     _namesScroll.dispose();
     _daysScroll.dispose();
-    for (final node in _focusNodes.values) {
-      node.dispose();
-    }
     super.dispose();
   }
 
@@ -174,12 +194,18 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
     return allowed;
   }
 
-  /// Called when a today cell gains focus while still locked.
-  Future<void> _unlockFor(String productId) async {
-    _focusFor(productId).unfocus();
-    if (await _ensureUnlocked() && mounted) {
-      _focusFor(productId).requestFocus();
-    }
+  Future<bool> _ensureCanSell() async {
+    if (_salesUnlocked) return true;
+    if (!await LicenseGate.ensure(context, FeatureKey.sales)) return false;
+    if (!mounted) return false;
+    final allowed = await PinProtection.requirePinIfNeeded(
+      context,
+      isRequired: () => PinService().isPinRequired(PinKeys.createSale),
+      title: 'Stock Sheet',
+      subtitle: 'Enter PIN to record sales',
+    );
+    if (allowed) _salesUnlocked = true;
+    return allowed;
   }
 
   void _showMessage(String message) {
@@ -189,29 +215,115 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
       ..showSnackBar(SnackBar(content: Text(message)));
   }
 
-  Future<bool> _saveCount(Product product, int count) async {
-    // Read before any await: a cell that leaves the tree mid-edit (lazy
-    // rows, or the page closing) still saves its count.
+  String _reference() => 'stock_sheet_${DateTime.now().millisecondsSinceEpoch}';
+
+  void _openDayReceipt(DateTime day) {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(builder: (_) => DayReceiptPage(day: day)),
+    );
+  }
+
+  /// Opens the count / sold / delivery dialog for [product] and records
+  /// what was typed.
+  Future<void> _openEntry(Product product, StockEntryMode mode) async {
+    setState(() => _selectedProductId = product.id);
+    final ready = mode == StockEntryMode.sold
+        ? await _ensureCanSell()
+        : await _ensureUnlocked();
+    if (!ready || !mounted) return;
+    final entry =
+        await showStockEntryDialog(context, product: product, mode: mode);
+    if (entry == null || !mounted) return;
+    await _record(product, entry);
+  }
+
+  Future<void> _record(Product product, StockEntry entry) async {
+    final q = entry.quantity;
+    switch (entry.mode) {
+      case StockEntryMode.delivery:
+        if (!await _ensureUnlocked()) return;
+        await _addDelivery(product, q);
+      case StockEntryMode.sold:
+        final outcome = StockSheetSales.sold(product,
+            packages: q.packages, singles: q.singles);
+        if (await _sell(product, outcome.lines)) {
+          _showMessage('Sold ${outcome.soldUnits} ${product.name} · '
+              '${formatMoney(outcome.amount)}');
+        }
+      case StockEntryMode.count:
+        await _saveCount(product, entry);
+    }
+  }
+
+  /// Records a count: the gap to the expected stock as a sale (or as
+  /// lost), then the count itself, packages included.
+  Future<void> _saveCount(Product product, StockEntry entry) async {
+    final q = entry.quantity;
     final notifier = ref.read(productNotifierProvider.notifier);
-    if (!_unlocked && !await _ensureUnlocked()) return false;
-    final previous = product.stock;
+    if (!await _ensureUnlocked()) return;
+    final outcome = StockSheetSales.count(product,
+        packages: q.packages, singles: q.singles);
+    final selling = entry.asSale && outcome.sold;
+    if (selling && !await _sell(product, outcome.lines)) return;
+    final packages = sheetPackages(product);
     final saved = await notifier.recordProductVariance(
       product.id,
-      countedStock: count,
+      countedStock: q.units,
       reasonCode: stockSheetCountReason,
-      referenceId: 'stock_sheet_${DateTime.now().millisecondsSinceEpoch}',
-      note: 'Daily stock sheet',
+      referenceId: _reference(),
+      note: outcome.sold && !selling
+          ? 'Daily stock sheet: lost'
+          : 'Daily stock sheet',
+      countedPackages: packages.isEmpty
+          ? null
+          : {for (final pkg in packages) pkg.id: q.packages[pkg.id] ?? 0},
     );
     if (!saved) {
       _showMessage('Could not save the count for ${product.name}.');
-    } else if (count != previous) {
-      final delta = count - previous;
-      _showMessage(
-        '${product.name}: counted $count '
-        '(${delta > 0 ? '+' : ''}$delta from expected $previous).',
-      );
+    } else if (selling) {
+      _showMessage('Sold ${outcome.soldUnits} ${product.name} · '
+          '${formatMoney(outcome.amount)}');
+    } else if (outcome.sold) {
+      _showMessage('${product.name}: ${outcome.soldUnits} lost.');
+    } else if (outcome.extra > 0) {
+      _showMessage('${product.name}: found ${outcome.extra} more.');
+    } else {
+      _showMessage('${product.name}: counted ${q.units}.');
     }
-    return saved;
+  }
+
+  /// Records [lines] of [product] as one cash sale, paid in full.
+  Future<bool> _sell(Product product, List<SaleItem> lines) async {
+    if (lines.isEmpty) return true;
+    if (!await _ensureCanSell()) return false;
+    final ledger = SaleLedgerService(
+      productRepository: ref.read(productRepositoryProvider),
+      saleRepository: ref.read(saleRepositoryProvider),
+    );
+    try {
+      await IdentityLabel.initialize();
+      final total = lines.fold(0.0, (sum, l) => sum + l.subtotal);
+      await ledger.commitSale(Sale(
+        id: const Uuid().v4(),
+        items: lines,
+        total: total,
+        paymentMethod: kPaymentCash,
+        employeeId: IdentityLabel.current,
+        amountPaid: total,
+        createdAt: DateTime.now(),
+      ));
+    } catch (e) {
+      _showMessage(e is SaleLedgerException
+          ? e.message
+          : 'Could not record the sale for ${product.name}.');
+      return false;
+    }
+    if (mounted) {
+      ref.invalidate(productsProvider);
+      ref.invalidate(salesProvider);
+      ref.invalidate(inventoryMovementsProvider);
+    }
+    return true;
   }
 
   Future<bool> _addDelivery(Product product, PackageQuantity quantity) async {
@@ -224,7 +336,7 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
       {product.id: quantity.units},
       syncReason: 'product_delivery_recorded',
       movementReason: stockSheetDeliveryReason,
-      referenceId: 'stock_sheet_${DateTime.now().millisecondsSinceEpoch}',
+      referenceId: _reference(),
       note: 'Delivery from daily stock sheet',
       sealedPackages: quantity.packages.isEmpty
           ? const {}
@@ -234,41 +346,6 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
         ? 'Added $what to ${product.name}.'
         : 'Could not record the delivery for ${product.name}.');
     return saved;
-  }
-
-  /// A delivery of [product] typed in its packages and single units.
-  Future<void> _addDeliveryInPackages(Product product) async {
-    if (!await _ensureUnlocked() || !mounted) return;
-    final quantity = await showPackageQuantityDialog(
-      context,
-      product: product,
-      title: 'Delivery for ${product.name}',
-      message: 'Type the packages and loose units received.',
-      unitsLabel: 'Units delivered',
-      totalText: (total) =>
-          'Adds $total units. New stock: ${product.stock + total}',
-      confirmLabel: 'Add',
-    );
-    if (quantity == null || !mounted) return;
-    await _addDelivery(product, quantity);
-  }
-
-  /// Today's count of [product] typed in its packages and single units.
-  Future<void> _countInPackages(Product product) async {
-    if (!await _ensureUnlocked() || !mounted) return;
-    final quantity = await showPackageQuantityDialog(
-      context,
-      product: product,
-      title: 'Count ${product.name}',
-      message: 'Expected stock: ${product.stock}. Type the packages and loose '
-          'units you counted.',
-      unitsLabel: 'Counted stock',
-      totalText: (total) => 'Counted: $total units',
-      confirmLabel: 'Save',
-      allowZero: true,
-    );
-    if (quantity == null || !mounted) return;
-    await _saveCount(product, quantity.units);
   }
 
   /// Corrects today's delivered quantity for [product] (currently
@@ -308,7 +385,7 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
       {product.id: delta},
       syncReason: 'product_delivery_edited',
       movementReason: stockSheetDeliveryReason,
-      referenceId: 'stock_sheet_${DateTime.now().millisecondsSinceEpoch}',
+      referenceId: _reference(),
       note: 'Delivery corrected from $current to $total',
     );
     _showMessage(saved
@@ -328,6 +405,12 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
         centerTitle: false,
         actions: [
           IconButton(
+            key: const ValueKey('stock-sheet-day-receipt'),
+            tooltip: "Today's receipt",
+            icon: const Icon(Icons.receipt_long_outlined),
+            onPressed: () => _openDayReceipt(DateTime.now()),
+          ),
+          IconButton(
             tooltip: 'How it works',
             icon: const Icon(Icons.help_outline),
             onPressed: () => showDialog<void>(
@@ -346,11 +429,11 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
               PopupMenuItem(value: 30, child: Text('Last 30 days')),
             ],
             child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: AppTokens.space3),
+              padding: const EdgeInsets.symmetric(horizontal: AppTokens.space2),
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Text('$dayCount days'),
+                  Text('${dayCount}d'),
                   const Icon(Icons.arrow_drop_down),
                 ],
               ),
@@ -381,26 +464,25 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
       );
     }
 
-    final rows = _filter(sheet.rows);
+    final lines = _filter(sheet.rows);
     final low = _lowStock(sheet);
     final extras = context.appExtras;
-    // With the keyboard open (typing a count or a delivery) or on a short
-    // screen, the stats, low-stock notice and hint give their room to the
-    // table so the row being edited stays visible.
+    // With the keyboard open (searching) or on a short screen, the figures
+    // line gives its room to the table.
     final keyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
 
     return LayoutBuilder(
       builder: (context, constraints) {
         final compact =
             keyboardOpen || constraints.maxHeight < _compactBelowHeight;
-        return _buildColumn(sheet, rows, low, selected, extras, compact);
+        return _buildColumn(sheet, lines, low, selected, extras, compact);
       },
     );
   }
 
   Widget _buildColumn(
     StockSheet sheet,
-    List<StockSheetRow> rows,
+    List<_SheetLine> lines,
     List<Product> low,
     StockSheetRow? selected,
     AppThemeExtras extras,
@@ -470,7 +552,7 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
         ),
         Expanded(
           key: const ValueKey('stock-sheet-table'),
-          child: rows.isEmpty
+          child: lines.isEmpty
               ? Padding(
                   padding: const EdgeInsets.all(AppTokens.space3),
                   child: Text(
@@ -479,18 +561,13 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
                     style: TextStyle(color: extras.muted),
                   ),
                 )
-              : _buildTable(sheet, rows),
+              : _buildTable(sheet, lines),
         ),
-        _DeliveryBar(
+        _ActionBar(
           key: const ValueKey('stock-sheet-delivery'),
           product: selected?.product,
           deliveredToday: selected?.cells.last.delivered ?? 0,
-          onAdd: (quantity) => _addDelivery(
-            selected!.product,
-            PackageQuantity(units: quantity, singles: quantity),
-          ),
-          onAddPackages: () => _addDeliveryInPackages(selected!.product),
-          onCount: () => _countInPackages(selected!.product),
+          onEntry: (mode) => _openEntry(selected!.product, mode),
           onEdit: (current) => _editDelivery(selected!.product, current),
           onClose: () => setState(() => _selectedProductId = null),
         ),
@@ -499,16 +576,19 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
   }
 
   /// Frozen product names on the left, days scrolling sideways on the
-  /// right; both columns are lazy lists with a fixed row height, scrolled
+  /// right; both columns are lazy lists with the same row heights, scrolled
   /// together (see [_syncScroll]), so only the visible rows are built.
-  Widget _buildTable(StockSheet sheet, List<StockSheetRow> rows) {
+  Widget _buildTable(StockSheet sheet, List<_SheetLine> lines) {
     final extras = context.appExtras;
     final nameWidth = MediaQuery.sizeOf(context).width >= 600 ? 240.0 : 130.0;
     final daysWidth = sheet.days.length * _cellWidth;
 
-    Color? stripe(int index) => index.isEven ? extras.panelAlt : null;
+    Color? stripe(_SheetLine line) =>
+        line.stripe.isEven ? extras.panelAlt : null;
     void select(String productId) =>
         setState(() => _selectedProductId = productId);
+    double? extent(int index, Object? _) =>
+        index < lines.length ? lines[index].height : null;
 
     return DecoratedBox(
       decoration: BoxDecoration(
@@ -544,13 +624,22 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
                 Expanded(
                   child: ListView.builder(
                     controller: _namesScroll,
-                    itemExtent: _rowHeight,
-                    itemCount: rows.length,
+                    itemExtentBuilder: extent,
+                    itemCount: lines.length,
                     itemBuilder: (context, i) {
-                      final product = rows[i].product;
+                      final line = lines[i];
+                      final product = line.row.product;
+                      final pkg = line.package;
+                      if (pkg != null) {
+                        return _PackageNameCell(
+                          package: pkg,
+                          background: stripe(line),
+                          onTap: () => select(product.id),
+                        );
+                      }
                       return _ProductNameCell(
                         product: product,
-                        background: stripe(i),
+                        background: stripe(line),
                         selected: product.id == _selectedProductId,
                         onTap: () => select(product.id),
                       );
@@ -579,32 +668,21 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
                         child: Row(
                           children: [
                             for (final day in sheet.days)
-                              _DayHeading(day: day, today: sheet.today),
+                              _DayHeading(
+                                day: day,
+                                today: sheet.today,
+                                onTap: () => _openDayReceipt(day),
+                              ),
                           ],
                         ),
                       ),
                       Expanded(
                         child: ListView.builder(
                           controller: _daysScroll,
-                          itemExtent: _rowHeight,
-                          itemCount: rows.length,
-                          itemBuilder: (context, i) {
-                            final row = rows[i];
-                            return Container(
-                              color: stripe(i),
-                              child: Row(
-                                children: [
-                                  for (var d = 0; d < sheet.days.length; d++)
-                                    d == sheet.days.length - 1
-                                        ? _buildTodayCell(rows, i)
-                                        : _PastCell(
-                                            cell: row.cells[d],
-                                            onTap: () => select(row.product.id),
-                                          ),
-                                ],
-                              ),
-                            );
-                          },
+                          itemExtentBuilder: extent,
+                          itemCount: lines.length,
+                          itemBuilder: (context, i) =>
+                              _buildDays(sheet, lines[i]),
                         ),
                       ),
                     ],
@@ -618,27 +696,39 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
     );
   }
 
-  Widget _buildTodayCell(List<StockSheetRow> rows, int index) {
-    final row = rows[index];
-    final product = row.product;
-    final focusNode = _focusFor(product.id);
-    final hasNext = index + 1 < rows.length;
+  Widget _buildDays(StockSheet sheet, _SheetLine line) {
+    final extras = context.appExtras;
+    final product = line.row.product;
+    final selected = product.id == _selectedProductId;
+    void count() => _openEntry(product, StockEntryMode.count);
+    void select() => setState(() => _selectedProductId = product.id);
+    final last = sheet.days.length - 1;
 
-    return _TodayCell(
-      key: ValueKey('today|${product.id}'),
-      cell: row.cells.last,
-      focusNode: focusNode,
-      selected: product.id == _selectedProductId,
-      hasNext: hasNext,
-      label: '${product.name}, today',
-      onFocused: () {
-        setState(() => _selectedProductId = product.id);
-        if (!_unlocked) _unlockFor(product.id);
-      },
-      onCountChanged: (count) => _saveCount(product, count),
-      // Counting goes down the column, so Enter moves to the next product.
-      onSubmitted: () =>
-          hasNext ? _focusRow(rows, index + 1) : focusNode.unfocus(),
+    return Container(
+      color: line.stripe.isEven ? extras.panelAlt : null,
+      child: Row(
+        children: [
+          for (var d = 0; d < sheet.days.length; d++)
+            if (!line.isProduct)
+              d == last
+                  ? _PackageTodayCell(
+                      key: ValueKey('today|${product.id}|${line.package!.id}'),
+                      value: line.now,
+                      onTap: count,
+                    )
+                  : _BlankCell(onTap: select)
+            else if (d == last)
+              _TodayCell(
+                key: ValueKey('today|${product.id}'),
+                cell: line.row.cells.last,
+                selected: selected,
+                label: '${product.name}, today',
+                onTap: count,
+              )
+            else
+              _PastCell(cell: line.row.cells[d], onTap: select),
+        ],
+      ),
     );
   }
 }
@@ -669,8 +759,7 @@ class _InlineStat extends StatelessWidget {
   }
 }
 
-/// What the columns and small figures mean (they used to be explained in
-/// a line above the table).
+/// What the columns, small figures and taps mean.
 class _HowItWorksDialog extends StatelessWidget {
   const _HowItWorksDialog();
 
@@ -695,8 +784,10 @@ class _HowItWorksDialog extends StatelessWidget {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            line(Icon(Icons.edit_outlined, color: extras.muted),
-                'Type into the Today column to record what you counted.'),
+            line(Icon(Icons.touch_app_outlined, color: extras.muted),
+                'Tap Today to count, sell or add stock.'),
+            line(Icon(Icons.fact_check_outlined, color: extras.muted),
+                'Count what is on the shelf: the difference is sold.'),
             line(Icon(Icons.history, color: extras.muted),
                 'Earlier days show the stock left at the end of each day.'),
             line(Text('+12', style: small.copyWith(color: extras.success)),
@@ -705,8 +796,8 @@ class _HowItWorksDialog extends StatelessWidget {
                 'Sold that day.'),
             line(Icon(Icons.check, size: 16, color: extras.success),
                 'Counted that day.'),
-            line(Icon(Icons.local_shipping_outlined, color: extras.muted),
-                'Tap a product to record a delivery for it.'),
+            line(Icon(Icons.receipt_long_outlined, color: extras.muted),
+                "Tap a day's date for its receipt."),
           ],
         ),
       ),
@@ -716,6 +807,46 @@ class _HowItWorksDialog extends StatelessWidget {
           child: const Text('OK'),
         ),
       ],
+    );
+  }
+}
+
+/// A package ("Crate (24)") or the loose units ("Single") under its
+/// product.
+class _PackageNameCell extends StatelessWidget {
+  const _PackageNameCell({
+    required this.package,
+    required this.background,
+    required this.onTap,
+  });
+
+  final ProductPackage package;
+  final Color? background;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final single = package.id == productPackageSingleItemId;
+    return Material(
+      color: background ?? Colors.transparent,
+      child: InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.only(
+              left: AppTokens.space3 + 12, right: AppTokens.space2),
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: Text(
+              single
+                  ? package.name
+                  : '${package.name} (${package.unitsPerPackage})',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 12, color: context.appExtras.muted),
+            ),
+          ),
+        ),
+      ),
     );
   }
 }
@@ -792,10 +923,17 @@ class _ProductNameCell extends StatelessWidget {
 }
 
 class _DayHeading extends StatelessWidget {
-  const _DayHeading({required this.day, required this.today});
+  const _DayHeading({
+    required this.day,
+    required this.today,
+    required this.onTap,
+  });
 
   final DateTime day;
   final DateTime today;
+
+  /// Opens the day's receipt.
+  final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
@@ -804,22 +942,26 @@ class _DayHeading extends StatelessWidget {
     final primary = Theme.of(context).colorScheme.primary;
     return SizedBox(
       width: _cellWidth,
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Text(
-            isToday ? 'Today' : DateFormat('EEE').format(day),
-            style: TextStyle(
-              color: isToday ? primary : extras.muted,
-              fontWeight: FontWeight.w600,
-              fontSize: 13,
+      child: InkWell(
+        key: ValueKey('stock-sheet-day-${day.month}-${day.day}'),
+        onTap: onTap,
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Text(
+              isToday ? 'Today' : DateFormat('EEE').format(day),
+              style: TextStyle(
+                color: isToday ? primary : extras.muted,
+                fontWeight: FontWeight.w600,
+                fontSize: 13,
+              ),
             ),
-          ),
-          Text(
-            DateFormat('MMM d').format(day),
-            style: TextStyle(color: isToday ? primary : null, fontSize: 12),
-          ),
-        ],
+            Text(
+              DateFormat('MMM d').format(day),
+              style: TextStyle(color: isToday ? primary : null, fontSize: 12),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -913,159 +1055,80 @@ class _PastCell extends StatelessWidget {
   }
 }
 
-/// Today's editable count. Saves when editing finishes, not per keystroke.
-class _TodayCell extends StatefulWidget {
+/// An earlier day of a package line: packages are only known today.
+class _BlankCell extends StatelessWidget {
+  const _BlankCell({required this.onTap});
+
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: _cellWidth,
+      height: _subRowHeight,
+      child: InkWell(onTap: onTap),
+    );
+  }
+}
+
+/// Today's stock of a product: tap to count, sell or add stock.
+class _TodayCell extends StatelessWidget {
   const _TodayCell({
     super.key,
     required this.cell,
-    required this.focusNode,
     required this.selected,
-    required this.hasNext,
     required this.label,
-    required this.onFocused,
-    required this.onCountChanged,
-    required this.onSubmitted,
+    required this.onTap,
   });
 
   final StockSheetCell cell;
-  final FocusNode focusNode;
   final bool selected;
-  final bool hasNext;
   final String label;
-  final VoidCallback onFocused;
-
-  /// Completes with whether the count was saved.
-  final Future<bool> Function(int count) onCountChanged;
-  final VoidCallback onSubmitted;
-
-  @override
-  State<_TodayCell> createState() => _TodayCellState();
-}
-
-class _TodayCellState extends State<_TodayCell> {
-  late final TextEditingController _controller;
-
-  /// True once the person has typed, so tabbing through doesn't log counts.
-  bool _edited = false;
-
-  String get _countText => widget.cell.count?.toString() ?? '';
-
-  @override
-  void initState() {
-    super.initState();
-    _controller = TextEditingController(text: _countText);
-    widget.focusNode.addListener(_onFocusChange);
-  }
-
-  @override
-  void didUpdateWidget(_TodayCell oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.focusNode != widget.focusNode) {
-      oldWidget.focusNode.removeListener(_onFocusChange);
-      widget.focusNode.addListener(_onFocusChange);
-    }
-    // Show new values (sales, sync), but never over what someone is typing.
-    if (!widget.focusNode.hasFocus &&
-        widget.cell.count != oldWidget.cell.count) {
-      _controller.text = _countText;
-    }
-  }
-
-  void _onFocusChange() {
-    if (widget.focusNode.hasFocus) {
-      _controller.selection =
-          TextSelection(baseOffset: 0, extentOffset: _controller.text.length);
-      widget.onFocused();
-    } else {
-      _commit();
-    }
-  }
-
-  Future<void> _commit() async {
-    if (!_edited) return;
-    _edited = false;
-    final value = int.tryParse(_controller.text);
-    if (value == null) {
-      // An empty box keeps the old number instead of wiping the count.
-      _controller.text = _countText;
-      return;
-    }
-    final saved = await widget.onCountChanged(value);
-    // A number that didn't save must not stay on screen looking as if it did.
-    if (!saved && mounted && !widget.focusNode.hasFocus) {
-      _controller.text = _countText;
-    }
-  }
-
-  @override
-  void dispose() {
-    widget.focusNode.removeListener(_onFocusChange);
-    // Rows are built lazily: a cell scrolled away mid-edit still saves.
-    if (_edited) {
-      final value = int.tryParse(_controller.text);
-      if (value != null) widget.onCountChanged(value);
-    }
-    _controller.dispose();
-    super.dispose();
-  }
+  final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
     final primary = Theme.of(context).colorScheme.primary;
+    final count = cell.count;
     return SizedBox(
       width: _cellWidth,
       height: _rowHeight,
       child: Padding(
         padding: const EdgeInsets.all(3),
-        child: DecoratedBox(
-          decoration: BoxDecoration(
+        child: Semantics(
+          button: true,
+          label: label,
+          child: Material(
             color: primary.withValues(alpha: 0.08),
-            border: Border.all(
-              color: widget.selected ? primary : Colors.transparent,
-              width: AppTokens.borderStrong,
+            shape: RoundedRectangleBorder(
+              side: BorderSide(
+                color: selected ? primary : Colors.transparent,
+                width: AppTokens.borderStrong,
+              ),
+              borderRadius: BorderRadius.circular(AppTokens.radiusS),
             ),
-            borderRadius: BorderRadius.circular(AppTokens.radiusS),
-          ),
-          child: Column(
-            children: [
-              Expanded(
-                child: Semantics(
-                  label: widget.label,
-                  child: TextField(
-                    controller: _controller,
-                    focusNode: widget.focusNode,
-                    keyboardType: TextInputType.number,
-                    inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-                    textInputAction: widget.hasNext
-                        ? TextInputAction.next
-                        : TextInputAction.done,
-                    // The sheet decides where focus goes next (down a row),
-                    // not the default traversal order.
-                    onEditingComplete: () {},
-                    // Rebuilds so a long count shrinks as it is typed.
-                    onChanged: (_) => setState(() => _edited = true),
-                    onSubmitted: (_) => widget.onSubmitted(),
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      // Long counts shrink to stay inside the cell.
-                      fontSize: _controller.text.length > 6 ? 11 : 14,
-                      fontWeight: FontWeight.w600,
+            child: InkWell(
+              onTap: onTap,
+              borderRadius: BorderRadius.circular(AppTokens.radiusS),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 3),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(
+                        count == null ? '–' : _cellNumber(count),
+                        maxLines: 1,
+                        style: const TextStyle(
+                            fontSize: 14, fontWeight: FontWeight.w600),
+                      ),
                     ),
-                    decoration: const InputDecoration(
-                      hintText: '–',
-                      filled: false,
-                      border: InputBorder.none,
-                      enabledBorder: InputBorder.none,
-                      focusedBorder: InputBorder.none,
-                      isDense: true,
-                      contentPadding: EdgeInsets.fromLTRB(2, 7, 2, 0),
-                    ),
-                  ),
+                    _CellFigures(cell: cell),
+                  ],
                 ),
               ),
-              _CellFigures(cell: widget.cell),
-              const SizedBox(height: 2),
-            ],
+            ),
           ),
         ),
       ),
@@ -1073,68 +1136,70 @@ class _TodayCellState extends State<_TodayCell> {
   }
 }
 
-/// Records a delivery for the selected product, dated now.
-class _DeliveryBar extends StatefulWidget {
-  const _DeliveryBar({
+/// Today's whole packages (or loose units) of one package line.
+class _PackageTodayCell extends StatelessWidget {
+  const _PackageTodayCell({
+    super.key,
+    required this.value,
+    required this.onTap,
+  });
+
+  final int value;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: _cellWidth,
+      height: _subRowHeight,
+      child: InkWell(
+        onTap: onTap,
+        child: Center(
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text(
+              _cellNumber(value),
+              maxLines: 1,
+              style: TextStyle(
+                fontSize: 13,
+                color: value > 0 ? null : context.appExtras.muted,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The selected product's actions: count, sold, delivery (and today's
+/// delivery to correct).
+class _ActionBar extends StatelessWidget {
+  const _ActionBar({
     super.key,
     required this.product,
     required this.deliveredToday,
-    required this.onAdd,
+    required this.onEntry,
     required this.onEdit,
     required this.onClose,
-    required this.onAddPackages,
-    required this.onCount,
   });
 
   final Product? product;
 
-  /// A product with packages: the delivery and the count are typed in a
-  /// dialog with one box per package.
-  final VoidCallback onAddPackages;
-  final VoidCallback onCount;
-
-  /// Puts the product down (the bar goes back to its hint).
-  final VoidCallback onClose;
-
   /// Units delivered today for [product]; when positive it can be edited.
   final int deliveredToday;
+  final void Function(StockEntryMode mode) onEntry;
 
   /// Opens the editor for today's delivered quantity.
   final Future<void> Function(int current) onEdit;
 
-  /// Completes with whether the delivery was saved.
-  final Future<bool> Function(int quantity) onAdd;
-
-  @override
-  State<_DeliveryBar> createState() => _DeliveryBarState();
-}
-
-class _DeliveryBarState extends State<_DeliveryBar> {
-  final _controller = TextEditingController();
-  bool _saving = false;
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  Future<void> _submit() async {
-    final quantity = int.tryParse(_controller.text);
-    if (widget.product == null || quantity == null || quantity <= 0) return;
-    setState(() => _saving = true);
-    final saved = await widget.onAdd(quantity);
-    if (!mounted) return;
-    setState(() => _saving = false);
-    // Keep the quantity on failure so it can be retried.
-    if (saved) _controller.clear();
-  }
+  /// Puts the product down (the bar goes back to its hint).
+  final VoidCallback onClose;
 
   @override
   Widget build(BuildContext context) {
     final extras = context.appExtras;
-    final product = widget.product;
-    final enabled = product != null && !_saving;
+    final product = this.product;
     final border = BoxDecoration(
       border: Border(
         top: BorderSide(color: extras.border, width: AppTokens.border),
@@ -1142,7 +1207,7 @@ class _DeliveryBarState extends State<_DeliveryBar> {
     );
 
     if (product == null) {
-      // Nothing picked: one quiet line instead of a disabled form.
+      // Nothing picked: one quiet line instead of disabled buttons.
       return Material(
         color: extras.panel,
         child: SafeArea(
@@ -1153,12 +1218,11 @@ class _DeliveryBarState extends State<_DeliveryBar> {
                 horizontal: AppTokens.space3, vertical: AppTokens.space2),
             child: Row(
               children: [
-                Icon(Icons.local_shipping_outlined,
-                    size: 18, color: extras.muted),
+                Icon(Icons.touch_app_outlined, size: 18, color: extras.muted),
                 const SizedBox(width: AppTokens.space2),
                 Expanded(
                   child: Text(
-                    'Tap a product to record a delivery',
+                    'Tap a product to count, sell or add stock',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(fontSize: 13, color: extras.muted),
@@ -1171,134 +1235,89 @@ class _DeliveryBarState extends State<_DeliveryBar> {
       );
     }
 
-    final editButton = widget.deliveredToday > 0
-        ? OutlinedButton.icon(
-            onPressed:
-                _saving ? null : () => widget.onEdit(widget.deliveredToday),
-            icon: const Icon(Icons.edit_outlined, size: 16),
-            label: Text('+${widget.deliveredToday}'),
-          )
-        : null;
-
-    if (countablePackages(product).isNotEmpty) {
-      // Packages: name on top, then Count and Add delivery, each opening
-      // a dialog with one box per package.
-      return Material(
-        color: extras.panel,
-        child: SafeArea(
-          top: false,
-          child: Container(
-            decoration: border,
-            padding: const EdgeInsets.fromLTRB(AppTokens.space1,
-                AppTokens.space1, AppTokens.space2, AppTokens.space2),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Row(
-                  children: [
-                    IconButton(
-                      tooltip: 'Close',
-                      icon: const Icon(Icons.close),
-                      onPressed: widget.onClose,
-                    ),
-                    Expanded(
-                      child: Text(
-                        product.name,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                            fontSize: 14, fontWeight: FontWeight.w600),
-                      ),
-                    ),
-                    if (editButton != null) editButton,
-                  ],
-                ),
-                Padding(
-                  padding: const EdgeInsets.only(left: AppTokens.space2),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: OutlinedButton.icon(
-                          key: const ValueKey('stock-sheet-count'),
-                          onPressed: widget.onCount,
-                          icon: const Icon(Icons.fact_check_outlined, size: 18),
-                          label: const Text('Count'),
-                        ),
-                      ),
-                      const SizedBox(width: AppTokens.space2),
-                      Expanded(
-                        child: FilledButton.icon(
-                          key: const ValueKey('stock-sheet-add-delivery'),
-                          onPressed: widget.onAddPackages,
-                          icon: const Icon(Icons.local_shipping_outlined,
-                              size: 18),
-                          label: const Text('Add delivery'),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      );
-    }
-
+    const compact = EdgeInsets.symmetric(horizontal: AppTokens.space2);
     return Material(
       color: extras.panel,
       child: SafeArea(
         top: false,
         child: Container(
           decoration: border,
-          padding: const EdgeInsets.fromLTRB(AppTokens.space1, AppTokens.space2,
+          padding: const EdgeInsets.fromLTRB(AppTokens.space1, AppTokens.space1,
               AppTokens.space2, AppTokens.space2),
-          child: Row(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
             children: [
-              IconButton(
-                tooltip: 'Close',
-                icon: const Icon(Icons.close),
-                onPressed: _saving ? null : widget.onClose,
-              ),
-              Expanded(
-                child: Text(
-                  'Delivery for ${product.name}',
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 13),
-                ),
-              ),
-              const SizedBox(width: AppTokens.space2),
-              SizedBox(
-                width: 72,
-                child: TextField(
-                  controller: _controller,
-                  enabled: enabled,
-                  keyboardType: TextInputType.number,
-                  inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-                  textAlign: TextAlign.center,
-                  onSubmitted: (_) => _submit(),
-                  decoration: const InputDecoration(
-                    hintText: 'Qty',
-                    isDense: true,
+              Row(
+                children: [
+                  IconButton(
+                    tooltip: 'Close',
+                    icon: const Icon(Icons.close),
+                    onPressed: onClose,
                   ),
+                  Expanded(
+                    child: Text(
+                      product.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                          fontSize: 14, fontWeight: FontWeight.w600),
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: AppTokens.space2),
+                    child: Text(
+                      '${product.stock}',
+                      style: TextStyle(color: extras.muted),
+                    ),
+                  ),
+                  if (deliveredToday > 0)
+                    OutlinedButton.icon(
+                      key: const ValueKey('stock-sheet-edit-delivery'),
+                      onPressed: () => onEdit(deliveredToday),
+                      icon: const Icon(Icons.edit_outlined, size: 16),
+                      label: Text('+$deliveredToday'),
+                    ),
+                ],
+              ),
+              Padding(
+                padding: const EdgeInsets.only(left: AppTokens.space2),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        key: const ValueKey('stock-sheet-count'),
+                        style: OutlinedButton.styleFrom(padding: compact),
+                        onPressed: () => onEntry(StockEntryMode.count),
+                        icon: const Icon(Icons.fact_check_outlined, size: 18),
+                        label: const Text('Count'),
+                      ),
+                    ),
+                    const SizedBox(width: AppTokens.space2),
+                    Expanded(
+                      child: FilledButton.icon(
+                        key: const ValueKey('stock-sheet-sell'),
+                        style: FilledButton.styleFrom(padding: compact),
+                        onPressed: () => onEntry(StockEntryMode.sold),
+                        icon:
+                            const Icon(Icons.point_of_sale_outlined, size: 18),
+                        label: const Text('Sold'),
+                      ),
+                    ),
+                    const SizedBox(width: AppTokens.space2),
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        key: const ValueKey('stock-sheet-add-delivery'),
+                        style: OutlinedButton.styleFrom(padding: compact),
+                        onPressed: () => onEntry(StockEntryMode.delivery),
+                        icon:
+                            const Icon(Icons.local_shipping_outlined, size: 18),
+                        label: const Text('Delivery'),
+                      ),
+                    ),
+                  ],
                 ),
               ),
-              const SizedBox(width: AppTokens.space2),
-              FilledButton(
-                onPressed: enabled ? _submit : null,
-                child: _saving
-                    ? const SizedBox(
-                        width: 16,
-                        height: 16,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : const Text('Add'),
-              ),
-              if (editButton != null) ...[
-                const SizedBox(width: AppTokens.space1),
-                editButton,
-              ],
             ],
           ),
         ),

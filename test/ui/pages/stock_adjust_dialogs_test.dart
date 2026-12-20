@@ -46,6 +46,7 @@ class _RecordingNotifier extends ProductNotifier {
     String reasonCode = 'count',
     String? referenceId,
     String? note,
+    Map<String, int>? countedPackages,
   }) async {
     calls.add('count $productId $countedStock $reasonCode');
     return true;

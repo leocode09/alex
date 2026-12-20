@@ -37,6 +37,13 @@ const version =
   args.version ??
   /^version:\s*(\S+)/m.exec(readFileSync(join(root, "pubspec.yaml"), "utf8"))?.[1];
 if (!version) throw new Error("no --version and none found in pubspec.yaml");
+// Owner's rule (2026-12-20): every part of the version stays at 9 or below,
+// so after 1.1.9 comes 1.2.0 and after 1.9.9 comes 2.0.0. The build code
+// after + keeps counting up.
+const parts = version.split("+")[0].split(".").map(Number);
+if (parts.length !== 3 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 9)) {
+  throw new Error(`version ${version}: each part must be 0 to 9 (after x.y.9 comes x.(y+1).0)`);
+}
 const tag = `apk-v${version.replace("+", "-")}`;
 const apk = resolve(args.apk ?? join(root, "build/app/outputs/flutter-apk/app-release.apk"));
 if (!existsSync(apk)) throw new Error(`APK not found: ${apk}`);

@@ -291,6 +291,7 @@ class ProductNotifier extends StateNotifier<AsyncValue<void>> {
     String reasonCode = 'count',
     String? referenceId,
     String? note,
+    Map<String, int>? countedPackages,
   }) async {
     state = const AsyncValue.loading();
     try {
@@ -300,6 +301,7 @@ class ProductNotifier extends StateNotifier<AsyncValue<void>> {
         reasonCode: reasonCode,
         referenceId: referenceId,
         note: note,
+        countedPackages: countedPackages,
       );
       state = const AsyncValue.data(null);
       _invalidateProductCaches(productId: productId);

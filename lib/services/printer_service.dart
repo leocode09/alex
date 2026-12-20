@@ -481,6 +481,25 @@ class PrinterService {
     return bytes;
   }
 
+  /// Prints [document] as it is (a day's sales, not one sale: no print
+  /// number), queued like every other job.
+  Future<void> printDocument(ReceiptDocument document) => _enqueue(() async {
+        final override = debugDocumentPrintOverride;
+        if (override != null) return override(document);
+        await _ensureReady();
+        final profile = await CapabilityProfile.load();
+        final generator = Generator(PaperSize.mm58, profile);
+        await _sendBytesToPrinter([
+          ...receiptBytes(generator, document),
+          ...generator.feed(2),
+          ...generator.cut(),
+        ]);
+      });
+
+  /// Tests replace the Bluetooth print of [printDocument] with this.
+  @visibleForTesting
+  Future<void> Function(ReceiptDocument document)? debugDocumentPrintOverride;
+
   /// Test print function to verify printer connectivity
   Future<void> testPrint() => _enqueue(_testPrintNow);
 
