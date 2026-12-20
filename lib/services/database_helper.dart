@@ -5,6 +5,8 @@ import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'data_slot.dart';
+
 /// Collections with more entries than this are encoded off the UI thread.
 const int _encodeComputeThreshold = 300;
 
@@ -127,9 +129,9 @@ class StorageHelper {
   static Future<Directory?> _directory() => _folder ??= () async {
         if (!_filesSupported) return null;
         try {
-          final base =
-              debugDirectory ?? await getApplicationSupportDirectory();
-          final dir = Directory('${base.path}${Platform.pathSeparator}store');
+          final base = debugDirectory ?? await getApplicationSupportDirectory();
+          final dir = Directory([base.path, ...DataSlot.storeFolder]
+              .join(Platform.pathSeparator));
           await dir.create(recursive: true);
           return dir;
         } catch (e) {
@@ -137,6 +139,25 @@ class StorageHelper {
           return null;
         }
       }();
+
+  /// The active data slot changed (DataSlot.select): find the folder
+  /// again. Call [drain] first so no queued operation lands in the wrong
+  /// slot.
+  static void resetFolder() {
+    _folder = null;
+  }
+
+  /// Completes once every operation queued so far has finished.
+  static Future<void> drain() async {
+    while (_tails.isNotEmpty) {
+      await Future.wait(List<Future<void>>.of(_tails.values));
+    }
+  }
+
+  /// The SharedPreferences key of [key]: blobs kept in preferences (web,
+  /// tests) are named per data slot; values an older version left there
+  /// belong to the home slot.
+  static String _prefsKey(String key) => DataSlot.key(key);
 
   static File _file(Directory dir, String key) => File(
       '${dir.path}${Platform.pathSeparator}${Uri.encodeComponent(key)}.json');
@@ -159,7 +180,6 @@ class StorageHelper {
     await tmp.rename(file.path);
   }
 
-
   // Every operation on a key is queued the moment it is called (before any
   // await), so the queue order is the call order.
 
@@ -167,12 +187,12 @@ class StorageHelper {
   Future<bool> saveData(String key, String jsonData) async {
     if (debugRefuseSave?.call(key) ?? false) return false;
     if (!_filesSupported) {
-      return (await prefs).setString(key, jsonData);
+      return (await prefs).setString(_prefsKey(key), jsonData);
     }
     return _serial(key, () async {
       final dir = await _directory();
       final storage = await prefs;
-      if (dir == null) return storage.setString(key, jsonData);
+      if (dir == null) return storage.setString(_prefsKey(key), jsonData);
       try {
         await _writeFile(_file(dir, key), jsonData);
       } catch (e) {
@@ -180,20 +200,23 @@ class StorageHelper {
         return false;
       }
       // The file is now the newer copy: drop an older version's value.
-      if (storage.containsKey(key)) await storage.remove(key);
+      if (DataSlot.isHome && storage.containsKey(key)) {
+        await storage.remove(key);
+      }
       return true;
     });
   }
 
   // Get data as JSON string
   Future<String?> getData(String key) async {
-    if (!_filesSupported) return (await prefs).getString(key);
+    if (!_filesSupported) return (await prefs).getString(_prefsKey(key));
     return _serial(key, () async {
       final dir = await _directory();
       final storage = await prefs;
-      if (dir == null) return storage.getString(key);
+      if (dir == null) return storage.getString(_prefsKey(key));
       final file = _file(dir, key);
       if (await file.exists()) return file.readAsString();
+      if (!DataSlot.isHome) return null;
       final legacy = storage.getString(key);
       if (legacy != null) {
         // Saved by an older version: move it to its file. Should that
@@ -211,26 +234,29 @@ class StorageHelper {
 
   // Delete data
   Future<bool> deleteData(String key) async {
-    if (!_filesSupported) return (await prefs).remove(key);
+    if (!_filesSupported) return (await prefs).remove(_prefsKey(key));
     return _serial(key, () async {
       final dir = await _directory();
       final storage = await prefs;
-      if (dir == null) return storage.remove(key);
+      if (dir == null) return storage.remove(_prefsKey(key));
       final file = _file(dir, key);
       if (await file.exists()) await file.delete();
-      if (storage.containsKey(key)) await storage.remove(key);
+      if (DataSlot.isHome && storage.containsKey(key)) {
+        await storage.remove(key);
+      }
       return true;
     });
   }
 
   // Check if key exists
   Future<bool> hasData(String key) async {
-    if (!_filesSupported) return (await prefs).containsKey(key);
+    if (!_filesSupported) return (await prefs).containsKey(_prefsKey(key));
     return _serial(key, () async {
       final dir = await _directory();
       final storage = await prefs;
-      if (dir == null) return storage.containsKey(key);
-      return await _file(dir, key).exists() || storage.containsKey(key);
+      if (dir == null) return storage.containsKey(_prefsKey(key));
+      return await _file(dir, key).exists() ||
+          (DataSlot.isHome && storage.containsKey(key));
     });
   }
 }

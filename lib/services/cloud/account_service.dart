@@ -8,6 +8,8 @@ import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../models/account_state.dart';
+import '../../models/owned_shop.dart';
+import '../data_slot.dart';
 import '../identity_label.dart';
 import '../pin_service.dart';
 import 'auth_support.dart';
@@ -196,6 +198,7 @@ class AccountService {
   factory AccountService() => _instance;
 
   static const String _prefsPrefix = 'account_state_v2_';
+  static const String _ownedPrefix = 'account_owned_shops_';
   static const Duration _readTimeout = Duration(seconds: 12);
   static const Duration _ackTimeout = Duration(seconds: 6);
 
@@ -382,7 +385,10 @@ class AccountService {
 
   void _onUserSnap(_Snap snap) {
     _profile = snap.data();
-    var pointer = AccountReducer.str(_profile?['shopId']);
+    // A shop the owner picked on this phone (shop switch) wins over the
+    // account's pointer, which other phones of the same account follow.
+    var pointer = DataSlot.selectedShopFor(_uid) ??
+        AccountReducer.str(_profile?['shopId']);
     if (_goneShops.contains(pointer)) pointer = null;
     if (pointer != null) {
       if (pointer == _shopId) {
@@ -785,6 +791,117 @@ class AccountService {
     }
     await IdentityLabel.update(name);
     return AccountActionResult.ok('Your name is now $name.');
+  }
+
+  // ------------------------------------------------------------ shop switch
+
+  /// The shops this account owns (approved or not), for the shop switch.
+  /// Reads the server and keeps a copy for offline use; [refresh] false
+  /// (or a failed read) returns the kept copy. The linked shop is always
+  /// listed for an owner.
+  Future<List<OwnedShop>> ownedShops({bool refresh = true}) async {
+    await _ensureStarted();
+    final uid = _uid ?? _auth.currentUid;
+    if (uid == null) return const [];
+    var shops = await _loadOwnedShops(uid);
+    if (refresh && FirebaseInit.available) {
+      try {
+        final snap = await _db
+            .collection(FirestorePaths.shopsCollection)
+            .where('ownerUid', isEqualTo: uid)
+            .limit(20)
+            .get(_server)
+            .timeout(_readTimeout);
+        shops = [
+          for (final d in snap.docs)
+            if (d.data()['deleted'] != true)
+              OwnedShop(
+                id: d.id,
+                name: AccountReducer.str(d.data()['name']) ?? 'Shop',
+                code: AccountReducer.str(d.data()['code']),
+                approved: (AccountReducer.str(
+                            d.data()[AccountApproval.fieldStatus]) ??
+                        AccountApproval.statusApproved) ==
+                    AccountApproval.statusApproved,
+              ),
+        ];
+        unawaited(_saveOwnedShops(uid, shops));
+      } catch (e) {
+        if (kDebugMode) debugPrint('AccountService owned shops: $e');
+      }
+    }
+    final cur = _current;
+    final linked = cur.linkedShopId;
+    if (cur.isOwner && linked != null && !shops.any((s) => s.id == linked)) {
+      shops = [
+        OwnedShop(
+          id: linked,
+          name: cur.shopName ?? 'Shop',
+          code: cur.shopCode,
+          approved: cur.stage == AccountStage.approved,
+        ),
+        ...shops,
+      ];
+    }
+    shops.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+    return shops;
+  }
+
+  Future<List<OwnedShop>> _loadOwnedShops(String uid) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString('$_ownedPrefix$uid');
+      if (raw == null) return [];
+      return (jsonDecode(raw) as List)
+          .map(OwnedShop.fromJson)
+          .whereType<OwnedShop>()
+          .toList();
+    } catch (_) {
+      return [];
+    }
+  }
+
+  Future<void> _saveOwnedShops(String uid, List<OwnedShop> shops) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+          '$_ownedPrefix$uid', jsonEncode([for (final s in shops) s.toJson()]));
+    } catch (_) {}
+  }
+
+  /// This phone now works in [shop], one of the account's own shops
+  /// (ShopSwitchService has already made it the DataSlot selection, which
+  /// the users snapshot follows from now on). Attaches its listeners and
+  /// emits it at once, unconfirmed, so nothing keeps acting for the
+  /// previous shop meanwhile; it is also saved as the state the next start
+  /// opens with, so a restart before the server answers never shows the
+  /// previous shop over this shop's data.
+  void selectShop(OwnedShop shop) {
+    final uid = _uid;
+    if (uid == null) return;
+    _goneShops.remove(shop.id);
+    _adoptedShopId = shop.id;
+    _fallbackDone = true;
+    _fallbackPending = false;
+    if (_shopId != shop.id) _attachShop(shop.id);
+    final cur = _current;
+    final state = AccountState(
+      stage:
+          shop.approved ? AccountStage.approved : AccountStage.businessPending,
+      shopId: shop.id,
+      shopName: shop.name,
+      shopCode: shop.code,
+      role: AccountRole.owner,
+      displayName: cur.displayName,
+      phone: cur.phone,
+      uid: uid,
+      fromCache: true,
+    );
+    _emit(state);
+    unawaited(SharedPreferences.getInstance()
+        .then((p) => p.setString('$_prefsPrefix$uid',
+            jsonEncode(state.copyWithFromCache(false).toJson())))
+        .catchError((Object _) => false));
   }
 
   // ------------------------------------------------------ business / staff

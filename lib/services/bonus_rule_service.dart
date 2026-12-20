@@ -4,6 +4,7 @@ import 'data_sync_triggers.dart';
 import 'shop_app_settings_service.dart';
 import '../providers/sync_events_provider.dart';
 import 'sync_event_bus.dart';
+import 'data_slot.dart';
 
 class BonusRule {
   final bool enabled;
@@ -49,20 +50,23 @@ class BonusRuleService {
   Future<BonusRule> load() async {
     final prefs = await SharedPreferences.getInstance();
     return BonusRule(
-      enabled: prefs.getBool(_kEnabled) ?? BonusRule.defaults.enabled,
-      windowDays: prefs.getInt(_kWindowDays) ?? BonusRule.defaults.windowDays,
-      thresholdAmount:
-          prefs.getDouble(_kThreshold) ?? BonusRule.defaults.thresholdAmount,
-      bonusAmount: prefs.getDouble(_kBonus) ?? BonusRule.defaults.bonusAmount,
+      enabled:
+          prefs.getBool(DataSlot.key(_kEnabled)) ?? BonusRule.defaults.enabled,
+      windowDays: prefs.getInt(DataSlot.key(_kWindowDays)) ??
+          BonusRule.defaults.windowDays,
+      thresholdAmount: prefs.getDouble(DataSlot.key(_kThreshold)) ??
+          BonusRule.defaults.thresholdAmount,
+      bonusAmount: prefs.getDouble(DataSlot.key(_kBonus)) ??
+          BonusRule.defaults.bonusAmount,
     );
   }
 
   Future<void> save(BonusRule rule) async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool(_kEnabled, rule.enabled);
-    await prefs.setInt(_kWindowDays, rule.windowDays);
-    await prefs.setDouble(_kThreshold, rule.thresholdAmount);
-    await prefs.setDouble(_kBonus, rule.bonusAmount);
+    await prefs.setBool(DataSlot.key(_kEnabled), rule.enabled);
+    await prefs.setInt(DataSlot.key(_kWindowDays), rule.windowDays);
+    await prefs.setDouble(DataSlot.key(_kThreshold), rule.thresholdAmount);
+    await prefs.setDouble(DataSlot.key(_kBonus), rule.bonusAmount);
   }
 }
 

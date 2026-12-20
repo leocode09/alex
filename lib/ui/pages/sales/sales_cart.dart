@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
@@ -6,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../../../models/customer.dart';
 import '../../../models/product.dart';
 import '../../../models/sale.dart';
+import '../../../services/data_slot.dart';
 
 /// One line in the Sales cart: a product, or one package of it.
 class CartLine {
@@ -114,7 +116,9 @@ enum CartQuantityResult { updated, capped, removed }
 /// keeps them), the picked customer and the store credit asked for.
 /// Stock caps count base units across every line of a product.
 class SalesCart extends ChangeNotifier {
-  SalesCart({bool persist = true}) : _persist = persist;
+  SalesCart({bool persist = true}) : _persist = persist {
+    if (persist) DataSlot.changes.addListener(_onSlotChanged);
+  }
 
   static const String prefsKey = 'cart';
 
@@ -128,8 +132,7 @@ class SalesCart extends ChangeNotifier {
   bool get isEmpty => _lines.isEmpty;
   Customer? get customer => _customer;
 
-  double get subtotal =>
-      _lines.fold(0.0, (sum, line) => sum + line.lineTotal);
+  double get subtotal => _lines.fold(0.0, (sum, line) => sum + line.lineTotal);
 
   /// Credit that may be applied: the customer's balance, at most the
   /// subtotal.
@@ -187,7 +190,9 @@ class SalesCart extends ChangeNotifier {
     } else {
       _lines.add(CartLine(
         productId: product.id,
-        name: package != null ? '${product.name} (${package.name})' : product.name,
+        name: package != null
+            ? '${product.name} (${package.name})'
+            : product.name,
         price: package != null
             ? sellingPriceForPackage(unitPrice: product.price, pkg: package)
             : product.price,
@@ -275,11 +280,28 @@ class SalesCart extends ChangeNotifier {
 
   List<SaleItem> toSaleItems() => [for (final l in _lines) l.toSaleItem()];
 
+  /// The phone switched shops: this shop's saved cart replaces the lines.
+  void _onSlotChanged() {
+    _lines.clear();
+    _customer = null;
+    _creditRequested = 0.0;
+    notifyListeners();
+    unawaited(restore());
+  }
+
+  @override
+  void dispose() {
+    if (_persist) DataSlot.changes.removeListener(_onSlotChanged);
+    super.dispose();
+  }
+
   /// Loads the saved cart (an unreadable one is dropped).
   Future<void> restore() async {
     if (!_persist) return;
+    final key = DataSlot.key(prefsKey);
     final prefs = await SharedPreferences.getInstance();
-    final raw = prefs.getString(prefsKey);
+    if (key != DataSlot.key(prefsKey)) return;
+    final raw = prefs.getString(key);
     if (raw == null || raw.isEmpty) return;
     try {
       final decoded = jsonDecode(raw);
@@ -299,10 +321,12 @@ class SalesCart extends ChangeNotifier {
   }
 
   Future<void> _save() async {
+    // Named before any await: a save never lands in another shop's slot.
+    final key = DataSlot.key(prefsKey);
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(
-        prefsKey,
+        key,
         jsonEncode([for (final l in _lines) l.toJson()]),
       );
     } catch (e) {

@@ -19,6 +19,7 @@ import '../services/diag/freeze_watch.dart';
 import 'customer_credit_repository.dart';
 import 'customer_payment_repository.dart';
 import 'json_blob_store.dart';
+import '../services/data_slot.dart';
 
 /// Outcome of [SaleRepository.recordCustomerPayment]. Contains the freshly
 /// mutated sales (so callers can reprint each receipt) plus any leftover
@@ -54,7 +55,8 @@ List<Sale> _decodeSaleRows(List<String> rows) {
   final sales = <Sale>[];
   for (final row in rows) {
     try {
-      sales.add(Sale.fromMap(Map<String, dynamic>.from(jsonDecode(row) as Map)));
+      sales
+          .add(Sale.fromMap(Map<String, dynamic>.from(jsonDecode(row) as Map)));
     } catch (_) {
       // A corrupt row is skipped; the rest of the ledger stays readable.
     }
@@ -160,6 +162,10 @@ class SaleRepository {
       _sqliteFailedAt = DateTime.fromMillisecondsSinceEpoch(0);
     }
   }
+
+  /// The data slot changed (AppDatabase was closed): forget every cached
+  /// row and decision, so the next read opens the active slot's ledger.
+  static void resetForDataSlot() => debugReset();
 
   /// Tests: forget every cached decision and row.
   @visibleForTesting
@@ -818,7 +824,8 @@ class SaleRepository {
         final before = ((await txn.rawQuery(countSql)).first['c'] as int?) ?? 0;
         final batch = txn.batch();
         for (final id in ids) {
-          batch.delete(AppDatabase.tableSales, where: 'id = ?', whereArgs: [id]);
+          batch
+              .delete(AppDatabase.tableSales, where: 'id = ?', whereArgs: [id]);
           batch.insert(
             AppDatabase.tableDeletedSaleIds,
             {'id': id},
@@ -918,7 +925,7 @@ class SaleRepository {
   /// re-uploads them with the field. Returns how many rows were re-queued.
   Future<int> requeueUnpaidSalesOnce() async {
     final prefs = await SharedPreferences.getInstance();
-    if (prefs.getBool(_unpaidReuploadFlag) == true) return 0;
+    if (prefs.getBool(DataSlot.key(_unpaidReuploadFlag)) == true) return 0;
     var count = 0;
     if (await _useSqlite()) {
       final db = await _appDb.database;
@@ -931,7 +938,7 @@ class SaleRepository {
     }
     // Without SQLite the first push selects sales by timestamp and uploads
     // every local sale anyway.
-    await prefs.setBool(_unpaidReuploadFlag, true);
+    await prefs.setBool(DataSlot.key(_unpaidReuploadFlag), true);
     return count;
   }
 

@@ -98,7 +98,32 @@ class JsonBlobStore<T> {
         _encode = encode,
         _compare = compare,
         _seed = seed,
-        _storage = storage ?? StorageHelper();
+        _storage = storage ?? StorageHelper() {
+    _all.add(this);
+  }
+
+  /// Every store made so far (the repositories keep theirs in statics).
+  static final List<JsonBlobStore<dynamic>> _all = [];
+
+  /// Waits until every store's queued saves have finished.
+  static Future<void> flushAll() async {
+    for (final store in List.of(_all)) {
+      await store.flush();
+    }
+  }
+
+  /// Whether a store holds changes not saved yet (a save failed or is
+  /// still queued).
+  static bool get anyUnsaved => _all.any((store) => store._dirty);
+
+  /// Drops every store's in-memory copy (the data slot changed): the next
+  /// read loads the active slot. A save queued before this skips, since
+  /// the cache it would write is gone.
+  static void resetAllCaches() {
+    for (final store in _all) {
+      store.resetCache();
+    }
+  }
 
   /// Store of map-shaped records (`fromMap` / `toMap`).
   static JsonBlobStore<T> records<T>({

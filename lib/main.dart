@@ -7,6 +7,7 @@ import 'providers/receipt_provider.dart';
 import 'repositories/sale_repository.dart';
 import 'providers/theme_mode_provider.dart';
 import 'routes.dart';
+import 'services/data_slot.dart';
 import 'services/admin/admin_auth_service.dart';
 import 'services/admin/device_heartbeat_service.dart';
 import 'services/admin/install_id_service.dart';
@@ -49,6 +50,9 @@ void main() async {
   // native Firebase handshake; dependent services await it themselves
   // (AccountService awaits FirebaseInit.ensureInitialized() before
   // deciding availability, and heartbeat/usage are chained below).
+  // Which shop's data this phone uses (owners of several shops switch),
+  // before anything reads shop data.
+  await DataSlot.load();
   unawaited(_bootstrapBackgroundServices());
 
   // One quick local read so the first frame already has the saved theme.

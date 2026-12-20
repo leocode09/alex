@@ -105,6 +105,19 @@ class ReceiptPrintService {
   static bool _dirty = false;
   static bool _readFailed = false;
 
+  /// The data slot is changing: waits for the queued save, then drops the
+  /// counts so the next print reads the active slot's.
+  static Future<void> resetForDataSlot() async {
+    await _saveTail;
+    _cache = null;
+    _loading = null;
+    _dirty = false;
+    _readFailed = false;
+  }
+
+  /// Whether counts are waiting to be saved.
+  static bool get hasUnsaved => _dirty;
+
   /// Tests: forget the in-memory counts (SharedPreferences was reset).
   @visibleForTesting
   static void debugReset() {

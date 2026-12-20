@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import '../data_slot.dart';
 import '../database_helper.dart';
 
 /// Single SQLite database used for the high-volume, unbounded sales ledger.
@@ -95,10 +96,31 @@ class AppDatabase {
     if (db != null && db.isOpen) await db.close();
   }
 
+  /// Closes the database because the data slot is changing; the next use
+  /// opens the active slot's file. Waits for an open in progress.
+  Future<void> close() async {
+    final opening = _opening;
+    if (_db == null && opening != null) {
+      try {
+        await opening.future;
+      } catch (_) {}
+    }
+    final db = _db;
+    _db = null;
+    _opening = null;
+    if (db != null && db.isOpen) await db.close();
+  }
+
   Future<Database> _open() async {
     final factory = _resolveFactory();
     final override = _pathOverride;
-    final path = override ?? _join(await factory.getDatabasesPath(), dbFileName);
+    // Each data slot (one per shop on an owner's phone) has its own file.
+    final path = override == null
+        ? _join(await factory.getDatabasesPath(),
+            DataSlot.databaseFileName(dbFileName))
+        : override == inMemoryDatabasePath
+            ? override
+            : DataSlot.databaseFileName(override);
     return factory.openDatabase(
       path,
       options: OpenDatabaseOptions(
@@ -261,10 +283,11 @@ class AppDatabase {
         ...deleted,
         for (final r in deadRows) r['id'] as String,
       };
-      final heldRows = await txn
-          .query(tableSales, columns: ['id', 'updated_at']);
+      final heldRows =
+          await txn.query(tableSales, columns: ['id', 'updated_at']);
       final held = <String, int>{
-        for (final r in heldRows) r['id'] as String: (r['updated_at'] as int?) ?? 0,
+        for (final r in heldRows)
+          r['id'] as String: (r['updated_at'] as int?) ?? 0,
       };
 
       var skipped = 0;

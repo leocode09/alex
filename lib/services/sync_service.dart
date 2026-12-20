@@ -27,6 +27,7 @@ import 'stock_baseline_store.dart';
 import 'stock_reconciler.dart';
 import 'sync_event_bus.dart';
 import 'diag/freeze_watch.dart';
+import 'data_slot.dart';
 
 /// Where an import came from.
 ///  - [cloud]: the version is already in Firestore, so imported sales are
@@ -205,6 +206,14 @@ class SyncService {
 
   @visibleForTesting
   static void debugForgetPendingRelayCache() => _pendingRelay = null;
+
+  /// The data slot is changing: waits for queued relay saves, then forgets
+  /// the in-memory lists so the active slot's are read next.
+  static Future<void> resetForDataSlot() async {
+    await _relayTail;
+    _pendingRelay = null;
+    _peerImportedAt.clear();
+  }
 
   /// The local non-sale records whose `collection/id` key is in [keys]
   /// (missing / deleted records are simply absent).
@@ -392,14 +401,27 @@ class SyncService {
     SyncData incomingData, {
     ImportOrigin origin = ImportOrigin.peer,
   }) async {
+    // Data received for the shop this phone was in. Should the owner switch
+    // shops meanwhile (ShopSwitchService), the rest is refused, never
+    // written into the other shop; the sender retries.
+    final slot = DataSlot.current;
+    Future<SyncResult> importIn(SyncData data) async {
+      if (DataSlot.current != slot) {
+        return SyncResult(
+            success: false,
+            message: 'This phone switched shops; the data was not imported.');
+      }
+      return _import(data, origin);
+    }
+
     final slices = sliceForImport(incomingData);
     if (slices.length == 1) {
-      return runExclusive(() => _import(incomingData, origin));
+      return runExclusive(() => importIn(incomingData));
     }
     final total = SyncResult(success: true);
     for (var i = 0; i < slices.length; i++) {
       if (i > 0) await Future<void>.delayed(importSlicePause);
-      final r = await runExclusive(() => _import(slices[i], origin));
+      final r = await runExclusive(() => importIn(slices[i]));
       total
         ..changed = total.changed || r.changed
         ..productsImported += r.productsImported
@@ -769,13 +791,13 @@ class SyncService {
   /// predate this marker or never synced).
   Future<String?> localDataShopId() async {
     final prefs = await SharedPreferences.getInstance();
-    final id = prefs.getString(localDataShopIdKey)?.trim();
+    final id = prefs.getString(DataSlot.key(localDataShopIdKey))?.trim();
     return (id == null || id.isEmpty) ? null : id;
   }
 
   Future<void> setLocalDataShopId(String shopId) async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(localDataShopIdKey, shopId);
+    await prefs.setString(DataSlot.key(localDataShopIdKey), shopId);
   }
 
   static Future<void> _shopCheckTail = Future<void>.value();
@@ -804,8 +826,8 @@ class SyncService {
     // Deletions recorded for a previous shop must not be uploaded here.
     final inherited =
         owner == null ? const <String>[] : await allTombstoneKeys();
-    await prefs.setStringList(_inheritedTombstonesKey, inherited);
-    await prefs.setString(_adoptedShopIdKey, shopId);
+    await prefs.setStringList(DataSlot.key(_inheritedTombstonesKey), inherited);
+    await prefs.setString(DataSlot.key(_adoptedShopIdKey), shopId);
     await setLocalDataShopId(shopId);
     return ShopDataCheck.adopted;
   }
@@ -815,16 +837,17 @@ class SyncService {
   /// previous shop (possibly empty). Null when there is nothing pending.
   Future<List<String>?> pendingAdoption(String shopId) async {
     final prefs = await SharedPreferences.getInstance();
-    if (prefs.getString(_adoptedShopIdKey) != shopId) return null;
-    return prefs.getStringList(_inheritedTombstonesKey) ?? const <String>[];
+    if (prefs.getString(DataSlot.key(_adoptedShopIdKey)) != shopId) return null;
+    return prefs.getStringList(DataSlot.key(_inheritedTombstonesKey)) ??
+        const <String>[];
   }
 
   /// The cloud uploader handled the adoption of [shopId].
   Future<void> completeAdoption(String shopId) async {
     final prefs = await SharedPreferences.getInstance();
-    if (prefs.getString(_adoptedShopIdKey) != shopId) return;
-    await prefs.remove(_adoptedShopIdKey);
-    await prefs.remove(_inheritedTombstonesKey);
+    if (prefs.getString(DataSlot.key(_adoptedShopIdKey)) != shopId) return;
+    await prefs.remove(DataSlot.key(_adoptedShopIdKey));
+    await prefs.remove(DataSlot.key(_inheritedTombstonesKey));
   }
 
   /// Whether this phone holds any shop business data. Categories are

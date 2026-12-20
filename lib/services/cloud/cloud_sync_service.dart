@@ -588,6 +588,9 @@ class CloudSyncService extends ChangeNotifier {
         return;
       }
 
+      // Stopped while the upload was planned (a shop switch swaps the local
+      // data right after stopping): what was read may be another shop's.
+      if (gen != _generation) return;
       await _commit(shopId, state, plan.writes, settings);
       state.pushWatermarkMs = math.max(
         state.pushWatermarkMs ?? 0,

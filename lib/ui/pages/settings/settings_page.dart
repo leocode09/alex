@@ -14,6 +14,7 @@ import '../../../providers/account_provider.dart';
 import '../../../services/cloud/firestore_paths.dart';
 import '../../../services/cloud/user_auth_service.dart';
 import 'change_password_dialog.dart';
+import 'widgets/shop_switcher.dart';
 import '../../../services/pin_service.dart';
 import '../../../services/pin_state.dart';
 import '../../../models/license_policy.dart';
@@ -49,6 +50,7 @@ class SettingsPage extends ConsumerWidget {
           child: ListView(
             padding: const EdgeInsets.all(AppTokens.space3),
             children: [
+              const ShopSwitcher(),
               _buildSectionHeader(context, 'General'),
               if (available('/hardware'))
                 _buildSettingTile(
@@ -80,7 +82,8 @@ class SettingsPage extends ConsumerWidget {
                   onTap: () async {
                     if (await PinProtection.requirePinIfNeeded(
                       context,
-                      isRequired: () => PinService().isPinRequired(PinKeys.dataSync),
+                      isRequired: () =>
+                          PinService().isPinRequired(PinKeys.dataSync),
                       title: 'LAN Manager',
                       subtitle: 'Enter PIN to manage LAN',
                     )) {
@@ -121,7 +124,8 @@ class SettingsPage extends ConsumerWidget {
                   onTap: () async {
                     if (await PinProtection.requirePinIfNeeded(
                       context,
-                      isRequired: () => PinService().isPinRequired(PinKeys.dataSync),
+                      isRequired: () =>
+                          PinService().isPinRequired(PinKeys.dataSync),
                       title: 'Cloud Sync',
                       subtitle: 'Enter PIN to manage cloud sync',
                     )) {
@@ -178,26 +182,26 @@ class SettingsPage extends ConsumerWidget {
                   ),
                 ),
               if (available('/customers'))
-              _buildSettingTile(
-                context,
-                'Customers',
-                'Amount due, store credit and rewards',
-                Icons.dashboard_outlined,
-                onTap: () async {
-                  if (await PinProtection.requirePinIfNeeded(
-                    context,
-                    isRequired: () =>
-                        PinService().isPinRequired(PinKeys.viewCustomers),
-                    title: 'Customer Management',
-                    subtitle: 'Enter PIN to view customer management',
-                  )) {
-                    if (!context.mounted) {
-                      return;
+                _buildSettingTile(
+                  context,
+                  'Customers',
+                  'Amount due, store credit and rewards',
+                  Icons.dashboard_outlined,
+                  onTap: () async {
+                    if (await PinProtection.requirePinIfNeeded(
+                      context,
+                      isRequired: () =>
+                          PinService().isPinRequired(PinKeys.viewCustomers),
+                      title: 'Customer Management',
+                      subtitle: 'Enter PIN to view customer management',
+                    )) {
+                      if (!context.mounted) {
+                        return;
+                      }
+                      context.push('/customers');
                     }
-                    context.push('/customers');
-                  }
-                },
-              ),
+                  },
+                ),
               const SizedBox(height: AppTokens.space4),
               _buildSectionHeader(context, 'Account & Security'),
               if (account.isAwaitingOwnerApproval)
@@ -222,14 +226,14 @@ class SettingsPage extends ConsumerWidget {
                       : null,
                 ),
               _buildSettingTile(
-                  context,
-                  'Security',
-                  account.isStaff
-                      ? 'Your password. The PIN is set by your shop owner'
-                      : 'PIN and passwords',
-                  Icons.lock_outline,
-                  onTap: () => _showSecurityOptions(context, account, pin),
-                ),
+                context,
+                'Security',
+                account.isStaff
+                    ? 'Your password. The PIN is set by your shop owner'
+                    : 'PIN and passwords',
+                Icons.lock_outline,
+                onTap: () => _showSecurityOptions(context, account, pin),
+              ),
               const SizedBox(height: AppTokens.space4),
               _buildSectionHeader(context, 'App Preferences'),
               _buildSettingTile(
@@ -277,12 +281,12 @@ class SettingsPage extends ConsumerWidget {
               const SizedBox(height: AppTokens.space4),
               _buildSectionHeader(context, 'Data Management'),
               _buildSettingTile(
-                  context,
-                  'Clear All Data',
-                  'Remove all products, sales, and settings',
-                  Icons.delete_sweep_outlined,
-                  onTap: () => _showClearDataDialog(context),
-                ),
+                context,
+                'Clear All Data',
+                'Remove all products, sales, and settings',
+                Icons.delete_sweep_outlined,
+                onTap: () => _showClearDataDialog(context),
+              ),
               // A local-only install (no cloud) has no account to leave.
               if (!account.firebaseUnavailable) ...[
                 const SizedBox(height: AppTokens.space5),
@@ -397,8 +401,7 @@ class SettingsPage extends ConsumerWidget {
         ),
         onTap: onTap,
         onLongPress: onLongPress,
-        contentPadding:
-            const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+        contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
       ),
     );
   }
@@ -592,12 +595,10 @@ class SettingsPage extends ConsumerWidget {
                 showDialog<void>(
                   context: navigator.context,
                   barrierDismissible: false,
-                  builder: (_) =>
-                      const _BusyDialog(message: 'Clearing data…'),
+                  builder: (_) => const _BusyDialog(message: 'Clearing data…'),
                 );
                 try {
-                  await const LocalDataWiper()
-                      .wipe(acceptedUnsynced: unsynced);
+                  await const LocalDataWiper().wipe(acceptedUnsynced: unsynced);
                   navigator.pop(); // Close the progress dialog.
                   messenger.showSnackBar(
                     const SnackBar(content: Text('Data cleared on this phone')),

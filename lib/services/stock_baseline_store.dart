@@ -2,6 +2,8 @@ import 'dart:convert';
 
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'data_slot.dart';
+
 /// When this phone first received each product from sync, keyed by product
 /// id, as that record's `updatedAt`. Movements created at or before it are
 /// already included in the received stock (see StockReconciler). Entries
@@ -19,7 +21,7 @@ class StockBaselineStore {
     final cached = _cache;
     if (cached != null) return Map.of(cached);
     final prefs = await SharedPreferences.getInstance();
-    final raw = prefs.getString(_prefsKey);
+    final raw = prefs.getString(DataSlot.key(_prefsKey));
     final map = <String, DateTime>{};
     if (raw != null) {
       try {
@@ -34,11 +36,14 @@ class StockBaselineStore {
     return Map.of(map);
   }
 
+  /// Drops the in-memory copy (the data slot changed).
+  void resetCache() => _cache = null;
+
   /// Forgets every baseline (local data wiped).
   Future<void> clear() async {
     _cache = <String, DateTime>{};
     final prefs = await SharedPreferences.getInstance();
-    await prefs.remove(_prefsKey);
+    await prefs.remove(DataSlot.key(_prefsKey));
   }
 
   Future<void> record(Map<String, DateTime> baselines) async {
@@ -50,7 +55,7 @@ class StockBaselineStore {
     _cache = map;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(
-      _prefsKey,
+      DataSlot.key(_prefsKey),
       jsonEncode({
         for (final e in map.entries) e.key: e.value.millisecondsSinceEpoch,
       }),

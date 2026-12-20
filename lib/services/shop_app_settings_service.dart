@@ -6,6 +6,7 @@ import '../models/shop_app_settings.dart';
 import '../utils/money_format.dart';
 import 'bonus_rule_service.dart';
 import 'cloud/account_service.dart';
+import 'data_slot.dart';
 
 /// Loads/saves shop settings locally first. Cloud upload happens in
 /// `CloudSyncService` (owner only, only when the stamped version changed);
@@ -35,27 +36,28 @@ class ShopAppSettingsService {
     Map<String, dynamic>? tax;
     Map<String, dynamic>? bonus;
 
-    final receiptJson = prefs.getString('receipt_settings');
+    final receiptJson = prefs.getString(DataSlot.key('receipt_settings'));
     if (receiptJson != null) {
       receipt = Map<String, dynamic>.from(jsonDecode(receiptJson) as Map);
     }
-    final taxJson = prefs.getString('tax_settings');
+    final taxJson = prefs.getString(DataSlot.key('tax_settings'));
     if (taxJson != null) {
       tax = Map<String, dynamic>.from(jsonDecode(taxJson) as Map);
     }
     bonus = {
-      'enabled':
-          prefs.getBool('bonus_rule_enabled') ?? BonusRule.defaults.enabled,
-      'windowDays': prefs.getInt('bonus_rule_window_days') ??
+      'enabled': prefs.getBool(DataSlot.key('bonus_rule_enabled')) ??
+          BonusRule.defaults.enabled,
+      'windowDays': prefs.getInt(DataSlot.key('bonus_rule_window_days')) ??
           BonusRule.defaults.windowDays,
-      'thresholdAmount': prefs.getDouble('bonus_rule_threshold') ??
-          BonusRule.defaults.thresholdAmount,
-      'bonusAmount':
-          prefs.getDouble('bonus_rule_bonus') ?? BonusRule.defaults.bonusAmount,
+      'thresholdAmount':
+          prefs.getDouble(DataSlot.key('bonus_rule_threshold')) ??
+              BonusRule.defaults.thresholdAmount,
+      'bonusAmount': prefs.getDouble(DataSlot.key('bonus_rule_bonus')) ??
+          BonusRule.defaults.bonusAmount,
     };
 
     final updatedAt = DateTime.tryParse(
-          prefs.getString(_updatedAtKey) ?? '',
+          prefs.getString(DataSlot.key(_updatedAtKey)) ?? '',
         ) ??
         DateTime.fromMillisecondsSinceEpoch(0);
 
@@ -83,14 +85,14 @@ class ShopAppSettingsService {
   /// shop's owner) wins. Used when this phone switches shops.
   Future<void> resetLocalVersion() async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.remove(_updatedAtKey);
+    await prefs.remove(DataSlot.key(_updatedAtKey));
   }
 
   Future<void> _writeLocal(ShopAppSettings settings) async {
     final prefs = await SharedPreferences.getInstance();
     if (settings.receipt != null) {
       await prefs.setString(
-        'receipt_settings',
+        DataSlot.key('receipt_settings'),
         jsonEncode(settings.receipt),
       );
       // Keep the provider-free formatter (printing, exports) in step even
@@ -99,33 +101,33 @@ class ShopAppSettingsService {
     }
     if (settings.tax != null) {
       await prefs.setString(
-        'tax_settings',
+        DataSlot.key('tax_settings'),
         jsonEncode(settings.tax),
       );
     }
     if (settings.bonus != null) {
       final bonus = settings.bonus!;
       await prefs.setBool(
-        'bonus_rule_enabled',
+        DataSlot.key('bonus_rule_enabled'),
         bonus['enabled'] as bool? ?? BonusRule.defaults.enabled,
       );
       await prefs.setInt(
-        'bonus_rule_window_days',
+        DataSlot.key('bonus_rule_window_days'),
         (bonus['windowDays'] as num?)?.toInt() ?? BonusRule.defaults.windowDays,
       );
       await prefs.setDouble(
-        'bonus_rule_threshold',
+        DataSlot.key('bonus_rule_threshold'),
         (bonus['thresholdAmount'] as num?)?.toDouble() ??
             BonusRule.defaults.thresholdAmount,
       );
       await prefs.setDouble(
-        'bonus_rule_bonus',
+        DataSlot.key('bonus_rule_bonus'),
         (bonus['bonusAmount'] as num?)?.toDouble() ??
             BonusRule.defaults.bonusAmount,
       );
     }
     await prefs.setString(
-      _updatedAtKey,
+      DataSlot.key(_updatedAtKey),
       settings.updatedAt.toIso8601String(),
     );
   }
@@ -149,7 +151,7 @@ class ShopAppSettingsService {
     }
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(
-      _updatedAtKey,
+      DataSlot.key(_updatedAtKey),
       (updatedAt ?? DateTime.now()).toIso8601String(),
     );
   }

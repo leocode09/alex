@@ -460,6 +460,42 @@ class PinService {
     }
   }
 
+  /// An owner is switching this phone to their shop [shopId]
+  /// (ShopSwitchService): takes that shop's PIN now, so the owner keeps
+  /// working (an unlocked session stays unlocked) instead of being sent to
+  /// create a PIN. [fetched] is the target's PIN doc as just read, or an
+  /// error offline (the cached copy is used then). A shop with no PIN yet
+  /// gets this phone's PIN and staff settings, without the other shop's
+  /// per-phone entries; it is published once the server confirmed the
+  /// shop has none. Never throws.
+  Future<void> prepareShopSwitch(
+      String shopId, ShopPinFetchResult fetched) async {
+    try {
+      await load();
+      final config =
+          fetched.config ?? await ShopPinService().loadCachedForStaff(shopId);
+      if (config != null) {
+        await _adopt(config, inherited: false, shopId: shopId);
+        return;
+      }
+      final pin = _pin;
+      if (!current.isPinSet || pin == null) return;
+      final layout = PinLayout(staffDefault: _layout.staffDefault);
+      await _storeLayout(layout);
+      await _storeShopPin(
+        pin: pin,
+        preferences: layout.effectiveFor(await thisDeviceId(), owner: true),
+        inherited: false,
+        shopId: shopId,
+      );
+      if (fetched.status == ShopPinLookup.missing && !fetched.fromCache) {
+        await _markPublishPending(shopId);
+      }
+    } catch (e) {
+      _debug('prepareShopSwitch failed: $e');
+    }
+  }
+
   /// A PIN bound to another shop (left over from a previous account on
   /// this phone) must never gate, unlock or be published for [account]'s
   /// shop. Kept only while its own publish is still pending.

@@ -8,6 +8,7 @@ import '../services/shop_app_settings_service.dart';
 import '../services/sync_event_bus.dart';
 import '../utils/money_format.dart';
 import 'sync_events_provider.dart';
+import '../services/data_slot.dart';
 
 class ReceiptSettings {
   /// Receipt header name. Blank (the default) prints the business name
@@ -83,8 +84,11 @@ class ReceiptSettings {
   /// for code that formats money before any page read the settings.
   static Future<void> restoreMoneyFormat() async {
     final prefs = await SharedPreferences.getInstance();
-    final json = prefs.getString(_prefsKey);
-    if (json == null) return;
+    final json = prefs.getString(DataSlot.key(_prefsKey));
+    if (json == null) {
+      MoneyFormat.current = MoneyFormat.defaults;
+      return;
+    }
     try {
       MoneyFormat.current = MoneyFormat.fromMap(
         Map<String, dynamic>.from(jsonDecode(json) as Map),
@@ -118,10 +122,12 @@ class ReceiptSettingsNotifier extends StateNotifier<ReceiptSettings> {
 
   Future<void> _loadSettings() async {
     final prefs = await SharedPreferences.getInstance();
-    final settingsJson = prefs.getString('receipt_settings');
-    if (settingsJson != null) {
-      state = ReceiptSettings.fromMap(jsonDecode(settingsJson));
-    }
+    final settingsJson = prefs.getString(DataSlot.key('receipt_settings'));
+    // A shop with no saved settings (just switched to) starts blank, never
+    // with the previous shop's header.
+    state = settingsJson == null
+        ? ReceiptSettings()
+        : ReceiptSettings.fromMap(jsonDecode(settingsJson));
   }
 
   Future<void> reloadFromDisk() => _loadSettings();
@@ -135,7 +141,8 @@ class ReceiptSettingsNotifier extends StateNotifier<ReceiptSettings> {
     }
     state = settings;
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString('receipt_settings', jsonEncode(settings.toMap()));
+    await prefs.setString(
+        DataSlot.key('receipt_settings'), jsonEncode(settings.toMap()));
     await ShopAppSettingsService().touchLocal();
     DataSyncTriggers.trigger(reason: 'receipt_settings_updated');
     return true;
