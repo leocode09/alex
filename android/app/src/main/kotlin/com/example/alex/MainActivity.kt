@@ -16,6 +16,7 @@ class MainActivity : FlutterActivity() {
 
     private var multicastLock: WifiManager.MulticastLock? = null
     private var bluetoothSync: BluetoothSync? = null
+    private var appInstaller: AppInstaller? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         // Before the engine and the Dart entrypoint: it reads the last run's
@@ -27,6 +28,7 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         bluetoothSync = BluetoothSync(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
+        appInstaller = AppInstaller(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, timeGuardChannelName)
             .setMethodCallHandler { call, result ->
@@ -61,6 +63,8 @@ class MainActivity : FlutterActivity() {
     override fun onDestroy() {
         bluetoothSync?.dispose()
         bluetoothSync = null
+        appInstaller?.dispose()
+        appInstaller = null
         releaseLanMulticastLock()
         super.onDestroy()
     }

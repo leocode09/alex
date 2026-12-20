@@ -23,7 +23,13 @@ class UpdateBannerHost extends StatelessWidget {
     final service = UpdateService.instance;
     return ListenableBuilder(
       listenable: Listenable.merge(
-        [service.ready, service.activity, UpdateBanner.dismissedVersion],
+        [
+          service.ready,
+          service.activity,
+          service.silentInstall,
+          service.installing,
+          UpdateBanner.dismissedVersion,
+        ],
       ),
       builder: (context, _) {
         final update = service.ready.value;
@@ -218,9 +224,26 @@ class _UpdateBannerState extends State<UpdateBanner> {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final foreground = scheme.onPrimaryContainer;
+    final service = UpdateService.instance;
+    final version = widget.update.version;
+    if (service.installing.value) {
+      return _Strip(
+        icon: Icons.downloading_rounded,
+        label: 'Updating ALEX to $version…',
+        footer: LinearProgressIndicator(
+          minHeight: 3,
+          backgroundColor: scheme.surfaceContainerHighest,
+        ),
+      );
+    }
+    // Android 12+: it installs itself once the app is left.
+    final automatic = service.silentInstall.value;
     return _Strip(
       icon: Icons.system_update_alt_rounded,
-      label: _hint ?? 'ALEX ${widget.update.version} is ready to install.',
+      label: _hint ??
+          (automatic
+              ? 'ALEX $version installs when you leave the app.'
+              : 'ALEX $version is ready to install.'),
       actions: [
         TextButton(
           onPressed: () =>
@@ -237,7 +260,7 @@ class _UpdateBannerState extends State<UpdateBanner> {
               borderRadius: BorderRadius.circular(AppTokens.radiusM),
             ),
           ),
-          child: const Text('Install'),
+          child: Text(automatic ? 'Update now' : 'Install'),
         ),
       ],
     );

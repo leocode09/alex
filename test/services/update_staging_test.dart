@@ -3,6 +3,8 @@ import 'dart:io';
 
 import 'package:alex/services/update_service.dart';
 import 'package:crypto/crypto.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -103,7 +105,8 @@ void main() {
     await s.pendingDownload;
     expect(s.ready.value, isNull);
     expect(s.activity.value.phase, UpdatePhase.failed);
-    expect(dir.listSync().whereType<File>().where((f) => f.path.endsWith('.apk')),
+    expect(
+        dir.listSync().whereType<File>().where((f) => f.path.endsWith('.apk')),
         isEmpty);
   });
 
@@ -141,5 +144,93 @@ void main() {
     expect(result.status, UpdateCheckStatus.error);
     expect(result.errorMessage, contains('invalid manifest'));
     expect(s.activity.value.phase, UpdatePhase.idle);
+  });
+
+  group('installs by itself', () {
+    const channel = MethodChannel('alex/installer');
+    late List<Map<Object?, Object?>> installs;
+    late bool silent;
+
+    setUp(() {
+      installs = [];
+      silent = true;
+      UpdateService.autoInstallAfter = const Duration(milliseconds: 10);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+        switch (call.method) {
+          case 'canInstallSilently':
+            return silent;
+          case 'install':
+            installs.add(call.arguments as Map<Object?, Object?>);
+            return 'committed';
+        }
+        return null;
+      });
+    });
+
+    tearDown(() {
+      UpdateService.autoInstallAfter = const Duration(seconds: 5);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+    });
+
+    Future<UpdateService> started() async {
+      final s = service(current: '1.0.0', manifestBody: manifest('1.1.0'));
+      addTearDown(s.debugStop);
+      await s.start();
+      await s.pendingDownload;
+      expect(s.ready.value?.version, '1.1.0');
+      return s;
+    }
+
+    Future<void> wait() =>
+        Future<void>.delayed(const Duration(milliseconds: 60));
+
+    test('a ready build installs once the app is left', () async {
+      final s = await started();
+      expect(s.silentInstall.value, isTrue);
+      expect(installs, isEmpty);
+
+      s.debugLifecycle(AppLifecycleState.paused);
+      await wait();
+      expect(installs, hasLength(1));
+      expect(installs.single['silentOnly'], isTrue);
+      expect(installs.single['path'], s.ready.value!.filePath);
+      expect(s.installing.value, isTrue);
+    });
+
+    test('coming back at once keeps the app running', () async {
+      final s = await started();
+      s.debugLifecycle(AppLifecycleState.paused);
+      s.debugLifecycle(AppLifecycleState.resumed);
+      await wait();
+      expect(installs, isEmpty);
+    });
+
+    test('when Android wants a confirmation, the banner offers it instead',
+        () async {
+      final s = await started();
+      s.debugLifecycle(AppLifecycleState.paused);
+      await wait();
+      await s.debugInstallStatus(-1);
+      expect(s.installing.value, isFalse);
+      expect(s.silentInstall.value, isFalse);
+
+      // Not retried on every trip to the background.
+      s.debugLifecycle(AppLifecycleState.resumed);
+      silent = true;
+      await wait();
+      s.debugLifecycle(AppLifecycleState.paused);
+      await wait();
+      expect(installs, hasLength(1));
+    });
+
+    test('Android before 12 waits for Install', () async {
+      silent = false;
+      final s = await started();
+      s.debugLifecycle(AppLifecycleState.paused);
+      await wait();
+      expect(installs, isEmpty);
+    });
   });
 }

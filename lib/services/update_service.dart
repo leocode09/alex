@@ -4,6 +4,8 @@ import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'package:http/http.dart' as http;
 import 'package:open_filex/open_filex.dart';
 import 'package:package_info_plus/package_info_plus.dart';
@@ -11,12 +13,18 @@ import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../repositories/json_blob_store.dart';
+import 'database_helper.dart';
 import 'diag/freeze_watch.dart';
 
 /// OTA-style self-updates: the app checks a published manifest for a newer
-/// build, downloads it in the background, verifies its SHA-256 against the
-/// manifest, and surfaces an Install banner when ready. Failures never stop
-/// the app; it always keeps running the current build.
+/// build (at start, on return to the app and every [silentCheckInterval]),
+/// downloads it in the background, verifies its SHA-256 against the
+/// manifest, and installs it by itself once the app has been left
+/// ([autoInstallAfter] in the background): on Android 12+ without any
+/// screen ([silentInstall], `AppInstaller.kt`). Where Android still asks,
+/// an Install banner offers it. Failures never stop the app; it always
+/// keeps running the current build.
 ///
 /// Android only. The manifest is served by the `alex-pos` Cloudflare Worker
 /// at `/updates/manifest.json` from R2 (see cloudflare/ and
@@ -63,9 +71,18 @@ class UpdateService {
   static const _lastCheckPrefKey = 'ota.last_check_ms';
   static const _legacyManifestUrlPrefKey = 'apk_updater.manifest_url';
 
-  /// Silent cold-start checks run at most this often; a manual check always
-  /// runs.
-  static const silentCheckInterval = Duration(hours: 6);
+  /// Silent checks run at most this often; a manual check always runs.
+  static const silentCheckInterval = Duration(minutes: 30);
+
+  /// How long the app stays in the background before a downloaded build
+  /// installs itself (installing closes the app).
+  static Duration autoInstallAfter = const Duration(seconds: 5);
+
+  static const MethodChannel _installer = MethodChannel('alex/installer');
+
+  /// PackageInstaller.STATUS_PENDING_USER_ACTION / STATUS_SUCCESS.
+  static const int _statusPendingUserAction = -1;
+  static const int _statusSuccess = 0;
 
   static const String defaultManifestUrl =
       'https://alex-pos.dimerw.workers.dev/updates/manifest.json';
@@ -86,6 +103,22 @@ class UpdateService {
 
   final ValueNotifier<UpdateActivity> activity =
       ValueNotifier<UpdateActivity>(UpdateActivity.idle);
+
+  /// Whether a ready build installs by itself, without Android asking
+  /// (Android 12+ and "Install unknown apps" allowed).
+  final ValueNotifier<bool> silentInstall = ValueNotifier<bool>(false);
+
+  /// True while an install was handed to Android.
+  final ValueNotifier<bool> installing = ValueNotifier<bool>(false);
+
+  AppLifecycleListener? _lifecycle;
+  Timer? _periodic;
+  Timer? _autoInstallTimer;
+  bool _background = false;
+
+  /// A version Android refused to install by itself: not retried on every
+  /// trip to the background.
+  String? _autoInstallFailedFor;
 
   /// The download running now, if any. A second check joins it.
   Future<void>? _download;
@@ -129,8 +162,8 @@ class UpdateService {
     final prefs = await SharedPreferences.getInstance();
     final ms = prefs.getInt(_lastCheckPrefKey);
     if (ms == null) return true;
-    final elapsed = DateTime.now()
-        .difference(DateTime.fromMillisecondsSinceEpoch(ms));
+    final elapsed =
+        DateTime.now().difference(DateTime.fromMillisecondsSinceEpoch(ms));
     // A clock set backwards makes elapsed negative: check again.
     return elapsed.isNegative || elapsed >= silentCheckInterval;
   }
@@ -140,12 +173,145 @@ class UpdateService {
   /// newer build silently.
   Future<void> start() async {
     if (!_supported || !_enabled) return;
+    _installer.setMethodCallHandler(_onInstallerCall);
+    _lifecycle ??= AppLifecycleListener(onStateChange: _onLifecycle);
+    _periodic ??= Timer.periodic(silentCheckInterval, (_) => _silentCheck());
+    ready.addListener(_scheduleAutoInstall);
+    await _refreshSilentInstall();
     try {
       await _restoreStagedBanner();
+    } catch (e) {
+      debugPrint('[update] restore failed: $e');
+    }
+    await _silentCheck();
+  }
+
+  @visibleForTesting
+  void debugLifecycle(AppLifecycleState state) => _onLifecycle(state);
+
+  @visibleForTesting
+  Future<void> debugInstallStatus(int status) =>
+      _onInstallerCall(MethodCall('installStatus', {'status': status}));
+
+  /// Stops the timers and the lifecycle listener [start] set up.
+  @visibleForTesting
+  void debugStop() {
+    _periodic?.cancel();
+    _periodic = null;
+    _autoInstallTimer?.cancel();
+    _autoInstallTimer = null;
+    _lifecycle?.dispose();
+    _lifecycle = null;
+    ready.removeListener(_scheduleAutoInstall);
+  }
+
+  Future<void> _silentCheck() async {
+    if (_download != null || installing.value) return;
+    try {
       if (!await _silentCheckDue()) return;
       await _check(userInitiated: false);
     } catch (e) {
       debugPrint('[update] silent check failed: $e');
+    }
+  }
+
+  void _onLifecycle(AppLifecycleState state) {
+    final background = state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached;
+    if (background == _background) return;
+    _background = background;
+    if (background) {
+      _scheduleAutoInstall();
+    } else {
+      _autoInstallTimer?.cancel();
+      _autoInstallTimer = null;
+      unawaited(_refreshSilentInstall());
+      unawaited(_silentCheck());
+    }
+  }
+
+  Future<void> _refreshSilentInstall() async {
+    try {
+      final can =
+          await _installer.invokeMethod<bool>('canInstallSilently') ?? false;
+      // A build Android refused to install by itself waits for Install.
+      final refused = _autoInstallFailedFor != null &&
+          _autoInstallFailedFor == ready.value?.version;
+      silentInstall.value = can && !refused;
+    } catch (_) {
+      silentInstall.value = false;
+    }
+  }
+
+  /// In the background with a build ready: install it shortly.
+  void _scheduleAutoInstall() {
+    final update = ready.value;
+    if (!_background || update == null || installing.value) return;
+    if (!silentInstall.value || _autoInstallFailedFor == update.version) {
+      return;
+    }
+    _autoInstallTimer?.cancel();
+    _autoInstallTimer = Timer(autoInstallAfter, () {
+      _autoInstallTimer = null;
+      unawaited(_autoInstall());
+    });
+  }
+
+  Future<void> _autoInstall() async {
+    final update = ready.value;
+    if (!_background || update == null || installing.value) return;
+    debugPrint('[update] installing ${update.version} in the background');
+    await _install(update, silentOnly: true);
+  }
+
+  /// Saves what is queued, then hands [update] to Android. Installing
+  /// replaces the app, so its process ends.
+  Future<bool> _install(ReadyUpdate update, {required bool silentOnly}) async {
+    installing.value = true;
+    try {
+      FreezeWatch.mark('update install ${update.version}');
+      await JsonBlobStore.flushAll();
+      await StorageHelper.drain();
+      await _installer.invokeMethod<String>('install', {
+        'path': update.filePath,
+        'silentOnly': silentOnly,
+      });
+      _installingVersion = update.version;
+      _installingSilently = silentOnly;
+      return true;
+    } catch (e) {
+      debugPrint('[update] install failed: $e');
+      installing.value = false;
+      if (silentOnly) {
+        _autoInstallFailedFor = update.version;
+        silentInstall.value = false;
+      }
+      return false;
+    }
+  }
+
+  String? _installingVersion;
+  bool _installingSilently = false;
+
+  Future<void> _onInstallerCall(MethodCall call) async {
+    if (call.method != 'installStatus') return;
+    final args = call.arguments;
+    final status = args is Map ? args['status'] as int? : null;
+    debugPrint(
+        '[update] install status $status ${args is Map ? args['message'] : ''}');
+    if (status == _statusSuccess) return; // The app is being replaced.
+    if (status == _statusPendingUserAction && !_installingSilently) {
+      // Android shows its confirmation; the user decides.
+      installing.value = false;
+      return;
+    }
+    installing.value = false;
+    if (_installingSilently) {
+      // Android wants the user to confirm (or refused): the banner offers
+      // the install instead.
+      _autoInstallFailedFor = _installingVersion;
+      silentInstall.value = false;
     }
   }
 
@@ -310,7 +476,8 @@ class UpdateService {
     }
   }
 
-  /// Opens the Android installer for the staged build.
+  /// Installs the staged build now (the app closes and comes back
+  /// updated), with Android's confirmation where it still asks.
   Future<ApplyResult> applyNow() async {
     final update = ready.value;
     if (update == null) return ApplyResult.nothingStaged;
@@ -318,6 +485,8 @@ class UpdateService {
       if (!await _ensureInstallPermission()) {
         return ApplyResult.permissionNeeded;
       }
+      if (await _install(update, silentOnly: false)) return ApplyResult.opened;
+      // No native installer: the system installer screen.
       final result = await OpenFilex.open(
         update.filePath,
         type: 'application/vnd.android.package-archive',
@@ -502,8 +671,7 @@ class UpdateService {
     }
   }
 
-  static Future<String> _hashFile(String path) =>
-      compute(hashFileSha256, path);
+  static Future<String> _hashFile(String path) => compute(hashFileSha256, path);
 
   @visibleForTesting
   static int compareVersions(String a, String b) {
@@ -511,10 +679,8 @@ class UpdateService {
       final plus = v.indexOf('+');
       final core = plus == -1 ? v : v.substring(0, plus);
       final build = plus == -1 ? '' : v.substring(plus + 1);
-      final parts = core
-          .split('.')
-          .map((s) => int.tryParse(s.trim()) ?? 0)
-          .toList();
+      final parts =
+          core.split('.').map((s) => int.tryParse(s.trim()) ?? 0).toList();
       while (parts.length < 3) {
         parts.add(0);
       }
@@ -624,8 +790,10 @@ class UpdateManifest {
       if (root is! Map<String, dynamic>) return null;
       final version = (root['version'] ?? root['runtimeVersion']) as String?;
       final platforms = root['platforms'];
-      final entry = platforms is Map<String, dynamic> ? platforms[platform] : null;
-      final launch = entry is Map<String, dynamic> ? entry['launchAsset'] : null;
+      final entry =
+          platforms is Map<String, dynamic> ? platforms[platform] : null;
+      final launch =
+          entry is Map<String, dynamic> ? entry['launchAsset'] : null;
       if (version == null || launch is! Map<String, dynamic>) return null;
       final url = launch['url'] as String?;
       final hash = launch['hash'] as String?;

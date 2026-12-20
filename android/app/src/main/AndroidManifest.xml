@@ -33,6 +33,9 @@
          Android's package installer without going through the Play Store.
          Users must grant "Install unknown apps" the first time. -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- Android 12+: ALEX installs its own updates without the confirmation
+         screen (AppInstaller.kt). -->
+    <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" />
 
     <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
     
@@ -67,6 +70,10 @@
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />
+
+        <receiver
+            android:name=".InstallResultReceiver"
+            android:exported="false" />
 
         <receiver
             android:name=".TimeGuardReceiver"
