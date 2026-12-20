@@ -225,7 +225,8 @@ class _UpdateBannerState extends State<UpdateBanner> {
     final scheme = Theme.of(context).colorScheme;
     final foreground = scheme.onPrimaryContainer;
     final service = UpdateService.instance;
-    final version = widget.update.version;
+    // "1.1.3", without the build code.
+    final version = widget.update.version.split('+').first;
     if (service.installing.value) {
       return _Strip(
         icon: Icons.downloading_rounded,

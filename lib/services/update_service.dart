@@ -84,8 +84,12 @@ class UpdateService {
   static const int _statusPendingUserAction = -1;
   static const int _statusSuccess = 0;
 
-  static const String defaultManifestUrl =
-      'https://alex-pos.dimerw.workers.dev/updates/manifest.json';
+  /// A test build may point elsewhere with
+  /// `--dart-define=ALEX_MANIFEST_URL=...`; releases never pass it.
+  static const String defaultManifestUrl = String.fromEnvironment(
+    'ALEX_MANIFEST_URL',
+    defaultValue: 'https://alex-pos.dimerw.workers.dev/updates/manifest.json',
+  );
 
   /// Where releases lived before Cloudflare. A saved override equal to one
   /// of these is treated as "use the default", so phones follow the move.
