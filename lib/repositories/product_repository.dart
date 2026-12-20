@@ -564,6 +564,51 @@ class ProductRepository {
         }
       });
 
+  /// Records a correction of an earlier movement (an undo or an edit on
+  /// the stock sheet): a stock change of [delta] with [reason] and
+  /// [referenceId], or, when [delta] is zero, a movement without a change
+  /// that still marks the earlier one as corrected.
+  Future<void> recordStockCorrection(
+    String productId, {
+    required int delta,
+    required String reason,
+    required String referenceId,
+    String? note,
+  }) =>
+      _locked(() async {
+        if (delta != 0) {
+          await applyStockChanges(
+            {productId: delta},
+            reason: reason,
+            referenceId: referenceId,
+            note: note,
+          );
+          return;
+        }
+        final product = await getProductById(productId);
+        if (product == null) {
+          throw StockOperationException('Product not found: $productId');
+        }
+        final saved = await _inventoryMovementRepo.addMovement(
+          InventoryMovement(
+            id: _uuid.v4(),
+            productId: product.id,
+            productName: product.name,
+            delta: 0,
+            stockBefore: product.stock,
+            stockAfter: product.stock,
+            reason: reason,
+            referenceId: referenceId,
+            note: note,
+            unitPrice: product.price,
+            unitCost: product.costPrice,
+          ),
+        );
+        if (!saved) {
+          throw const StockOperationException('Failed to save the correction.');
+        }
+      });
+
   /// Puts [counted] whole packages in each package of the product and the
   /// rest of its stock in loose units. Left alone when the packages hold
   /// more than the stock. Stock does not change. Call inside the lock.

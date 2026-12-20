@@ -14,6 +14,23 @@ const String stockSheetCountReason = 'count';
 /// Reason recorded when a delivery is added from the daily stock sheet.
 const String stockSheetDeliveryReason = 'delivery';
 
+/// Reference id of the movement that undoes movement `<id>`: `undo:<id>`.
+const String sheetUndoPrefix = 'undo:';
+
+/// Reference id of a movement that corrects delivery `<id>`: `edit:<id>`.
+const String sheetEditPrefix = 'edit:';
+
+/// Reason of the movement that undoes a count. Not a variance: the
+/// reconciler applies it as a plain change after the count it undoes.
+const String stockSheetUndoCountReason = 'undo_count';
+
+/// Ids of the movements undone in [movements].
+Set<String> undoneMovementIds(Iterable<InventoryMovement> movements) => {
+      for (final m in movements)
+        if (m.referenceId?.startsWith(sheetUndoPrefix) ?? false)
+          m.referenceId!.substring(sheetUndoPrefix.length),
+    };
+
 /// One product on one day of the daily stock sheet.
 class StockSheetCell {
   const StockSheetCell({
@@ -105,6 +122,7 @@ class StockSheet {
       byProduct.putIfAbsent(movement.productId, () => []).add(movement);
     }
 
+    final undone = undoneMovementIds(movements);
     var soldToday = 0;
     var deliveredToday = 0;
     final rows = <StockSheetRow>[];
@@ -139,7 +157,9 @@ class StockSheet {
         } else if (movement.reason.startsWith('sale')) {
           sold[index] -= movement.delta;
         }
-        if (movement.isVariance) counted[index] = true;
+        if (movement.isVariance && !undone.contains(movement.id)) {
+          counted[index] = true;
+        }
       }
 
       final createdMs = product.createdAt.millisecondsSinceEpoch;

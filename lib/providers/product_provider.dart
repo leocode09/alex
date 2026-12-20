@@ -121,9 +121,8 @@ final inventoryTotalUnitsProvider = FutureProvider<int>((ref) async {
 final inventoryLowStockItemsProvider =
     FutureProvider<List<Product>>((ref) async {
   final products = await ref.watch(productsProvider.future);
-  final lowStock =
-      products.where((p) => StockLevels.isLow(p.stock)).toList()
-        ..sort((a, b) => a.stock.compareTo(b.stock));
+  final lowStock = products.where((p) => StockLevels.isLow(p.stock)).toList()
+    ..sort((a, b) => a.stock.compareTo(b.stock));
   return lowStock;
 });
 
@@ -306,6 +305,32 @@ class ProductNotifier extends StateNotifier<AsyncValue<void>> {
       state = const AsyncValue.data(null);
       _invalidateProductCaches(productId: productId);
       DataSyncTriggers.trigger(reason: 'product_variance_recorded');
+      return true;
+    } catch (e, stack) {
+      state = AsyncValue.error(e, stack);
+      return false;
+    }
+  }
+
+  Future<bool> recordStockCorrection(
+    String productId, {
+    required int delta,
+    required String reason,
+    required String referenceId,
+    String? note,
+  }) async {
+    state = const AsyncValue.loading();
+    try {
+      await repository.recordStockCorrection(
+        productId,
+        delta: delta,
+        reason: reason,
+        referenceId: referenceId,
+        note: note,
+      );
+      state = const AsyncValue.data(null);
+      _invalidateProductCaches(productId: productId);
+      DataSyncTriggers.trigger(reason: 'product_stock_corrected');
       return true;
     } catch (e, stack) {
       state = AsyncValue.error(e, stack);

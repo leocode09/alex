@@ -6,6 +6,7 @@ import 'package:alex/ui/design_system/widgets/app_search_field.dart';
 import 'package:alex/ui/pages/inventory/stock_sheet_page.dart';
 import 'package:alex/ui/themes/app_theme.dart';
 import 'package:alex/models/sale.dart';
+import 'package:alex/providers/inventory_movement_provider.dart';
 import 'package:alex/providers/printer_provider.dart';
 import 'package:alex/providers/sale_provider.dart';
 import 'package:alex/services/printer_service.dart';
@@ -79,34 +80,62 @@ void main() {
     });
   }
 
-  testWidgets("today's delivery can be edited", (tester) async {
+  testWidgets("today's entries open to edit or undo", (tester) async {
     SharedPreferences.setMockInitialValues(<String, Object>{});
     await tester.binding.setSurfaceSize(const Size(420, 900));
     addTearDown(() => tester.binding.setSurfaceSize(null));
 
     await tester.pumpWidget(
       ProviderScope(
-        overrides: [stockSheetProvider.overrideWith((ref) async => sheet)],
+        overrides: [
+          stockSheetProvider.overrideWith((ref) async => sheet),
+          inventoryMovementsProvider.overrideWith((ref) async => [
+                InventoryMovement(
+                  id: 'm1',
+                  productId: 'p1',
+                  productName: 'Soap',
+                  delta: 4,
+                  stockBefore: 26,
+                  stockAfter: 30,
+                  reason: stockSheetDeliveryReason,
+                  createdAt: now,
+                ),
+              ]),
+          salesProvider.overrideWith((ref) async => <Sale>[]),
+        ],
         child: MaterialApp(
             theme: AppTheme.lightTheme, home: const StockSheetPage()),
       ),
     );
     await tester.pump();
 
-    // Rice had no delivery today: nothing to edit.
+    // Rice had nothing today.
     await tester.tap(find.text('Rice').last);
     await tester.pump();
-    expect(find.widgetWithText(OutlinedButton, '+4'), findsNothing);
+    expect(find.byKey(const ValueKey('stock-sheet-history')), findsNothing);
 
     await tester.tap(find.text('Soap'));
     await tester.pump();
-    await tester.tap(find.widgetWithText(OutlinedButton, '+4'));
+    await tester.tap(find.byKey(const ValueKey('stock-sheet-history')));
     await tester.pumpAndSettle();
-    expect(find.text('Edit delivery'), findsOneWidget);
-    expect(find.widgetWithText(TextField, 'Delivered today'), findsOneWidget);
+    expect(find.text('Delivery +4'), findsOneWidget);
+    expect(find.byKey(const ValueKey('sheet-entry-undo-0')), findsOneWidget);
+
+    // Edit opens the delivery as it was typed, against the stock before.
+    await tester.tap(find.byKey(const ValueKey('sheet-entry-edit-0')));
+    await tester.pumpAndSettle();
+    expect(find.text('Edit Soap'), findsOneWidget);
+    expect(find.text('In stock 26'), findsOneWidget);
+    expect(
+        tester
+            .widget<TextField>(find.byKey(const ValueKey('stock-entry-value')))
+            .controller!
+            .text,
+        '4');
+    expect(find.byKey(const ValueKey('stock-entry-mode')), findsNothing);
     await tester.tap(find.text('Cancel'));
     await tester.pumpAndSettle();
-    expect(find.text('Edit delivery'), findsNothing);
+    expect(find.text('Edit Soap'), findsNothing);
     expect(tester.takeException(), isNull);
   });
 
@@ -280,6 +309,10 @@ void main() {
       (tester) async {
     await pumpPacked(tester);
     expect(find.text('Drink'), findsOneWidget);
+    // Folded until the product is picked.
+    expect(find.text('Crate (24)'), findsNothing);
+    await tester.tap(find.text('Drink'));
+    await tester.pump();
     expect(find.text('Crate (24)'), findsOneWidget);
     expect(find.text('Single'), findsOneWidget);
     expect(textOf(tester, 'today|p1|crate'), '1');

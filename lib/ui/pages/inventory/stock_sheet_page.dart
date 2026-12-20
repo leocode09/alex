@@ -1,5 +1,4 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 import 'package:uuid/uuid.dart';
@@ -8,6 +7,7 @@ import '../../../helpers/license_gate.dart';
 import '../../../models/license_policy.dart';
 import '../../../helpers/pin_protection.dart';
 import '../../../models/product.dart';
+import '../../../models/inventory_movement.dart';
 import '../../../models/sale.dart';
 import '../../../providers/inventory_movement_provider.dart';
 import '../../../providers/product_provider.dart';
@@ -17,6 +17,7 @@ import '../../../services/identity_label.dart';
 import '../../../services/pin_service.dart';
 import '../../../services/sale_ledger_service.dart';
 import '../../../services/stock_sheet.dart';
+import '../../../services/stock_sheet_history.dart';
 import '../../../services/stock_sheet_sales.dart';
 import '../../../utils/money_format.dart';
 import '../../design_system/app_theme_extensions.dart';
@@ -98,24 +99,28 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
   /// Show only products that are low or out of stock.
   bool _lowOnly = false;
 
-  // Memoised on (rows, query, low only) so a selection tap doesn't refilter.
+  // Memoised on (rows, query, low only, selection).
   List<StockSheetRow>? _filterInput;
   String? _filterQuery;
   bool? _filterLowOnly;
+  String? _filterSelected;
   List<_SheetLine> _lines = const [];
 
   /// Lines of the rows whose product matches the search
   /// ([productMatchesQuery]: name, barcode, SKU or category) and, with
-  /// [_lowOnly], needs reordering; each product's packages under it.
+  /// [_lowOnly], needs reordering; the selected product's packages under
+  /// it (the others stay one line each).
   List<_SheetLine> _filter(List<StockSheetRow> rows) {
     if (identical(rows, _filterInput) &&
         _query == _filterQuery &&
-        _lowOnly == _filterLowOnly) {
+        _lowOnly == _filterLowOnly &&
+        _selectedProductId == _filterSelected) {
       return _lines;
     }
     _filterInput = rows;
     _filterQuery = _query;
     _filterLowOnly = _lowOnly;
+    _filterSelected = _selectedProductId;
     final lines = <_SheetLine>[];
     var index = 0;
     for (final row in rows) {
@@ -124,7 +129,9 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
       }
       if (_lowOnly && !StockLevels.needsReorder(row.product.stock)) continue;
       lines.add(_SheetLine(row, index));
-      final packages = sheetPackages(row.product);
+      final packages = row.product.id == _selectedProductId
+          ? sheetPackages(row.product)
+          : const <ProductPackage>[];
       if (packages.isNotEmpty) {
         for (final pkg in packages) {
           lines.add(_SheetLine(row, index, pkg));
@@ -208,6 +215,28 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
     return allowed;
   }
 
+  /// Set once the receipt edit / delete PIN has been entered.
+  bool _receiptsUnlocked = false;
+
+  /// Changing a receipt recorded earlier: the sales license and the
+  /// receipt edit or delete PIN, once per visit.
+  Future<bool> _ensureCanChangeSales() async {
+    if (_receiptsUnlocked) return true;
+    if (!await LicenseGate.ensure(context, FeatureKey.sales)) return false;
+    if (!mounted) return false;
+    final pins = PinService();
+    final allowed = await PinProtection.requirePinIfNeeded(
+      context,
+      isRequired: () async =>
+          await pins.isPinRequired(PinKeys.editReceipt) ||
+          await pins.isPinRequired(PinKeys.deleteReceipt),
+      title: 'Stock Sheet',
+      subtitle: 'Enter PIN to change sales',
+    );
+    if (allowed) _receiptsUnlocked = true;
+    return allowed;
+  }
+
   void _showMessage(String message) {
     if (!mounted) return;
     ScaffoldMessenger.of(context)
@@ -264,13 +293,15 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
     final outcome = StockSheetSales.count(product,
         packages: q.packages, singles: q.singles);
     final selling = entry.asSale && outcome.sold;
-    if (selling && !await _sell(product, outcome.lines)) return;
+    // The count points at its sale, so both are edited or undone as one.
+    final saleId = const Uuid().v4();
+    if (selling && !await _sell(product, outcome.lines, id: saleId)) return;
     final packages = sheetPackages(product);
     final saved = await notifier.recordProductVariance(
       product.id,
       countedStock: q.units,
       reasonCode: stockSheetCountReason,
-      referenceId: _reference(),
+      referenceId: selling ? saleId : _reference(),
       note: outcome.sold && !selling
           ? 'Daily stock sheet: lost'
           : 'Daily stock sheet',
@@ -293,7 +324,8 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
   }
 
   /// Records [lines] of [product] as one cash sale, paid in full.
-  Future<bool> _sell(Product product, List<SaleItem> lines) async {
+  Future<bool> _sell(Product product, List<SaleItem> lines,
+      {String? id}) async {
     if (lines.isEmpty) return true;
     if (!await _ensureCanSell()) return false;
     final ledger = SaleLedgerService(
@@ -304,7 +336,7 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
       await IdentityLabel.initialize();
       final total = lines.fold(0.0, (sum, l) => sum + l.subtotal);
       await ledger.commitSale(Sale(
-        id: const Uuid().v4(),
+        id: id ?? const Uuid().v4(),
         items: lines,
         total: total,
         paymentMethod: kPaymentCash,
@@ -348,54 +380,200 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
     return saved;
   }
 
-  /// Corrects today's delivered quantity for [product] (currently
-  /// [current]) by recording the difference as another delivery movement,
-  /// so the change syncs like any other stock change.
-  Future<void> _editDelivery(Product product, int current) async {
-    if (!await _ensureUnlocked() || !mounted) return;
-    final int? total;
-    if (countablePackages(product).isEmpty) {
-      total = await showDialog<int>(
-        context: context,
-        builder: (_) => _EditDeliveryDialog(product: product, current: current),
-      );
-    } else {
-      final quantity = await showPackageQuantityDialog(
-        context,
-        product: product,
-        title: 'Edit delivery',
-        message: 'Delivered today: $current units. Type the whole of '
-            "today's delivery; stock changes by the difference.",
-        unitsLabel: 'Delivered today',
-        totalText: (t) => 'Delivered today: $t units',
-        confirmLabel: 'Save',
-        allowZero: true,
-      );
-      total = quantity?.units;
-    }
-    if (total == null || total == current || !mounted) return;
-    final delta = total - current;
-    if (product.stock + delta < 0) {
-      _showMessage('Only ${product.stock} ${product.name} left in stock, '
-          "so today's delivery can't go below ${current - product.stock}.");
-      return;
-    }
-    final saved =
-        await ref.read(productNotifierProvider.notifier).applyStockChanges(
-      {product.id: delta},
-      syncReason: 'product_delivery_edited',
-      movementReason: stockSheetDeliveryReason,
-      referenceId: _reference(),
-      note: 'Delivery corrected from $current to $total',
+  void _refreshData() {
+    if (!mounted) return;
+    ref.invalidate(productsProvider);
+    ref.invalidate(salesProvider);
+    ref.invalidate(inventoryMovementsProvider);
+  }
+
+  // Watched in [build], for today's entries.
+  List<InventoryMovement>? _movements;
+  List<Sale>? _sales;
+
+  /// What was recorded today for [product] (counts, sales, deliveries).
+  List<SheetEntry> _entriesFor(Product product) {
+    final movements = _movements;
+    final sales = _sales;
+    if (movements == null || sales == null) return const [];
+    return StockSheetHistory.of(
+      product: product,
+      movements: movements,
+      sales: sales,
+      day: DateTime.now(),
     );
-    _showMessage(saved
-        ? "${product.name}: today's delivery is now $total."
-        : 'Could not change the delivery for ${product.name}.');
+  }
+
+  /// Today's entries of [product], each to edit or undo.
+  Future<void> _openHistory(Product product, List<SheetEntry> entries) async {
+    final picked = await showModalBottomSheet<(SheetEntry, bool)>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (_) => _HistorySheet(product: product, entries: entries),
+    );
+    if (picked == null || !mounted) return;
+    final (entry, edit) = picked;
+    if (edit) {
+      await _editEntry(product, entry);
+    } else {
+      await _undoEntry(product, entry);
+    }
+  }
+
+  Future<bool> _ensureCanChange(SheetEntry entry) async {
+    if (entry.sale != null && !await _ensureCanChangeSales()) return false;
+    if (!mounted) return false;
+    if (entry.movement != null && !await _ensureUnlocked()) return false;
+    return mounted;
+  }
+
+  /// Replaces [product]'s lines on [sale] with [newLines] (none: they
+  /// are removed, and an empty receipt is deleted). Stock follows.
+  Future<bool> _changeSale(
+      Sale sale, Product product, List<SaleItem> newLines) async {
+    final ledger = SaleLedgerService(
+      productRepository: ref.read(productRepositoryProvider),
+      saleRepository: ref.read(saleRepositoryProvider),
+    );
+    final items = StockSheetHistory.replaceLines(sale, product, newLines);
+    try {
+      if (items.isEmpty) {
+        await ledger.deleteSale(sale);
+      } else {
+        await ledger.updateSaleItems(sale, items);
+      }
+    } catch (e) {
+      _showMessage(e is SaleLedgerException
+          ? e.message
+          : 'Could not change the sale of ${product.name}.');
+      return false;
+    } finally {
+      _refreshData();
+    }
+    return true;
+  }
+
+  /// Undoes [entry] after asking.
+  Future<void> _undoEntry(Product product, SheetEntry entry) async {
+    if (!await _ensureCanChange(entry) || !mounted) return;
+    final after = StockSheetHistory.without(product, entry);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Undo?'),
+        content: Text('${_HistorySheet.title(entry)}\n'
+            'Stock ${product.stock} → ${after.stock}'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            key: const ValueKey('sheet-undo-confirm'),
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('Undo'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    if (await _reverse(product, entry)) {
+      _showMessage('${product.name}: undone.');
+    }
+  }
+
+  /// Takes [entry] back: its receipt lines, then its stock change.
+  Future<bool> _reverse(Product product, SheetEntry entry) async {
+    final sale = entry.sale;
+    if (sale != null && !await _changeSale(sale, product, const [])) {
+      return false;
+    }
+    final movement = entry.movement;
+    if (movement == null) return true;
+    final isCount = entry.kind == SheetEntryKind.count;
+    final saved =
+        await ref.read(productNotifierProvider.notifier).recordStockCorrection(
+              product.id,
+              delta: isCount ? -movement.delta : -entry.units,
+              reason: isCount ? stockSheetUndoCountReason : movement.reason,
+              referenceId: '$sheetUndoPrefix${movement.id}',
+              note: isCount ? 'Count undone' : 'Delivery undone',
+            );
+    _refreshData();
+    if (!saved) {
+      _showMessage(isCount
+          ? 'Could not undo the count of ${product.name}.'
+          : 'Only ${product.stock} ${product.name} in stock: '
+              'the delivery cannot be undone.');
+    }
+    return saved;
+  }
+
+  /// Opens [entry] in the dialog, against the product as it was before
+  /// it, and records the change.
+  Future<void> _editEntry(Product product, SheetEntry entry) async {
+    if (!await _ensureCanChange(entry) || !mounted) return;
+    final before = StockSheetHistory.without(product, entry);
+    final (packages, singles) = StockSheetHistory.initialFor(before, entry);
+    final mode = switch (entry.kind) {
+      SheetEntryKind.count => StockEntryMode.count,
+      SheetEntryKind.sale => StockEntryMode.sold,
+      SheetEntryKind.delivery => StockEntryMode.delivery,
+    };
+    final edited = await showStockEntryDialog(
+      context,
+      product: before,
+      mode: mode,
+      editing: true,
+      initialPackages: packages,
+      initialSingles: singles,
+      initialAsSale: !(entry.sale == null && entry.countChange < 0),
+    );
+    if (edited == null || !mounted) return;
+    final q = edited.quantity;
+    switch (entry.kind) {
+      case SheetEntryKind.sale:
+        final lines = StockSheetSales.sold(before,
+                packages: q.packages, singles: q.singles)
+            .lines;
+        if (await _changeSale(entry.sale!, product, lines)) {
+          _showMessage('${product.name}: sale changed.');
+        }
+      case SheetEntryKind.delivery:
+        final movement = entry.movement!;
+        final delta = q.units - entry.units;
+        if (delta == 0) return;
+        final saved = await ref
+            .read(productNotifierProvider.notifier)
+            .recordStockCorrection(
+              product.id,
+              delta: delta,
+              reason: movement.reason,
+              referenceId: '$sheetEditPrefix${movement.id}',
+              note: 'Delivery changed from ${entry.units} to ${q.units}',
+            );
+        _refreshData();
+        _showMessage(saved
+            ? '${product.name}: delivery is now ${q.units}.'
+            : 'Only ${product.stock} ${product.name} in stock: '
+                'the delivery cannot go below ${entry.units - product.stock}.');
+      case SheetEntryKind.count:
+        // A count is redone: the old one undone, the new one recorded.
+        if (!await _reverse(product, entry)) return;
+        final fresh = await ref
+            .read(productRepositoryProvider)
+            .getProductById(product.id);
+        if (fresh == null || !mounted) return;
+        await _saveCount(fresh, edited);
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     final sheetAsync = ref.watch(stockSheetProvider);
+    _movements = ref.watch(inventoryMovementsProvider).valueOrNull;
+    _sales = ref.watch(salesProvider).valueOrNull;
     final dayCount = ref.watch(stockSheetDayCountProvider);
 
     return Scaffold(
@@ -566,9 +744,9 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
         _ActionBar(
           key: const ValueKey('stock-sheet-delivery'),
           product: selected?.product,
-          deliveredToday: selected?.cells.last.delivered ?? 0,
+          entries: selected == null ? const [] : _entriesFor(selected.product),
           onEntry: (mode) => _openEntry(selected!.product, mode),
-          onEdit: (current) => _editDelivery(selected!.product, current),
+          onHistory: (entries) => _openHistory(selected!.product, entries),
           onClose: () => setState(() => _selectedProductId = null),
         ),
       ],
@@ -639,6 +817,7 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
                       }
                       return _ProductNameCell(
                         product: product,
+                        hasPackages: sheetPackages(product).isNotEmpty,
                         background: stripe(line),
                         selected: product.id == _selectedProductId,
                         onTap: () => select(product.id),
@@ -798,6 +977,8 @@ class _HowItWorksDialog extends StatelessWidget {
                 'Counted that day.'),
             line(Icon(Icons.receipt_long_outlined, color: extras.muted),
                 "Tap a day's date for its receipt."),
+            line(Icon(Icons.history, color: extras.muted),
+                'Edit or undo what was recorded today.'),
           ],
         ),
       ),
@@ -854,12 +1035,16 @@ class _PackageNameCell extends StatelessWidget {
 class _ProductNameCell extends StatelessWidget {
   const _ProductNameCell({
     required this.product,
+    required this.hasPackages,
     required this.background,
     required this.selected,
     required this.onTap,
   });
 
   final Product product;
+
+  /// Its packages open under it when it is selected.
+  final bool hasPackages;
   final Color? background;
   final bool selected;
   final VoidCallback onTap;
@@ -914,6 +1099,12 @@ class _ProductNameCell extends StatelessWidget {
                   ),
                 ),
               ),
+              if (hasPackages)
+                Icon(
+                  selected ? Icons.expand_less : Icons.expand_more,
+                  size: 16,
+                  color: extras.muted,
+                ),
             ],
           ),
         ),
@@ -1172,26 +1363,24 @@ class _PackageTodayCell extends StatelessWidget {
   }
 }
 
-/// The selected product's actions: count, sold, delivery (and today's
-/// delivery to correct).
+/// The selected product's actions: count, sold, delivery, and today's
+/// entries to edit or undo.
 class _ActionBar extends StatelessWidget {
   const _ActionBar({
     super.key,
     required this.product,
-    required this.deliveredToday,
+    required this.entries,
     required this.onEntry,
-    required this.onEdit,
+    required this.onHistory,
     required this.onClose,
   });
 
   final Product? product;
 
-  /// Units delivered today for [product]; when positive it can be edited.
-  final int deliveredToday;
+  /// What was recorded today for [product].
+  final List<SheetEntry> entries;
   final void Function(StockEntryMode mode) onEntry;
-
-  /// Opens the editor for today's delivered quantity.
-  final Future<void> Function(int current) onEdit;
+  final void Function(List<SheetEntry> entries) onHistory;
 
   /// Puts the product down (the bar goes back to its hint).
   final VoidCallback onClose;
@@ -1271,12 +1460,12 @@ class _ActionBar extends StatelessWidget {
                       style: TextStyle(color: extras.muted),
                     ),
                   ),
-                  if (deliveredToday > 0)
+                  if (entries.isNotEmpty)
                     OutlinedButton.icon(
-                      key: const ValueKey('stock-sheet-edit-delivery'),
-                      onPressed: () => onEdit(deliveredToday),
-                      icon: const Icon(Icons.edit_outlined, size: 16),
-                      label: Text('+$deliveredToday'),
+                      key: const ValueKey('stock-sheet-history'),
+                      onPressed: () => onHistory(entries),
+                      icon: const Icon(Icons.history, size: 16),
+                      label: Text('Today ${entries.length}'),
                     ),
                 ],
               ),
@@ -1290,7 +1479,7 @@ class _ActionBar extends StatelessWidget {
                         style: OutlinedButton.styleFrom(padding: compact),
                         onPressed: () => onEntry(StockEntryMode.count),
                         icon: const Icon(Icons.fact_check_outlined, size: 18),
-                        label: const Text('Count'),
+                        label: oneLine('Count'),
                       ),
                     ),
                     const SizedBox(width: AppTokens.space2),
@@ -1301,7 +1490,7 @@ class _ActionBar extends StatelessWidget {
                         onPressed: () => onEntry(StockEntryMode.sold),
                         icon:
                             const Icon(Icons.point_of_sale_outlined, size: 18),
-                        label: const Text('Sold'),
+                        label: oneLine('Sold'),
                       ),
                     ),
                     const SizedBox(width: AppTokens.space2),
@@ -1312,7 +1501,7 @@ class _ActionBar extends StatelessWidget {
                         onPressed: () => onEntry(StockEntryMode.delivery),
                         icon:
                             const Icon(Icons.local_shipping_outlined, size: 18),
-                        label: const Text('Delivery'),
+                        label: oneLine('Delivery'),
                       ),
                     ),
                   ],
@@ -1326,66 +1515,112 @@ class _ActionBar extends StatelessWidget {
   }
 }
 
-class _EditDeliveryDialog extends StatefulWidget {
-  const _EditDeliveryDialog({required this.product, required this.current});
+/// Today's entries of one product, newest first: tap one to edit it, or
+/// undo it. Pops `(entry, edit)`.
+class _HistorySheet extends StatelessWidget {
+  const _HistorySheet({required this.product, required this.entries});
 
   final Product product;
-  final int current;
+  final List<SheetEntry> entries;
 
-  @override
-  State<_EditDeliveryDialog> createState() => _EditDeliveryDialogState();
-}
+  /// "Counted 150", "Sold 2 case, 6 single", "Delivery +24".
+  static String title(SheetEntry entry) => switch (entry.kind) {
+        SheetEntryKind.count => 'Counted ${entry.units}',
+        SheetEntryKind.sale => 'Sold ${_describe(entry.lines)}',
+        SheetEntryKind.delivery => 'Delivery +${entry.units}',
+      };
 
-class _EditDeliveryDialogState extends State<_EditDeliveryDialog> {
-  late final TextEditingController _controller =
-      TextEditingController(text: '${widget.current}');
+  static String _describe(List<SaleItem> lines) => lines
+      .map((l) => l.packageName == null || l.packageName!.isEmpty
+          ? '${l.quantity}'
+          : '${l.quantity} ${l.packageName!.toLowerCase()}')
+      .join(', ');
 
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  void _save() {
-    final value = int.tryParse(_controller.text.trim());
-    if (value == null || value < 0) return;
-    Navigator.of(context).pop(value);
+  static String _detail(SheetEntry entry) {
+    final parts = <String>[
+      if (entry.lines.isNotEmpty && entry.kind == SheetEntryKind.count)
+        'sold ${entry.soldUnits}',
+      if (entry.lines.isNotEmpty) formatMoney(entry.amount),
+      if (entry.kind == SheetEntryKind.count && entry.lines.isEmpty)
+        entry.countChange < 0
+            ? 'lost ${-entry.countChange}'
+            : entry.countChange > 0
+                ? 'found ${entry.countChange}'
+                : 'matched',
+      DateFormat('HH:mm').format(entry.time),
+    ];
+    return parts.join(' · ');
   }
 
   @override
   Widget build(BuildContext context) {
-    return AlertDialog(
-      title: const Text('Edit delivery'),
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            'Total ${widget.product.name} delivered today. '
-            'Stock changes by the difference.',
-            style: TextStyle(color: context.appExtras.muted, fontSize: 13),
-          ),
-          const SizedBox(height: AppTokens.space3),
-          TextField(
-            controller: _controller,
-            autofocus: true,
-            keyboardType: TextInputType.number,
-            inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-            onSubmitted: (_) => _save(),
-            decoration: const InputDecoration(
-              labelText: 'Delivered today',
-              border: OutlineInputBorder(),
-            ),
-          ),
-        ],
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          child: const Text('Cancel'),
+    final extras = context.appExtras;
+    return SafeArea(
+      child: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxHeight: MediaQuery.sizeOf(context).height * 0.7,
         ),
-        FilledButton(onPressed: _save, child: const Text('Save')),
-      ],
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(
+                  AppTokens.space4, 0, AppTokens.space4, AppTokens.space2),
+              child: Text(
+                '${product.name} · Today',
+                style:
+                    const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+              ),
+            ),
+            Flexible(
+              child: ListView.builder(
+                shrinkWrap: true,
+                itemCount: entries.length,
+                itemBuilder: (context, i) {
+                  final entry = entries[i];
+                  return ListTile(
+                    key: ValueKey('sheet-entry-$i'),
+                    leading: Icon(
+                      switch (entry.kind) {
+                        SheetEntryKind.count => Icons.fact_check_outlined,
+                        SheetEntryKind.sale => Icons.point_of_sale_outlined,
+                        SheetEntryKind.delivery =>
+                          Icons.local_shipping_outlined,
+                      },
+                      color: extras.muted,
+                    ),
+                    title: Text(title(entry),
+                        maxLines: 1, overflow: TextOverflow.ellipsis),
+                    subtitle: Text(_detail(entry),
+                        maxLines: 1, overflow: TextOverflow.ellipsis),
+                    onTap: () => Navigator.of(context).pop((entry, true)),
+                    trailing: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        IconButton(
+                          key: ValueKey('sheet-entry-edit-$i'),
+                          tooltip: 'Edit',
+                          icon: const Icon(Icons.edit_outlined),
+                          onPressed: () =>
+                              Navigator.of(context).pop((entry, true)),
+                        ),
+                        IconButton(
+                          key: ValueKey('sheet-entry-undo-$i'),
+                          tooltip: 'Undo',
+                          icon: const Icon(Icons.undo),
+                          onPressed: () =>
+                              Navigator.of(context).pop((entry, false)),
+                        ),
+                      ],
+                    ),
+                  );
+                },
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }
