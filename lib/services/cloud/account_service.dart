@@ -784,8 +784,15 @@ class AccountService {
         _fireAndForget(
             _memberRef(shopId, uid).update({'displayName': name}), 'name');
         if (_current.isOwner) {
+          // Only the shop's own owner renames it: an owner member added to
+          // the shop (a support account) is not its ownerUid.
           _fireAndForget(
-              _shopRef(shopId).update({'ownerName': name}), 'owner name');
+              _shopRef(shopId).get().then((d) async {
+                if (d.data()?['ownerUid'] == uid) {
+                  await _shopRef(shopId).update({'ownerName': name});
+                }
+              }),
+              'owner name');
         }
       }
     }
@@ -794,6 +801,10 @@ class AccountService {
   }
 
   // ------------------------------------------------------------ shop switch
+
+  /// `/users/{uid}` field listing the shops this account is an owner
+  /// member of without being their `ownerUid`.
+  static const String ownerShopIdsField = 'ownerShopIds';
 
   /// The shops this account owns (approved or not), for the shop switch.
   /// Reads the server and keeps a copy for offline use; [refresh] false
@@ -812,19 +823,44 @@ class AccountService {
             .limit(20)
             .get(_server)
             .timeout(_readTimeout);
+        OwnedShop? shopOf(String id, Map<String, dynamic>? data) =>
+            data == null || data['deleted'] == true
+                ? null
+                : OwnedShop(
+                    id: id,
+                    name: AccountReducer.str(data['name']) ?? 'Shop',
+                    code: AccountReducer.str(data['code']),
+                    approved: (AccountReducer.str(
+                                data[AccountApproval.fieldStatus]) ??
+                            AccountApproval.statusApproved) ==
+                        AccountApproval.statusApproved,
+                  );
         shops = [
-          for (final d in snap.docs)
-            if (d.data()['deleted'] != true)
-              OwnedShop(
-                id: d.id,
-                name: AccountReducer.str(d.data()['name']) ?? 'Shop',
-                code: AccountReducer.str(d.data()['code']),
-                approved: (AccountReducer.str(
-                            d.data()[AccountApproval.fieldStatus]) ??
-                        AccountApproval.statusApproved) ==
-                    AccountApproval.statusApproved,
-              ),
+          for (final d in snap.docs) shopOf(d.id, d.data()),
+        ].whereType<OwnedShop>().toList();
+        // Shops this account was added to as an owner member (support
+        // accounts, scripts/add_owner_to_all_shops.js), listed on its
+        // users doc. A shop it cannot read is left out.
+        final user = await _db
+            .collection(FirestorePaths.usersCollection)
+            .doc(uid)
+            .get(_server)
+            .timeout(_readTimeout);
+        final extra = [
+          for (final id
+              in (user.data()?[ownerShopIdsField] as List?) ?? const [])
+            if (id is String && id.isNotEmpty && !shops.any((s) => s.id == id))
+              id,
         ];
+        final found = await Future.wait([
+          for (final id in extra.toSet())
+            _shopRef(id)
+                .get(_server)
+                .timeout(_readTimeout)
+                .then((d) => d.exists ? shopOf(d.id, d.data()) : null)
+                .catchError((Object _) => null),
+        ]);
+        shops = [...shops, ...found.whereType<OwnedShop>()];
         unawaited(_saveOwnedShops(uid, shops));
       } catch (e) {
         if (kDebugMode) debugPrint('AccountService owned shops: $e');
