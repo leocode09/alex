@@ -312,11 +312,31 @@ void main() {
     await pumpPacked(tester);
     expect(find.text('Drink'), findsOneWidget);
     // Folded until the product is picked.
-    expect(find.text('Crate (24)'), findsNothing);
+    expect(find.byKey(const ValueKey('today|p1|crate')), findsNothing);
     await tester.tap(find.text('Drink'));
     await tester.pump();
     expect(find.text('Crate (24)'), findsOneWidget);
     expect(find.text('Single'), findsOneWidget);
+    expect(textOf(tester, 'today|p1|crate'), '1');
+    expect(textOf(tester, 'today|p1|__single__'), '6');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a product with packages is counted in its packages',
+      (tester) async {
+    await pumpPacked(tester);
+    // 30 units = 1 Crate + 6: the row shows the crate, named under it.
+    expect(textOf(tester, 'today|p1'), '1');
+    expect(find.text('Crate (24)'), findsOneWidget);
+    await tester.tap(find.text('Drink'));
+    await tester.pump();
+    expect(
+        tester
+            .widget<Text>(find.byKey(const ValueKey('stock-sheet-bar-stock')))
+            .data,
+        '1 Crate + 6');
+    // Picked: the package lines name it.
+    expect(find.text('Crate (24)'), findsOneWidget);
     expect(textOf(tester, 'today|p1|crate'), '1');
     expect(textOf(tester, 'today|p1|__single__'), '6');
     expect(tester.takeException(), isNull);

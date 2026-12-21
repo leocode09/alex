@@ -42,6 +42,55 @@ final NumberFormat _compact = NumberFormat.compact();
 String _cellNumber(int value) =>
     value.abs() < _shortenFrom ? '$value' : _compact.format(value);
 
+/// What a product's row is counted in: its biggest package (packages
+/// are the default), else single units.
+class _Measure {
+  const _Measure._(this.size, this.package);
+
+  static const units = _Measure._(1, null);
+
+  factory _Measure.of(Product product) {
+    ProductPackage? biggest;
+    for (final pkg in sheetPackages(product)) {
+      if (biggest == null || pkg.unitsPerPackage > biggest.unitsPerPackage) {
+        biggest = pkg;
+      }
+    }
+    return biggest == null
+        ? units
+        : _Measure._(biggest.unitsPerPackage, biggest);
+  }
+
+  /// Units in one; 1 for single units.
+  final int size;
+  final ProductPackage? package;
+
+  /// Whole packages in [units] (the loose rest shows under the product
+  /// once it is picked).
+  String count(int units) => _cellNumber(units ~/ size);
+
+  /// What came in or went out, in packages: whole when it is, else to
+  /// one decimal.
+  String flow(int units) {
+    if (units % size == 0) return _cellNumber(units ~/ size);
+    final value = units / size;
+    if (value < 0.1) return '<0.1';
+    return value.toStringAsFixed(1);
+  }
+
+  /// "1 Crate + 6", or "30" without packages.
+  String short(int units) {
+    final pkg = package;
+    if (pkg == null) return '$units';
+    final rest = units % size;
+    return '${units ~/ size} ${pkg.name}${rest == 0 ? '' : ' + $rest'}';
+  }
+
+  /// "30 units", plus "= 1 Crate + 6" for a package.
+  String describe(int units) =>
+      package == null ? '$units units' : '$units units = ${short(units)}';
+}
+
 /// Below this body height the header collapses to just the search field.
 const double _compactBelowHeight = 480;
 
@@ -821,7 +870,7 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
                       }
                       return _ProductNameCell(
                         product: product,
-                        hasPackages: sheetPackages(product).isNotEmpty,
+                        measure: _Measure.of(product),
                         background: stripe(line),
                         selected: product.id == _selectedProductId,
                         onTap: () => select(product.id),
@@ -883,6 +932,7 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
     final extras = context.appExtras;
     final product = line.row.product;
     final selected = product.id == _selectedProductId;
+    final measure = _Measure.of(product);
     void select() => setState(() => _selectedProductId = product.id);
     // The first tap only picks the product, so its bar (Count, Sold,
     // Delivery) decides what is recorded; a picked product's today cell
@@ -908,12 +958,17 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
               _TodayCell(
                 key: ValueKey('today|${product.id}'),
                 cell: line.row.cells.last,
+                measure: measure,
                 selected: selected,
                 label: '${product.name}, today',
                 onTap: count,
               )
             else
-              _PastCell(cell: line.row.cells[d], onTap: select),
+              _PastCell(
+                cell: line.row.cells[d],
+                measure: measure,
+                onTap: select,
+              ),
         ],
       ),
     );
@@ -1043,7 +1098,7 @@ class _PackageNameCell extends StatelessWidget {
 class _ProductNameCell extends StatelessWidget {
   const _ProductNameCell({
     required this.product,
-    required this.hasPackages,
+    required this.measure,
     required this.background,
     required this.selected,
     required this.onTap,
@@ -1051,8 +1106,8 @@ class _ProductNameCell extends StatelessWidget {
 
   final Product product;
 
-  /// Its packages open under it when it is selected.
-  final bool hasPackages;
+  /// What its cells count in; its packages open under it when selected.
+  final _Measure measure;
   final Color? background;
   final bool selected;
   final VoidCallback onTap;
@@ -1096,18 +1151,32 @@ class _ProductNameCell extends StatelessWidget {
                 const SizedBox(width: 4),
               ],
               Expanded(
-                child: Text(
-                  product.name,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 14,
-                    color: color,
-                    fontWeight: selected ? FontWeight.w600 : null,
-                  ),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      product.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 14,
+                        color: color,
+                        fontWeight: selected ? FontWeight.w600 : null,
+                      ),
+                    ),
+                    // Picked, its package lines say it under it.
+                    if (measure.package case final pkg? when !selected)
+                      Text(
+                        '${pkg.name} (${pkg.unitsPerPackage})',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 11, color: extras.muted),
+                      ),
+                  ],
                 ),
               ),
-              if (hasPackages)
+              if (measure.package != null)
                 Icon(
                   selected ? Icons.expand_less : Icons.expand_more,
                   size: 16,
@@ -1169,9 +1238,10 @@ class _DayHeading extends StatelessWidget {
 /// The small line under a cell's count: counted (✓), delivered (+) and
 /// sold (−) that day, shortened so it never runs past the cell.
 class _CellFigures extends StatelessWidget {
-  const _CellFigures({required this.cell});
+  const _CellFigures({required this.cell, required this.measure});
 
   final StockSheetCell cell;
+  final _Measure measure;
 
   @override
   Widget build(BuildContext context) {
@@ -1192,7 +1262,7 @@ class _CellFigures extends StatelessWidget {
               Padding(
                 padding: const EdgeInsets.only(left: 2),
                 child: Text(
-                  '+${_cellNumber(cell.delivered)}',
+                  '+${measure.flow(cell.delivered)}',
                   style: TextStyle(color: extras.success, fontSize: 11),
                 ),
               ),
@@ -1200,7 +1270,7 @@ class _CellFigures extends StatelessWidget {
               Padding(
                 padding: const EdgeInsets.only(left: 3),
                 child: Text(
-                  '−${_cellNumber(cell.sold)}',
+                  '−${measure.flow(cell.sold)}',
                   style: TextStyle(color: extras.muted, fontSize: 11),
                 ),
               ),
@@ -1212,9 +1282,14 @@ class _CellFigures extends StatelessWidget {
 }
 
 class _PastCell extends StatelessWidget {
-  const _PastCell({required this.cell, required this.onTap});
+  const _PastCell({
+    required this.cell,
+    required this.measure,
+    required this.onTap,
+  });
 
   final StockSheetCell cell;
+  final _Measure measure;
   final VoidCallback onTap;
 
   @override
@@ -1234,9 +1309,10 @@ class _PastCell extends StatelessWidget {
               FittedBox(
                 fit: BoxFit.scaleDown,
                 child: Tooltip(
-                  message: count == null ? 'No record' : '$count',
+                  message:
+                      count == null ? 'No record' : measure.describe(count),
                   child: Text(
-                    count == null ? '–' : _cellNumber(count),
+                    count == null ? '–' : measure.count(count),
                     maxLines: 1,
                     style: TextStyle(
                       color: count == null ? extras.muted : null,
@@ -1245,7 +1321,7 @@ class _PastCell extends StatelessWidget {
                   ),
                 ),
               ),
-              _CellFigures(cell: cell),
+              _CellFigures(cell: cell, measure: measure),
             ],
           ),
         ),
@@ -1275,12 +1351,14 @@ class _TodayCell extends StatelessWidget {
   const _TodayCell({
     super.key,
     required this.cell,
+    required this.measure,
     required this.selected,
     required this.label,
     required this.onTap,
   });
 
   final StockSheetCell cell;
+  final _Measure measure;
   final bool selected;
   final String label;
   final VoidCallback onTap;
@@ -1317,13 +1395,13 @@ class _TodayCell extends StatelessWidget {
                     FittedBox(
                       fit: BoxFit.scaleDown,
                       child: Text(
-                        count == null ? '–' : _cellNumber(count),
+                        count == null ? '–' : measure.count(count),
                         maxLines: 1,
                         style: const TextStyle(
                             fontSize: 14, fontWeight: FontWeight.w600),
                       ),
                     ),
-                    _CellFigures(cell: cell),
+                    _CellFigures(cell: cell, measure: measure),
                   ],
                 ),
               ),
@@ -1464,7 +1542,8 @@ class _ActionBar extends StatelessWidget {
                     padding: const EdgeInsets.symmetric(
                         horizontal: AppTokens.space2),
                     child: Text(
-                      '${product.stock}',
+                      _Measure.of(product).short(product.stock),
+                      key: const ValueKey('stock-sheet-bar-stock'),
                       style: TextStyle(color: extras.muted),
                     ),
                   ),
