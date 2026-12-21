@@ -401,7 +401,9 @@ void main() {
 
     await tester.enterText(crate, '0');
     await tester.pump();
-    expect(textOf(tester, 'stock-entry-sold-units'), contains('24'));
+    // The sums are in crates: 1 Crate + 6 counted as 6 singles.
+    expect(textOf(tester, 'stock-entry-sold-units'),
+        '(1 Crate + 6) − 6 single 1 Crate sold');
     expect(textOf(tester, 'stock-entry-amount'), contains(r'$24.00'));
     expect(textOf(tester, 'stock-entry-profit'), contains(r'$12.00'));
 
@@ -433,7 +435,13 @@ void main() {
     await tester.enterText(
         find.byKey(const ValueKey('stock-entry-value')), '4');
     await tester.pump();
-    expect(textOf(tester, 'stock-entry-left'), contains('26'));
+    expect(textOf(tester, 'stock-entry-left'),
+        '(1 Crate + 6) − 4 single 1 Crate + 2 left');
+    expect(
+        tester
+            .widget<Text>(find.byKey(const ValueKey('stock-entry-in-stock')))
+            .data,
+        'In stock 1 Crate + 6');
     expect(textOf(tester, 'stock-entry-amount'), contains(r'$4.00'));
 
     // More than in stock cannot be saved.
@@ -456,8 +464,9 @@ void main() {
     await tester.enterText(
         find.byKey(const ValueKey('stock-entry-value')), '3');
     await tester.pump();
-    expect(find.text('Delivered: 51 units'), findsOneWidget);
-    expect(textOf(tester, 'stock-entry-new-stock'), contains('81'));
+    expect(find.text('Delivered: 2 Crate + 3 (51 units)'), findsOneWidget);
+    expect(textOf(tester, 'stock-entry-new-stock'),
+        '(1 Crate + 6) + (2 Crate + 3) 3 Crate + 9 in stock');
     await tester.tap(find.text('Cancel'));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);

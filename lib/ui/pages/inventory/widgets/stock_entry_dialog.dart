@@ -129,6 +129,41 @@ class _StockEntryDialogState extends State<StockEntryDialog> {
 
   PackageQuantityController get _current => _boxes[_mode]!;
 
+  /// The sums are in the product's biggest package, as the stock sheet
+  /// counts it; null without packages (plain units).
+  late final ProductPackage? _measure = () {
+    ProductPackage? biggest;
+    for (final pkg in sheetPackages(widget.product)) {
+      if (biggest == null || pkg.unitsPerPackage > biggest.unitsPerPackage) {
+        biggest = pkg;
+      }
+    }
+    return biggest;
+  }();
+
+  /// "49 case + 6", "50 case", or "600" without packages.
+  String _amount(int units) {
+    final pkg = _measure;
+    if (pkg == null) return '$units';
+    final sign = units < 0 ? '−' : '';
+    final n = units.abs();
+    final whole = n ~/ pkg.unitsPerPackage;
+    final rest = n % pkg.unitsPerPackage;
+    if (whole == 0 && rest > 0) return '$sign$rest single';
+    return '$sign$whole ${pkg.name}${rest == 0 ? '' : ' + $rest'}';
+  }
+
+  /// [_amount] as a term of a sum: bracketed when it has a loose part.
+  String _term(int units) {
+    final text = _amount(units);
+    return text.contains(' + ') ? '($text)' : text;
+  }
+
+  /// "Sold: 1 case (12 units)", or "Sold: 12 units" without packages.
+  String _total(String label, int units) => _measure == null
+      ? '$label: $units units'
+      : '$label: ${_amount(units)} ($units units)';
+
   @override
   void dispose() {
     for (final c in _boxes.values) {
@@ -170,11 +205,11 @@ class _StockEntryDialogState extends State<StockEntryDialog> {
     final extras = context.appExtras;
     final c = _current;
     final (unitsLabel, totalText) = switch (_mode) {
-      StockEntryMode.count => ('Stock now', (int t) => 'Stock now: $t units'),
-      StockEntryMode.sold => ('Units sold', (int t) => 'Sold: $t units'),
+      StockEntryMode.count => ('Stock now', (int t) => _total('Stock now', t)),
+      StockEntryMode.sold => ('Units sold', (int t) => _total('Sold', t)),
       StockEntryMode.delivery => (
           'Units delivered',
-          (int t) => 'Delivered: $t units'
+          (int t) => _total('Delivered', t)
         ),
     };
 
@@ -195,7 +230,8 @@ class _StockEntryDialogState extends State<StockEntryDialog> {
             ),
           ),
           Text(
-            'In stock ${product.stock}',
+            'In stock ${_amount(product.stock)}',
+            key: const ValueKey('stock-entry-in-stock'),
             style: TextStyle(fontSize: 13, color: extras.muted),
           ),
         ],
@@ -311,27 +347,30 @@ class _StockEntryDialogState extends State<StockEntryDialog> {
     switch (_mode) {
       case StockEntryMode.count:
         if (outcome.sold) {
-          figure('$stock − ${q.units}',
-              '${outcome.soldUnits} ${_asSale ? 'sold' : 'lost'}',
+          figure('${_term(stock)} − ${_term(q.units)}',
+              '${_amount(outcome.soldUnits)} ${_asSale ? 'sold' : 'lost'}',
               color: _asSale ? null : extras.danger,
               key: const ValueKey('stock-entry-sold-units'));
           if (_asSale) money();
         } else if (outcome.extra > 0) {
-          figure('${q.units} − $stock', '+${outcome.extra} found',
+          figure('${_term(q.units)} − ${_term(stock)}',
+              '+${_amount(outcome.extra)} found',
               color: extras.success);
         } else {
           figure('Matches stock', '✓', color: extras.success);
         }
       case StockEntryMode.sold:
         if (outcome.stockAfter < 0) {
-          figure('Only in stock', '$stock', color: extras.danger);
+          figure('Only in stock', _amount(stock), color: extras.danger);
         } else {
-          figure('$stock − ${q.units}', '${outcome.stockAfter} left',
+          figure('${_term(stock)} − ${_term(q.units)}',
+              '${_amount(outcome.stockAfter)} left',
               key: const ValueKey('stock-entry-left'));
           if (outcome.sold) money();
         }
       case StockEntryMode.delivery:
-        figure('$stock + ${q.units}', '${outcome.stockAfter} in stock',
+        figure('${_term(stock)} + ${_term(q.units)}',
+            '${_amount(outcome.stockAfter)} in stock',
             key: const ValueKey('stock-entry-new-stock'));
     }
 
