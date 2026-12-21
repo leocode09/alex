@@ -14,6 +14,35 @@ List<ProductPackage> sheetPackages(Product product) => [
           pkg,
     ];
 
+/// [product] as the stock sheet counts it: loose units that make whole
+/// packages are taken as sealed packages (biggest first, one step per
+/// package), since packages are the default. Stock is unchanged; the same
+/// product when nothing folds.
+Product sheetShelf(Product product) {
+  final pkgs = sheetPackages(product);
+  if (pkgs.isEmpty) return product;
+  var loose = product.looseStock;
+  final bySize = [...pkgs]
+    ..sort((a, b) => b.unitsPerPackage.compareTo(a.unitsPerPackage));
+  final extra = <String, int>{};
+  for (final pkg in bySize) {
+    final n = loose ~/ pkg.unitsPerPackage;
+    if (n <= 0) continue;
+    extra[pkg.id] = n;
+    loose -= n * pkg.unitsPerPackage;
+  }
+  if (extra.isEmpty) return product;
+  return product.copyWith(
+    looseStock: loose,
+    packages: [
+      for (final pkg in product.packages)
+        extra.containsKey(pkg.id)
+            ? pkg.copyWith(packageCount: pkg.packageCount + extra[pkg.id]!)
+            : pkg,
+    ],
+  );
+}
+
 /// The "Single" line of a product sold by the unit next to its packages.
 final ProductPackage sheetSinglePackage = ProductPackage(
   id: productPackageSingleItemId,

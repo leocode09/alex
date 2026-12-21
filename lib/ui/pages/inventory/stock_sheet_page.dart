@@ -682,9 +682,28 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
     );
   }
 
+  StockSheet? _shelfInput;
+  List<StockSheetRow> _shelf = const [];
+
+  /// The sheet's rows with each product as the sheet counts it
+  /// ([sheetShelf]: loose units that make whole packages are packages).
+  List<StockSheetRow> _shelfRows(StockSheet sheet) {
+    if (identical(sheet, _shelfInput)) return _shelf;
+    _shelfInput = sheet;
+    return _shelf = [
+      for (final row in sheet.rows)
+        if (sheetShelf(row.product) case final p
+            when !identical(p, row.product))
+          StockSheetRow(product: p, cells: row.cells)
+        else
+          row,
+    ];
+  }
+
   Widget _buildBody(StockSheet sheet) {
+    final rows = _shelfRows(sheet);
     StockSheetRow? selected;
-    for (final row in sheet.rows) {
+    for (final row in rows) {
       if (row.product.id == _selectedProductId) selected = row;
     }
 
@@ -695,7 +714,7 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
       );
     }
 
-    final lines = _filter(sheet.rows);
+    final lines = _filter(rows);
     final low = _lowStock(sheet);
     final extras = context.appExtras;
     // With the keyboard open (searching) or on a short screen, the figures

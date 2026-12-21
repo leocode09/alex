@@ -236,4 +236,32 @@ void main() {
       expect((await SaleRepository().getSaleById('sheet'))!.total, 18500);
     });
   });
+
+  test('loose units that make whole packages are counted as packages', () {
+    // 5 cases sealed and 540 loose bottles: really 50 cases.
+    final pepsi = Product(
+      id: 'pepsi',
+      name: 'Pepsi',
+      price: 0.5,
+      stock: 600,
+      looseStock: 540,
+      packages: [
+        ProductPackage(
+            id: 'case', name: 'case', unitsPerPackage: 12, packageCount: 5),
+      ],
+      createdAt: DateTime(2020),
+    );
+    final shelf = sheetShelf(pepsi);
+    expect(shelf.stock, 600);
+    expect(shelf.looseStock, 0);
+    expect(shelf.packages.single.packageCount, 50);
+    // Counting 49 cases sells one case, not twelve singles.
+    final outcome = StockSheetSales.count(shelf, packages: {'case': 49});
+    expect(outcome.lines.single.packageId, 'case');
+    expect(outcome.lines.single.quantity, 1);
+
+    // Nothing to fold: the same product.
+    final small = pepsi.copyWith(looseStock: 5, stock: 65);
+    expect(identical(sheetShelf(small), small), isTrue);
+  });
 }

@@ -342,6 +342,29 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('loose units that fill a crate count as a crate', (tester) async {
+    // 1 crate sealed and 30 loose: 2 crates and 6 singles.
+    await pumpPacked(tester, loose: 30);
+    expect(textOf(tester, 'today|p1'), '2');
+    await tester.tap(find.text('Drink'));
+    await tester.pump();
+    expect(textOf(tester, 'today|p1|crate'), '2');
+    expect(textOf(tester, 'today|p1|__single__'), '6');
+    await tester.tap(find.byKey(const ValueKey('today|p1')));
+    await tester.pumpAndSettle();
+    expect(
+        tester
+            .widget<TextField>(
+                find.byKey(const ValueKey('stock-entry-pkg-crate')))
+            .controller!
+            .text,
+        '2');
+    expect(find.text('Matches stock'), findsOneWidget);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('no loose units: no Single row, no single box', (tester) async {
     await pumpPacked(tester, loose: 0);
     await tester.tap(find.text('Drink'));
