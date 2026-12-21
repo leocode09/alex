@@ -104,7 +104,7 @@ npx cf auth login   # Leocode09 account
 
 ### Cutting a release
 
-1. Bump `pubspec.yaml` (`version: 1.1.6+44` — the `+N` code MUST increase).
+1. Bump `pubspec.yaml` (`version: 1.1.7+45` — the `+N` code MUST increase).
    Every part of the version stays 0 to 9 (owner's rule since 1.1.0): after
    `1.1.9` comes `1.2.0`, after `1.9.9` comes `2.0.0`; `publish_release.mjs`
    refuses anything else. (1.0.x ran up to 1.0.36 before the rule.)
