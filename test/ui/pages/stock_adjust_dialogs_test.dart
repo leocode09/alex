@@ -162,6 +162,10 @@ void main() {
         find.byKey(const ValueKey('stock-adjust-pkg-crate')), '3');
     await tester.enterText(
         find.byKey(const ValueKey('stock-adjust-pkg-pack')), '2');
+    // Packages come first: single units are one tap away.
+    expect(find.byKey(const ValueKey('stock-adjust-value')), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('stock-adjust-add-singles')));
+    await tester.pump();
     await tester.enterText(
         find.byKey(const ValueKey('stock-adjust-value')), '5');
     await tester.pump();
@@ -186,6 +190,8 @@ void main() {
 
     await tester.enterText(
         find.byKey(const ValueKey('stock-adjust-pkg-crate')), '2');
+    await tester.tap(find.byKey(const ValueKey('stock-adjust-add-singles')));
+    await tester.pump();
     await tester.enterText(
         find.byKey(const ValueKey('stock-adjust-value')), '1');
     await tester.pump();
@@ -205,6 +211,8 @@ void main() {
         find.byKey(const ValueKey('variance-pkg-crate')), '1');
     await tester.enterText(
         find.byKey(const ValueKey('variance-pkg-pack')), '1');
+    await tester.tap(find.byKey(const ValueKey('variance-add-singles')));
+    await tester.pump();
     await tester.enterText(find.byKey(const ValueKey('variance-value')), '2');
     await tester.pump();
     expect(find.text('Counted: 32 units'), findsOneWidget);

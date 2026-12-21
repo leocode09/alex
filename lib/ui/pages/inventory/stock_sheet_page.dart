@@ -136,7 +136,11 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
         for (final pkg in packages) {
           lines.add(_SheetLine(row, index, pkg));
         }
-        lines.add(_SheetLine(row, index, sheetSinglePackage));
+        // Packages are the default: loose units get a line only when
+        // there are some.
+        if (row.product.looseStock > 0) {
+          lines.add(_SheetLine(row, index, sheetSinglePackage));
+        }
       }
       index++;
     }
@@ -879,8 +883,12 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
     final extras = context.appExtras;
     final product = line.row.product;
     final selected = product.id == _selectedProductId;
-    void count() => _openEntry(product, StockEntryMode.count);
     void select() => setState(() => _selectedProductId = product.id);
+    // The first tap only picks the product, so its bar (Count, Sold,
+    // Delivery) decides what is recorded; a picked product's today cell
+    // opens its count.
+    void count() =>
+        selected ? _openEntry(product, StockEntryMode.count) : select();
     final last = sheet.days.length - 1;
 
     return Container(

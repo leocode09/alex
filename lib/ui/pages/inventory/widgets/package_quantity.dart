@@ -51,7 +51,8 @@ class PackageQuantityController extends ChangeNotifier {
     for (final pkg in packages) {
       _boxes[pkg.id] = TextEditingController()..addListener(notifyListeners);
     }
-    singles.addListener(notifyListeners);
+    singles.addListener(_onSingles);
+    _onSingles();
   }
 
   final Product product;
@@ -60,6 +61,27 @@ class PackageQuantityController extends ChangeNotifier {
   final Map<String, TextEditingController> _boxes = {};
 
   bool get hasPackages => packages.isNotEmpty;
+
+  bool _singlesShown = false;
+  bool _singlesAsked = false;
+
+  /// Packages come first: the single units box of a product with
+  /// packages shows once it holds units or [showSingles] was called.
+  bool get singlesShown => !hasPackages || _singlesShown;
+
+  /// The single units box was opened by hand (it takes the focus).
+  bool get singlesAsked => _singlesAsked;
+
+  void showSingles() {
+    if (_singlesShown) return;
+    _singlesShown = _singlesAsked = true;
+    notifyListeners();
+  }
+
+  void _onSingles() {
+    if (!_singlesShown && _read(singles) > 0) _singlesShown = true;
+    notifyListeners();
+  }
 
   TextEditingController boxFor(ProductPackage pkg) => _boxes[pkg.id]!;
 
@@ -92,6 +114,8 @@ class PackageQuantityController extends ChangeNotifier {
       c.clear();
     }
     singles.text = singlesText;
+    _singlesShown = _singlesAsked = false;
+    _onSingles();
   }
 
   @override
@@ -156,56 +180,69 @@ class PackageQuantityFields extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = controller;
-    final boxes = <Widget>[
-      for (final (i, pkg) in c.packages.indexed)
-        _box(
-          key: ValueKey('$keyPrefix-pkg-${pkg.id}'),
-          text: c.boxFor(pkg),
-          label: '${pkg.name} (${pkg.unitsPerPackage} each)',
-          focus: autofocus && i == 0,
-        ),
-      _box(
-        key: ValueKey('$keyPrefix-value'),
-        text: c.singles,
-        label: c.hasPackages ? 'Single units' : unitsLabel,
-        focus: autofocus && !c.hasPackages,
-      ),
-    ];
     return ListenableBuilder(
       listenable: c,
-      builder: (context, _) => Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          if (dense)
-            Wrap(
-              spacing: AppTokens.space2,
-              runSpacing: AppTokens.space2,
-              children: [
-                for (final b in boxes) SizedBox(width: 132, child: b),
-              ],
+      builder: (context, _) {
+        final boxes = <Widget>[
+          for (final (i, pkg) in c.packages.indexed)
+            _box(
+              key: ValueKey('$keyPrefix-pkg-${pkg.id}'),
+              text: c.boxFor(pkg),
+              label: '${pkg.name} (${pkg.unitsPerPackage} each)',
+              focus: autofocus && i == 0,
+            ),
+          if (c.singlesShown)
+            _box(
+              key: ValueKey('$keyPrefix-value'),
+              text: c.singles,
+              label: c.hasPackages ? 'Single units' : unitsLabel,
+              focus: c.hasPackages ? c.singlesAsked : autofocus,
             )
           else
-            for (final b in boxes)
-              Padding(
-                padding: const EdgeInsets.only(bottom: AppTokens.space2),
-                child: b,
-              ),
-          if (c.hasPackages)
-            Padding(
-              padding: EdgeInsets.only(top: dense ? AppTokens.space1 : 0),
-              child: Text(
-                totalText(c.total),
-                key: ValueKey('$keyPrefix-total'),
-                style: TextStyle(
-                  fontWeight: FontWeight.w600,
-                  fontSize: dense ? 12 : 14,
-                  color: dense ? context.appExtras.muted : null,
-                ),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton.icon(
+                key: ValueKey('$keyPrefix-add-singles'),
+                onPressed: c.showSingles,
+                icon: const Icon(Icons.add, size: 18),
+                label: const Text('Single units'),
               ),
             ),
-        ],
-      ),
+        ];
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (dense)
+              Wrap(
+                spacing: AppTokens.space2,
+                runSpacing: AppTokens.space2,
+                children: [
+                  for (final b in boxes) SizedBox(width: 132, child: b),
+                ],
+              )
+            else
+              for (final b in boxes)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: AppTokens.space2),
+                  child: b,
+                ),
+            if (c.hasPackages)
+              Padding(
+                padding: EdgeInsets.only(top: dense ? AppTokens.space1 : 0),
+                child: Text(
+                  totalText(c.total),
+                  key: ValueKey('$keyPrefix-total'),
+                  style: TextStyle(
+                    fontWeight: FontWeight.w600,
+                    fontSize: dense ? 12 : 14,
+                    color: dense ? context.appExtras.muted : null,
+                  ),
+                ),
+              ),
+          ],
+        );
+      },
     );
   }
 }

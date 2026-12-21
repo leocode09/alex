@@ -4,6 +4,7 @@ import 'package:alex/providers/stock_sheet_provider.dart';
 import 'package:alex/services/stock_sheet.dart';
 import 'package:alex/ui/design_system/widgets/app_search_field.dart';
 import 'package:alex/ui/pages/inventory/stock_sheet_page.dart';
+import 'package:alex/ui/pages/inventory/widgets/stock_entry_dialog.dart';
 import 'package:alex/ui/themes/app_theme.dart';
 import 'package:alex/models/sale.dart';
 import 'package:alex/providers/inventory_movement_provider.dart';
@@ -260,15 +261,15 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  StockSheet packedSheet() => StockSheet.build(
+  StockSheet packedSheet({int loose = 6}) => StockSheet.build(
         products: [
           Product(
             id: 'p1',
             name: 'Drink',
             price: 1,
             costPrice: 0.5,
-            stock: 30,
-            looseStock: 6,
+            stock: 24 + loose,
+            looseStock: loose,
             packages: [
               ProductPackage(
                   id: 'crate',
@@ -283,14 +284,15 @@ void main() {
         now: now,
       );
 
-  Future<void> pumpPacked(WidgetTester tester) async {
+  Future<void> pumpPacked(WidgetTester tester, {int loose = 6}) async {
     await tester.binding.setSurfaceSize(const Size(420, 900));
     addTearDown(() => tester.binding.setSurfaceSize(null));
     MoneyFormat.current = MoneyFormat.defaults;
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
-          stockSheetProvider.overrideWith((ref) async => packedSheet()),
+          stockSheetProvider
+              .overrideWith((ref) async => packedSheet(loose: loose)),
         ],
         child: MaterialApp(
             theme: AppTheme.lightTheme, home: const StockSheetPage()),
@@ -320,9 +322,32 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('no loose units: no Single row, no single box', (tester) async {
+    await pumpPacked(tester, loose: 0);
+    await tester.tap(find.text('Drink'));
+    await tester.pump();
+    expect(find.text('Crate (24)'), findsOneWidget);
+    expect(find.text('Single'), findsNothing);
+
+    await tester.tap(find.byKey(const ValueKey('today|p1')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('stock-entry-pkg-crate')), findsOneWidget);
+    expect(find.byKey(const ValueKey('stock-entry-value')), findsNothing);
+    expect(
+        find.byKey(const ValueKey('stock-entry-add-singles')), findsOneWidget);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('a count shows what was sold, its amount and profit',
       (tester) async {
     await pumpPacked(tester);
+    // The first tap only picks the product; its today cell then counts.
+    await tester.tap(find.byKey(const ValueKey('today|p1')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('stock-entry-save')), findsNothing);
+    expect(find.byKey(const ValueKey('stock-sheet-sell')), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('today|p1')));
     await tester.pumpAndSettle();
 
@@ -354,6 +379,14 @@ void main() {
 
     await tester.tap(find.byKey(const ValueKey('stock-sheet-sell')));
     await tester.pumpAndSettle();
+    // Sold opens on Sold, with the packages first.
+    final modes = tester.widget<SegmentedButton<StockEntryMode>>(
+        find.byKey(const ValueKey('stock-entry-mode')));
+    expect(modes.selected, {StockEntryMode.sold});
+    expect(find.byKey(const ValueKey('stock-entry-pkg-crate')), findsOneWidget);
+    expect(find.byKey(const ValueKey('stock-entry-value')), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('stock-entry-add-singles')));
+    await tester.pump();
     await tester.enterText(
         find.byKey(const ValueKey('stock-entry-value')), '4');
     await tester.pump();
@@ -375,6 +408,8 @@ void main() {
     await tester.pump();
     await tester.enterText(
         find.byKey(const ValueKey('stock-entry-pkg-crate')), '2');
+    await tester.tap(find.byKey(const ValueKey('stock-entry-add-singles')));
+    await tester.pump();
     await tester.enterText(
         find.byKey(const ValueKey('stock-entry-value')), '3');
     await tester.pump();
