@@ -409,6 +409,10 @@ class ProductRepository {
     /// id. Their units are part of the product's delta; they land in the
     /// package's sealed count instead of loose units.
     Map<String, Map<String, int>> sealedPackages = const {},
+
+    /// For a change recorded for an earlier day: where the stock sheet
+    /// places it (see [InventoryMovement.effectiveAt]).
+    DateTime? effectiveAt,
   }) =>
       _locked(() async {
         final changes = <String, int>{};
@@ -472,6 +476,7 @@ class ProductRepository {
                 unitPrice: existing.price,
                 unitCost: existing.costPrice,
                 createdAt: now,
+                effectiveAt: effectiveAt,
               ),
             );
           }
@@ -505,6 +510,13 @@ class ProductRepository {
     /// Whole packages counted on the shelf, by package id (packages left
     /// out had none): they become the sealed counts, the rest loose.
     Map<String, int>? countedPackages,
+
+    /// A count for an earlier day: [countedStock] is what was on the shelf
+    /// then and [expectedStock] what the sheet showed for it. The
+    /// difference is applied to today's stock (never below zero), and the
+    /// stock sheet places the count on [effectiveAt].
+    int? expectedStock,
+    DateTime? effectiveAt,
   }) =>
       _locked(() async {
         if (countedStock < 0) {
@@ -520,9 +532,16 @@ class ProductRepository {
         final normalizedReason = _normalizeVarianceReason(reasonCode);
         final reason =
             '${InventoryMovement.varianceReasonPrefix}$normalizedReason';
-        final delta = countedStock - product.stock;
+        final expected = expectedStock ?? product.stock;
+        // Today's stock after the count: the count itself, or for an
+        // earlier day today's stock moved by that day's difference.
+        var stockAfter = expectedStock == null
+            ? countedStock
+            : product.stock + countedStock - expectedStock;
+        if (stockAfter < 0) stockAfter = 0;
+        final delta = stockAfter - product.stock;
         final varianceNoteParts = <String>[
-          'Expected: ${product.stock}',
+          'Expected: $expected',
           'Counted: $countedStock',
           if (note != null && note.trim().isNotEmpty) note.trim(),
         ];
@@ -536,12 +555,13 @@ class ProductRepository {
               productName: product.name,
               delta: 0,
               stockBefore: product.stock,
-              stockAfter: countedStock,
+              stockAfter: stockAfter,
               reason: reason,
               referenceId: referenceId,
               note: varianceNote,
               unitPrice: product.price,
               unitCost: product.costPrice,
+              effectiveAt: effectiveAt,
             ),
           );
 
@@ -557,6 +577,7 @@ class ProductRepository {
             referenceId: referenceId,
             note: varianceNote,
             recordMovement: true,
+            effectiveAt: effectiveAt,
           );
         }
         if (countedPackages != null) {
@@ -574,6 +595,10 @@ class ProductRepository {
     required String reason,
     required String referenceId,
     String? note,
+
+    /// Where the stock sheet places the correction: the corrected entry's
+    /// own day, when it was recorded for an earlier day.
+    DateTime? effectiveAt,
   }) =>
       _locked(() async {
         if (delta != 0) {
@@ -582,6 +607,7 @@ class ProductRepository {
             reason: reason,
             referenceId: referenceId,
             note: note,
+            effectiveAt: effectiveAt,
           );
           return;
         }
@@ -602,6 +628,7 @@ class ProductRepository {
             note: note,
             unitPrice: product.price,
             unitCost: product.costPrice,
+            effectiveAt: effectiveAt,
           ),
         );
         if (!saved) {

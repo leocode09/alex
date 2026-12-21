@@ -184,6 +184,7 @@ class SaleLedgerService {
         newItems: sale.items,
         reason: 'sale',
         note: 'Stock deducted from sale',
+        effectiveAt: sheetTimeOf(sale),
         write: () => _sales.insertSale(sale),
         failure: 'Failed to save sale.',
       );
@@ -268,6 +269,7 @@ class SaleLedgerService {
       newItems: newItems,
       reason: 'sale_receipt_edit',
       note: 'Stock adjusted from receipt item update',
+      effectiveAt: sheetTimeOf(sale),
       write: () => _sales.updateSale(updated),
       failure: 'Failed to update receipt.',
     );
@@ -367,6 +369,7 @@ class SaleLedgerService {
       newItems: const <SaleItem>[],
       reason: 'sale_delete',
       note: 'Stock restored from deleted receipt',
+      effectiveAt: sheetTimeOf(sale),
       write: () => _sales.deleteSale(sale.id),
       failure: 'Failed to delete receipt.',
     );
@@ -647,6 +650,7 @@ class SaleLedgerService {
     required String note,
     required Future<bool> Function() write,
     required String failure,
+    DateTime? effectiveAt,
   }) async {
     final changes = stockDeltas(oldItems: oldItems, newItems: newItems);
     var stockApplied = false;
@@ -660,6 +664,7 @@ class SaleLedgerService {
             referenceId: saleId,
             note: note,
             absorbInventoryDrift: false,
+            effectiveAt: effectiveAt,
           );
           stockApplied = true;
           await _products.reconcilePackageBucketsAfterSale(
@@ -680,6 +685,7 @@ class SaleLedgerService {
               referenceId: saleId,
               note: 'Rollback: $note',
               absorbInventoryDrift: false,
+              effectiveAt: effectiveAt,
             );
             // Without the refit the buckets were never touched.
             if (bucketsRefit) {
@@ -696,6 +702,19 @@ class SaleLedgerService {
       if (e is SaleLedgerException) rethrow;
       throw SaleLedgerException(e.toString());
     }
+  }
+
+  /// Where the stock sheet places the stock change of a sale, its edit or
+  /// its deletion: on the receipt's own day when that is an earlier day
+  /// (a sale recorded for a past day on the stock sheet, or an older
+  /// receipt changed today), so that day's sold figure nets it out and the
+  /// days after it follow. Null for a receipt of today.
+  static DateTime? sheetTimeOf(Sale sale, {DateTime? now}) {
+    final today = now ?? DateTime.now();
+    final at = sale.createdAt;
+    final sameDay =
+        at.year == today.year && at.month == today.month && at.day == today.day;
+    return sameDay ? null : at;
   }
 
   /// Movement reason of a stock change undone because its sale write

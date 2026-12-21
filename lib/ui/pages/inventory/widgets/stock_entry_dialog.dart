@@ -44,6 +44,9 @@ class StockEntry {
 /// To edit an earlier entry pass [editing]: the dialog keeps to [mode],
 /// starts from [initialPackages] and [initialSingles], and [product] is the
 /// product as it was before that entry.
+///
+/// For an earlier day pass [dayLabel] ("Sat, Dec 19"): [product] is the
+/// product as it stood at the end of that day, and the title says so.
 Future<StockEntry?> showStockEntryDialog(
   BuildContext context, {
   required Product product,
@@ -52,6 +55,7 @@ Future<StockEntry?> showStockEntryDialog(
   Map<String, int>? initialPackages,
   int? initialSingles,
   bool initialAsSale = true,
+  String? dayLabel,
 }) {
   return showDialog<StockEntry>(
     context: context,
@@ -62,6 +66,7 @@ Future<StockEntry?> showStockEntryDialog(
       initialPackages: initialPackages,
       initialSingles: initialSingles,
       initialAsSale: initialAsSale,
+      dayLabel: dayLabel,
     ),
   );
 }
@@ -75,10 +80,14 @@ class StockEntryDialog extends StatefulWidget {
     this.initialPackages,
     this.initialSingles,
     this.initialAsSale = true,
+    this.dayLabel,
   });
 
   final Product product;
   final StockEntryMode initialMode;
+
+  /// The earlier day the entry is for; null for today.
+  final String? dayLabel;
 
   /// Changing an earlier entry: the mode is fixed.
   final bool editing;
@@ -230,7 +239,9 @@ class _StockEntryDialogState extends State<StockEntryDialog> {
             ),
           ),
           Text(
-            'In stock ${_amount(product.stock)}',
+            widget.dayLabel == null
+                ? 'In stock ${_amount(product.stock)}'
+                : '${widget.dayLabel}: ${_amount(product.stock)}',
             key: const ValueKey('stock-entry-in-stock'),
             style: TextStyle(fontSize: 13, color: extras.muted),
           ),

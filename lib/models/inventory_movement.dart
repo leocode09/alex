@@ -14,6 +14,14 @@ class InventoryMovement {
   final double? unitCost;
   final DateTime createdAt;
 
+  /// When the change counts on the daily stock sheet, for one recorded
+  /// for an earlier day (a count, sale or delivery typed into a past
+  /// column, or a change to such an entry). Null: [createdAt]. The
+  /// movement itself is dated when it was recorded, so every phone's
+  /// StockReconciler applies it like any other change and today's stock
+  /// follows; only the sheet places it on its own day.
+  final DateTime? effectiveAt;
+
   InventoryMovement({
     required this.id,
     required this.productId,
@@ -27,7 +35,11 @@ class InventoryMovement {
     this.unitPrice,
     this.unitCost,
     DateTime? createdAt,
+    this.effectiveAt,
   }) : createdAt = createdAt ?? DateTime.now();
+
+  /// The time the daily stock sheet places this movement at.
+  DateTime get sheetTime => effectiveAt ?? createdAt;
 
   bool get isStockIn => delta > 0;
   bool get isStockOut => delta < 0;
@@ -109,6 +121,7 @@ class InventoryMovement {
       'unitPrice': unitPrice,
       'unitCost': unitCost,
       'createdAt': createdAt.toIso8601String(),
+      if (effectiveAt != null) 'effectiveAt': effectiveAt!.toIso8601String(),
     };
   }
 
@@ -128,6 +141,9 @@ class InventoryMovement {
       createdAt: map['createdAt'] != null
           ? DateTime.parse(map['createdAt'] as String)
           : DateTime.now(),
+      effectiveAt: map['effectiveAt'] is String
+          ? DateTime.tryParse(map['effectiveAt'] as String)
+          : null,
     );
   }
 }

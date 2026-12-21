@@ -66,7 +66,9 @@ class StockSheetRow {
 
 /// Day-by-day stock per product, worked out from Alex's inventory movement
 /// log: each day's closing count is today's stock with every later movement
-/// undone. Ported from the Leonidas stock-count sheet, but instead of storing
+/// undone. A movement recorded for an earlier day counts on that day
+/// ([InventoryMovement.sheetTime]): it changed today's stock too, so the
+/// days from it to today all follow. Ported from the Leonidas stock-count sheet, but instead of storing
 /// separate daily counts it reads the movements Alex already records (and
 /// syncs), so sales, restocks and counts from any device all show up.
 class StockSheet {
@@ -142,7 +144,7 @@ class StockSheet {
 
       for (final movement
           in byProduct[product.id] ?? const <InventoryMovement>[]) {
-        final at = movement.createdAt.millisecondsSinceEpoch;
+        final at = movement.sheetTime.millisecondsSinceEpoch;
         if (at >= tomorrowMs) {
           afterToday += movement.delta;
           continue;

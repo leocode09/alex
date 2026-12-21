@@ -25,6 +25,7 @@ class _RecordingNotifier extends ProductNotifier {
     bool recordMovement = true,
     bool absorbInventoryDrift = true,
     Map<String, Map<String, int>> sealedPackages = const {},
+    DateTime? effectiveAt,
   }) async {
     calls.add('delta $stockChanges $movementReason'
         '${sealedPackages.isEmpty ? '' : ' sealed $sealedPackages'}');
@@ -47,6 +48,8 @@ class _RecordingNotifier extends ProductNotifier {
     String? referenceId,
     String? note,
     Map<String, int>? countedPackages,
+    int? expectedStock,
+    DateTime? effectiveAt,
   }) async {
     calls.add('count $productId $countedStock $reasonCode');
     return true;

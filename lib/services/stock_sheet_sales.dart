@@ -43,6 +43,20 @@ Product sheetShelf(Product product) {
   );
 }
 
+/// [product] as it stood at the end of an earlier day, when it held
+/// [units]: the sheet does not know that day's sealed counts, so they are
+/// whole packages, biggest first, and the rest loose ([sheetShelf]).
+Product sheetDayShelf(Product product, int units) {
+  final n = units < 0 ? 0 : units;
+  return sheetShelf(product.copyWith(
+    stock: n,
+    looseStock: n,
+    packages: [
+      for (final pkg in product.packages) pkg.copyWith(packageCount: 0),
+    ],
+  ));
+}
+
 /// The "Single" line of a product sold by the unit next to its packages.
 final ProductPackage sheetSinglePackage = ProductPackage(
   id: productPackageSingleItemId,

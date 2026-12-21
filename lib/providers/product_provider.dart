@@ -262,6 +262,7 @@ class ProductNotifier extends StateNotifier<AsyncValue<void>> {
     bool recordMovement = true,
     bool absorbInventoryDrift = true,
     Map<String, Map<String, int>> sealedPackages = const {},
+    DateTime? effectiveAt,
   }) async {
     state = const AsyncValue.loading();
     try {
@@ -273,6 +274,7 @@ class ProductNotifier extends StateNotifier<AsyncValue<void>> {
         recordMovement: recordMovement,
         absorbInventoryDrift: absorbInventoryDrift,
         sealedPackages: sealedPackages,
+        effectiveAt: effectiveAt,
       );
       state = const AsyncValue.data(null);
       _invalidateProductCaches();
@@ -291,6 +293,8 @@ class ProductNotifier extends StateNotifier<AsyncValue<void>> {
     String? referenceId,
     String? note,
     Map<String, int>? countedPackages,
+    int? expectedStock,
+    DateTime? effectiveAt,
   }) async {
     state = const AsyncValue.loading();
     try {
@@ -301,6 +305,8 @@ class ProductNotifier extends StateNotifier<AsyncValue<void>> {
         referenceId: referenceId,
         note: note,
         countedPackages: countedPackages,
+        expectedStock: expectedStock,
+        effectiveAt: effectiveAt,
       );
       state = const AsyncValue.data(null);
       _invalidateProductCaches(productId: productId);
@@ -318,6 +324,7 @@ class ProductNotifier extends StateNotifier<AsyncValue<void>> {
     required String reason,
     required String referenceId,
     String? note,
+    DateTime? effectiveAt,
   }) async {
     state = const AsyncValue.loading();
     try {
@@ -327,6 +334,7 @@ class ProductNotifier extends StateNotifier<AsyncValue<void>> {
         reason: reason,
         referenceId: referenceId,
         note: note,
+        effectiveAt: effectiveAt,
       );
       state = const AsyncValue.data(null);
       _invalidateProductCaches(productId: productId);

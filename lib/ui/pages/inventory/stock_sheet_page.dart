@@ -119,7 +119,8 @@ class _SheetLine {
 /// Daily stock sheet (ported from Leonidas): one row per product, its
 /// packages under it, one column per day. Past days are read from the
 /// movement log. Tapping today records a count (the gap is sold), a sale
-/// or a delivery; tapping a day opens that day's receipt.
+/// or a delivery; so does tapping an earlier day, for that day (today's
+/// stock follows). Tapping a day's date opens that day's receipt.
 class StockSheetPage extends ConsumerStatefulWidget {
   const StockSheetPage({super.key});
 
@@ -129,6 +130,51 @@ class StockSheetPage extends ConsumerStatefulWidget {
 
 class _StockSheetPageState extends ConsumerState<StockSheetPage> {
   String? _selectedProductId;
+
+  /// The earlier day picked for the selected product: Count, Sold and
+  /// Delivery record for it. Null for today.
+  DateTime? _selectedDay;
+
+  /// The sheet last built, for an earlier day's figures.
+  StockSheet? _sheet;
+
+  /// "Sat, Dec 19".
+  static String _dayLabel(DateTime day) => DateFormat('EEE, MMM d').format(day);
+
+  /// [day] at the time of day it is now: where an entry for an earlier
+  /// day is placed, so entries of one day keep the order they were typed.
+  static DateTime _timeOn(DateTime day) {
+    final now = DateTime.now();
+    return DateTime(day.year, day.month, day.day, now.hour, now.minute,
+        now.second, now.millisecond);
+  }
+
+  /// [time] when it falls on an earlier day than today, else null.
+  static DateTime? _earlier(DateTime time) {
+    final now = DateTime.now();
+    final today =
+        time.year == now.year && time.month == now.month && time.day == now.day;
+    return today ? null : time;
+  }
+
+  /// The stock of [product] at the end of [day], from the sheet; null when
+  /// the sheet does not know it.
+  int? _countOn(Product product, DateTime day) {
+    final sheet = _sheet;
+    if (sheet == null) return null;
+    final i = sheet.days.indexOf(StockSheet.dayOf(day));
+    if (i < 0) return null;
+    for (final row in sheet.rows) {
+      if (row.product.id == product.id) return row.cells[i].count;
+    }
+    return null;
+  }
+
+  /// Picks [productId] (and [day], or today).
+  void _pick(String productId, [DateTime? day]) => setState(() {
+        _selectedProductId = productId;
+        _selectedDay = day;
+      });
 
   /// Set once the stock PIN has been entered (or isn't needed) on this
   /// visit.
@@ -308,47 +354,84 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
   /// Opens the count / sold / delivery dialog for [product] and records
   /// what was typed.
   Future<void> _openEntry(Product product, StockEntryMode mode) async {
-    setState(() => _selectedProductId = product.id);
+    final day = _selectedDay;
+    _pick(product.id, day);
     final ready = mode == StockEntryMode.sold
         ? await _ensureCanSell()
         : await _ensureUnlocked();
     if (!ready || !mounted) return;
+    if (day != null) {
+      await _openEarlierEntry(product, mode, day);
+      return;
+    }
     final entry =
         await showStockEntryDialog(context, product: product, mode: mode);
     if (entry == null || !mounted) return;
     await _record(product, entry);
   }
 
-  Future<void> _record(Product product, StockEntry entry) async {
+  /// The dialog for an earlier [day]: it starts from the stock the sheet
+  /// shows at the end of that day, and what is typed is recorded for that
+  /// day (today's stock moves by the same amount).
+  Future<void> _openEarlierEntry(
+      Product product, StockEntryMode mode, DateTime day) async {
+    final count = _countOn(product, day);
+    if (count == null) {
+      _showMessage('No record of ${product.name} on ${_dayLabel(day)}.');
+      return;
+    }
+    final shelf = sheetDayShelf(product, count);
+    final entry = await showStockEntryDialog(
+      context,
+      product: shelf,
+      mode: mode,
+      dayLabel: _dayLabel(day),
+    );
+    if (entry == null || !mounted) return;
+    await _record(product, entry, at: _timeOn(day), dayProduct: shelf);
+  }
+
+  /// Records [entry] of [product]; for an earlier day, [at] is where it is
+  /// placed and [dayProduct] the product as it stood at the end of it.
+  Future<void> _record(Product product, StockEntry entry,
+      {DateTime? at, Product? dayProduct}) async {
     final q = entry.quantity;
     switch (entry.mode) {
       case StockEntryMode.delivery:
         if (!await _ensureUnlocked()) return;
-        await _addDelivery(product, q);
+        await _addDelivery(product, q, at: at);
       case StockEntryMode.sold:
-        final outcome = StockSheetSales.sold(product,
+        final outcome = StockSheetSales.sold(dayProduct ?? product,
             packages: q.packages, singles: q.singles);
-        if (await _sell(product, outcome.lines)) {
+        if (await _sell(product, outcome.lines, createdAt: at)) {
           _showMessage('Sold ${outcome.soldUnits} ${product.name} · '
               '${formatMoney(outcome.amount)}');
         }
       case StockEntryMode.count:
-        await _saveCount(product, entry);
+        await _saveCount(product, entry, at: at, dayProduct: dayProduct);
     }
   }
 
   /// Records a count: the gap to the expected stock as a sale (or as
-  /// lost), then the count itself, packages included.
-  Future<void> _saveCount(Product product, StockEntry entry) async {
+  /// lost), then the count itself, packages included. For an earlier day
+  /// ([at], [dayProduct]) the expected stock is that day's, the sale is
+  /// dated that day, and today's stock moves by the difference (its sealed
+  /// counts are not set: the count was not of today's shelf).
+  Future<void> _saveCount(Product product, StockEntry entry,
+      {DateTime? at, Product? dayProduct}) async {
     final q = entry.quantity;
     final notifier = ref.read(productNotifierProvider.notifier);
     if (!await _ensureUnlocked()) return;
-    final outcome = StockSheetSales.count(product,
-        packages: q.packages, singles: q.singles);
+    final basis = dayProduct ?? product;
+    final outcome =
+        StockSheetSales.count(basis, packages: q.packages, singles: q.singles);
     final selling = entry.asSale && outcome.sold;
     // The count points at its sale, so both are edited or undone as one.
     final saleId = const Uuid().v4();
-    if (selling && !await _sell(product, outcome.lines, id: saleId)) return;
+    if (selling &&
+        !await _sell(product, outcome.lines, id: saleId, createdAt: at)) {
+      return;
+    }
     final packages = sheetPackages(product);
     final saved = await notifier.recordProductVariance(
       product.id,
@@ -358,9 +441,13 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
       note: outcome.sold && !selling
           ? 'Daily stock sheet: lost'
           : 'Daily stock sheet',
-      countedPackages: packages.isEmpty
+      countedPackages: at != null || packages.isEmpty
           ? null
           : {for (final pkg in packages) pkg.id: q.packages[pkg.id] ?? 0},
+      expectedStock: dayProduct == null
+          ? null
+          : basis.stock - (selling ? outcome.soldUnits : 0),
+      effectiveAt: at,
     );
     if (!saved) {
       _showMessage('Could not save the count for ${product.name}.');
@@ -376,9 +463,10 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
     }
   }
 
-  /// Records [lines] of [product] as one cash sale, paid in full.
+  /// Records [lines] of [product] as one cash sale, paid in full, dated
+  /// [createdAt] (now by default).
   Future<bool> _sell(Product product, List<SaleItem> lines,
-      {String? id}) async {
+      {String? id, DateTime? createdAt}) async {
     if (lines.isEmpty) return true;
     if (!await _ensureCanSell()) return false;
     final ledger = SaleLedgerService(
@@ -388,6 +476,7 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
     try {
       await IdentityLabel.initialize();
       final total = lines.fold(0.0, (sum, l) => sum + l.subtotal);
+      final now = DateTime.now();
       await ledger.commitSale(Sale(
         id: id ?? const Uuid().v4(),
         items: lines,
@@ -395,7 +484,9 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
         paymentMethod: kPaymentCash,
         employeeId: IdentityLabel.current,
         amountPaid: total,
-        createdAt: DateTime.now(),
+        createdAt: createdAt ?? now,
+        // Written now, so every sync sends it even when dated earlier.
+        updatedAt: now,
       ));
     } catch (e) {
       _showMessage(e is SaleLedgerException
@@ -411,7 +502,8 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
     return true;
   }
 
-  Future<bool> _addDelivery(Product product, PackageQuantity quantity) async {
+  Future<bool> _addDelivery(Product product, PackageQuantity quantity,
+      {DateTime? at}) async {
     if (!await _ensureUnlocked()) return false;
     final what = quantity.packages.isEmpty
         ? '${quantity.units}'
@@ -426,6 +518,7 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
       sealedPackages: quantity.packages.isEmpty
           ? const {}
           : {product.id: quantity.packages},
+      effectiveAt: at,
     );
     _showMessage(saved
         ? 'Added $what to ${product.name}.'
@@ -444,7 +537,8 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
   List<InventoryMovement>? _movements;
   List<Sale>? _sales;
 
-  /// What was recorded today for [product] (counts, sales, deliveries).
+  /// What was recorded for [product] on the picked day (counts, sales,
+  /// deliveries).
   List<SheetEntry> _entriesFor(Product product) {
     final movements = _movements;
     final sales = _sales;
@@ -453,17 +547,22 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
       product: product,
       movements: movements,
       sales: sales,
-      day: DateTime.now(),
+      day: _selectedDay ?? DateTime.now(),
     );
   }
 
-  /// Today's entries of [product], each to edit or undo.
+  /// The picked day's entries of [product], each to edit or undo.
   Future<void> _openHistory(Product product, List<SheetEntry> entries) async {
+    final day = _selectedDay;
     final picked = await showModalBottomSheet<(SheetEntry, bool)>(
       context: context,
       showDragHandle: true,
       isScrollControlled: true,
-      builder: (_) => _HistorySheet(product: product, entries: entries),
+      builder: (_) => _HistorySheet(
+        product: product,
+        entries: entries,
+        dayLabel: day == null ? 'Today' : _dayLabel(day),
+      ),
     );
     if (picked == null || !mounted) return;
     final (entry, edit) = picked;
@@ -552,6 +651,8 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
               reason: isCount ? stockSheetUndoCountReason : movement.reason,
               referenceId: '$sheetUndoPrefix${movement.id}',
               note: isCount ? 'Count undone' : 'Delivery undone',
+              // An earlier day's entry is undone on that day.
+              effectiveAt: _earlier(movement.sheetTime),
             );
     _refreshData();
     if (!saved) {
@@ -568,7 +669,18 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
   Future<void> _editEntry(Product product, SheetEntry entry) async {
     if (!await _ensureCanChange(entry) || !mounted) return;
     final before = StockSheetHistory.without(product, entry);
-    final (packages, singles) = StockSheetHistory.initialFor(before, entry);
+    // An earlier day's entry is edited against that day's stock without it.
+    final past = _earlier(entry.time);
+    var shown = before;
+    if (past != null) {
+      final count = _countOn(product, past);
+      if (count == null) {
+        _showMessage('No record of ${product.name} on ${_dayLabel(past)}.');
+        return;
+      }
+      shown = sheetDayShelf(product, count + before.stock - product.stock);
+    }
+    final (packages, singles) = StockSheetHistory.initialFor(shown, entry);
     final mode = switch (entry.kind) {
       SheetEntryKind.count => StockEntryMode.count,
       SheetEntryKind.sale => StockEntryMode.sold,
@@ -576,18 +688,19 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
     };
     final edited = await showStockEntryDialog(
       context,
-      product: before,
+      product: shown,
       mode: mode,
       editing: true,
       initialPackages: packages,
       initialSingles: singles,
       initialAsSale: !(entry.sale == null && entry.countChange < 0),
+      dayLabel: past == null ? null : _dayLabel(past),
     );
     if (edited == null || !mounted) return;
     final q = edited.quantity;
     switch (entry.kind) {
       case SheetEntryKind.sale:
-        final lines = StockSheetSales.sold(before,
+        final lines = StockSheetSales.sold(shown,
                 packages: q.packages, singles: q.singles)
             .lines;
         if (await _changeSale(entry.sale!, product, lines)) {
@@ -605,6 +718,7 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
               reason: movement.reason,
               referenceId: '$sheetEditPrefix${movement.id}',
               note: 'Delivery changed from ${entry.units} to ${q.units}',
+              effectiveAt: _earlier(movement.sheetTime),
             );
         _refreshData();
         _showMessage(saved
@@ -618,7 +732,8 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
             .read(productRepositoryProvider)
             .getProductById(product.id);
         if (fresh == null || !mounted) return;
-        await _saveCount(fresh, edited);
+        await _saveCount(fresh, edited,
+            at: past, dayProduct: past == null ? null : shown);
     }
   }
 
@@ -701,6 +816,13 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
   }
 
   Widget _buildBody(StockSheet sheet) {
+    _sheet = sheet;
+    // A picked day that left the sheet (fewer days shown, or midnight
+    // passed and it became today) falls back to today.
+    final day = _selectedDay;
+    if (day != null && (day == sheet.today || !sheet.days.contains(day))) {
+      _selectedDay = null;
+    }
     final rows = _shelfRows(sheet);
     StockSheetRow? selected;
     for (final row in rows) {
@@ -816,10 +938,17 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
         _ActionBar(
           key: const ValueKey('stock-sheet-delivery'),
           product: selected?.product,
+          day: _selectedDay,
+          dayStock: selected == null || _selectedDay == null
+              ? null
+              : _countOn(selected.product, _selectedDay!),
           entries: selected == null ? const [] : _entriesFor(selected.product),
           onEntry: (mode) => _openEntry(selected!.product, mode),
           onHistory: (entries) => _openHistory(selected!.product, entries),
-          onClose: () => setState(() => _selectedProductId = null),
+          onClose: () => setState(() {
+            _selectedProductId = null;
+            _selectedDay = null;
+          }),
         ),
       ],
     );
@@ -835,8 +964,7 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
 
     Color? stripe(_SheetLine line) =>
         line.stripe.isEven ? extras.panelAlt : null;
-    void select(String productId) =>
-        setState(() => _selectedProductId = productId);
+    void select(String productId) => _pick(productId);
     double? extent(int index, Object? _) =>
         index < lines.length ? lines[index].height : null;
 
@@ -952,12 +1080,22 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
     final product = line.row.product;
     final selected = product.id == _selectedProductId;
     final measure = _Measure.of(product);
-    void select() => setState(() => _selectedProductId = product.id);
-    // The first tap only picks the product, so its bar (Count, Sold,
-    // Delivery) decides what is recorded; a picked product's today cell
-    // opens its count.
-    void count() =>
-        selected ? _openEntry(product, StockEntryMode.count) : select();
+    void select() => _pick(product.id);
+    // The first tap only picks the product and the day, so its bar
+    // (Count, Sold, Delivery) decides what is recorded; tapping the picked
+    // cell again opens its count.
+    void count() => selected && _selectedDay == null
+        ? _openEntry(product, StockEntryMode.count)
+        : select();
+    void countOn(DateTime day, StockSheetCell cell) {
+      if (cell.count == null) return select();
+      if (selected && _selectedDay == day) {
+        _openEntry(product, StockEntryMode.count);
+      } else {
+        _pick(product.id, day);
+      }
+    }
+
     final last = sheet.days.length - 1;
 
     return Container(
@@ -984,9 +1122,11 @@ class _StockSheetPageState extends ConsumerState<StockSheetPage> {
               )
             else
               _PastCell(
+                key: ValueKey('day|${product.id}|$d'),
                 cell: line.row.cells[d],
                 measure: measure,
-                onTap: select,
+                selected: selected && _selectedDay == sheet.days[d],
+                onTap: () => countOn(sheet.days[d], line.row.cells[d]),
               ),
         ],
       ),
@@ -1045,8 +1185,11 @@ class _HowItWorksDialog extends StatelessWidget {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            line(Icon(Icons.touch_app_outlined, color: extras.muted),
-                'Tap Today to count, sell or add stock.'),
+            line(
+                Icon(Icons.touch_app_outlined, color: extras.muted),
+                'Tap a product, then Count, Sold or Delivery. Tap an earlier '
+                'day first to record it for that day: the days after it, '
+                'today included, follow.'),
             line(Icon(Icons.fact_check_outlined, color: extras.muted),
                 'Count what is on the shelf: the difference is sold.'),
             line(Icon(Icons.history, color: extras.muted),
@@ -1060,7 +1203,7 @@ class _HowItWorksDialog extends StatelessWidget {
             line(Icon(Icons.receipt_long_outlined, color: extras.muted),
                 "Tap a day's date for its receipt."),
             line(Icon(Icons.history, color: extras.muted),
-                'Edit or undo what was recorded today.'),
+                'Edit or undo what was recorded on the day picked.'),
           ],
         ),
       ),
@@ -1302,25 +1445,38 @@ class _CellFigures extends StatelessWidget {
 
 class _PastCell extends StatelessWidget {
   const _PastCell({
+    super.key,
     required this.cell,
     required this.measure,
+    required this.selected,
     required this.onTap,
   });
 
   final StockSheetCell cell;
   final _Measure measure;
+
+  /// The day picked for the selected product.
+  final bool selected;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
     final extras = context.appExtras;
     final count = cell.count;
+    final primary = Theme.of(context).colorScheme.primary;
     return SizedBox(
       width: _cellWidth,
       height: _rowHeight,
       child: InkWell(
         onTap: onTap,
-        child: Padding(
+        child: Container(
+          decoration: selected
+              ? BoxDecoration(
+                  border:
+                      Border.all(color: primary, width: AppTokens.borderStrong),
+                  borderRadius: BorderRadius.circular(AppTokens.radiusS),
+                )
+              : null,
           padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 5),
           child: Column(
             mainAxisAlignment: MainAxisAlignment.center,
@@ -1468,12 +1624,14 @@ class _PackageTodayCell extends StatelessWidget {
   }
 }
 
-/// The selected product's actions: count, sold, delivery, and today's
-/// entries to edit or undo.
+/// The selected product's actions: count, sold, delivery, and the picked
+/// day's entries to edit or undo.
 class _ActionBar extends StatelessWidget {
   const _ActionBar({
     super.key,
     required this.product,
+    this.day,
+    this.dayStock,
     required this.entries,
     required this.onEntry,
     required this.onHistory,
@@ -1482,7 +1640,12 @@ class _ActionBar extends StatelessWidget {
 
   final Product? product;
 
-  /// What was recorded today for [product].
+  /// The earlier day picked, and [product]'s stock at its end; null for
+  /// today.
+  final DateTime? day;
+  final int? dayStock;
+
+  /// What was recorded on the picked day for [product].
   final List<SheetEntry> entries;
   final void Function(StockEntryMode mode) onEntry;
   final void Function(List<SheetEntry> entries) onHistory;
@@ -1560,18 +1723,30 @@ class _ActionBar extends StatelessWidget {
                   Padding(
                     padding: const EdgeInsets.symmetric(
                         horizontal: AppTokens.space2),
-                    child: Text(
-                      _Measure.of(product).short(product.stock),
-                      key: const ValueKey('stock-sheet-bar-stock'),
-                      style: TextStyle(color: extras.muted),
-                    ),
+                    child: day == null
+                        ? Text(
+                            _Measure.of(product).short(product.stock),
+                            key: const ValueKey('stock-sheet-bar-stock'),
+                            style: TextStyle(color: extras.muted),
+                          )
+                        : Text(
+                            '${DateFormat('MMM d').format(day!)}: '
+                            '${_Measure.of(product).short(dayStock ?? 0)}',
+                            key: const ValueKey('stock-sheet-bar-stock'),
+                            style: TextStyle(
+                              color: Theme.of(context).colorScheme.primary,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
                   ),
                   if (entries.isNotEmpty)
                     OutlinedButton.icon(
                       key: const ValueKey('stock-sheet-history'),
                       onPressed: () => onHistory(entries),
                       icon: const Icon(Icons.history, size: 16),
-                      label: Text('Today ${entries.length}'),
+                      label: Text(day == null
+                          ? 'Today ${entries.length}'
+                          : '${entries.length}'),
                     ),
                 ],
               ),
@@ -1621,13 +1796,20 @@ class _ActionBar extends StatelessWidget {
   }
 }
 
-/// Today's entries of one product, newest first: tap one to edit it, or
+/// One day's entries of one product, newest first: tap one to edit it, or
 /// undo it. Pops `(entry, edit)`.
 class _HistorySheet extends StatelessWidget {
-  const _HistorySheet({required this.product, required this.entries});
+  const _HistorySheet({
+    required this.product,
+    required this.entries,
+    required this.dayLabel,
+  });
 
   final Product product;
   final List<SheetEntry> entries;
+
+  /// "Today", or the earlier day's "Sat, Dec 19".
+  final String dayLabel;
 
   /// "Counted 150", "Sold 2 case, 6 single", "Delivery +24".
   static String title(SheetEntry entry) => switch (entry.kind) {
@@ -1674,7 +1856,7 @@ class _HistorySheet extends StatelessWidget {
               padding: const EdgeInsets.fromLTRB(
                   AppTokens.space4, 0, AppTokens.space4, AppTokens.space2),
               child: Text(
-                '${product.name} · Today',
+                '${product.name} · $dayLabel',
                 style:
                     const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
               ),

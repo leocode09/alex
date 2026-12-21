@@ -86,7 +86,7 @@ class StockSheetHistory {
     final entries = <SheetEntry>[];
     final linkedSales = <String>{};
     for (final m in own) {
-      if (!range.contains(m.createdAt) || undone.contains(m.id)) continue;
+      if (!range.contains(m.sheetTime) || undone.contains(m.id)) continue;
       final ref = m.referenceId ?? '';
       if (ref.startsWith(sheetUndoPrefix) || ref.startsWith(sheetEditPrefix)) {
         continue;
@@ -96,7 +96,7 @@ class StockSheetHistory {
         if (sale != null) linkedSales.add(sale.id);
         entries.add(SheetEntry(
           kind: SheetEntryKind.count,
-          time: m.createdAt,
+          time: m.sheetTime,
           units: m.stockAfter,
           movement: m,
           sale: sale,
@@ -107,7 +107,7 @@ class StockSheetHistory {
         if (units <= 0) continue;
         entries.add(SheetEntry(
           kind: SheetEntryKind.delivery,
-          time: m.createdAt,
+          time: m.sheetTime,
           units: units,
           movement: m,
         ));

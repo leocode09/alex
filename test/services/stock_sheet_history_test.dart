@@ -1,11 +1,13 @@
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:alex/models/inventory_movement.dart';
 import 'package:alex/models/product.dart';
 import 'package:alex/models/sale.dart';
 import 'package:alex/repositories/inventory_movement_repository.dart';
 import 'package:alex/repositories/product_repository.dart';
 import 'package:alex/repositories/sale_repository.dart';
 import 'package:alex/services/sale_ledger_service.dart';
+import 'package:alex/services/stock_reconciler.dart';
 import 'package:alex/services/stock_sheet.dart';
 import 'package:alex/services/stock_sheet_history.dart';
 import 'package:alex/services/stock_sheet_sales.dart';
@@ -259,6 +261,199 @@ void main() {
       await ledger.deleteSale(entry.sale!);
       expect((await pepsi()).stock, 89);
       expect(await history(), isEmpty);
+    });
+  });
+
+  group('an earlier day', () {
+    setUp(resetLedgerStores);
+
+    late ProductRepository products;
+    late SaleLedgerService ledger;
+    final now = DateTime.now();
+    final yesterday = DateTime(now.year, now.month, now.day - 1, 12);
+
+    Future<Product> pepsi() async => (await products.getProductById('pepsi'))!;
+    Future<List<InventoryMovement>> movements() =>
+        InventoryMovementRepository().getAllMovements();
+    Future<List<SheetEntry>> history(DateTime day) async =>
+        StockSheetHistory.of(
+          product: await pepsi(),
+          movements: await movements(),
+          sales: await SaleRepository().getAllSales(),
+          day: day,
+        );
+    Future<List<StockSheetCell>> cells() async => StockSheet.build(
+          products: [await pepsi()],
+          movements: await movements(),
+          now: DateTime.now(),
+          dayCount: 3,
+        ).rows.single.cells;
+
+    setUp(() async {
+      products = ProductRepository();
+      await products.insertProduct(_pepsi());
+      ledger = SaleLedgerService(
+        productRepository: products,
+        saleRepository: SaleRepository(),
+        syncTrigger: (_) {},
+      );
+    });
+
+    test('a delivery counts on its day; the days after it follow', () async {
+      await products.applyStockChanges({'pepsi': 24},
+          reason: stockSheetDeliveryReason,
+          sealedPackages: {
+            'pepsi': {'crate': 1}
+          },
+          effectiveAt: yesterday);
+      final after = await pepsi();
+      expect(after.stock, 113);
+      expect(after.packages.first.packageCount, 3);
+
+      var row = await cells();
+      expect(row.map((c) => c.count), [89, 113, 113]);
+      expect(row[1].delivered, 24);
+      expect(row[2].delivered, 0);
+
+      // It is listed on its own day, not today.
+      expect(await history(DateTime.now()), isEmpty);
+      final entry = (await history(yesterday)).single;
+      expect(entry.kind, SheetEntryKind.delivery);
+      expect(entry.units, 24);
+
+      // Undone on that day too.
+      await products.recordStockCorrection(
+        'pepsi',
+        delta: -24,
+        reason: stockSheetDeliveryReason,
+        referenceId: '$sheetUndoPrefix${entry.movement!.id}',
+        effectiveAt: entry.movement!.sheetTime,
+      );
+      row = await cells();
+      expect(row.map((c) => c.count), [89, 89, 89]);
+      expect(row[1].delivered, 0);
+      expect(await history(yesterday), isEmpty);
+    });
+
+    test('every phone applies it, even one that counted since', () async {
+      // Another phone counted 89 two days ago; the delivery recorded for
+      // yesterday reaches it with its own movement dated now.
+      final anchor = InventoryMovement(
+        id: 'count',
+        productId: 'pepsi',
+        productName: 'Pepsi',
+        delta: 0,
+        stockBefore: 89,
+        stockAfter: 89,
+        reason: 'variance_count',
+        createdAt: DateTime(now.year, now.month, now.day - 2, 9),
+      );
+      await products.applyStockChanges({'pepsi': 24},
+          reason: stockSheetDeliveryReason, effectiveAt: yesterday);
+      final delivery = (await movements()).single;
+      expect(delivery.effectiveAt, yesterday);
+      expect(
+          InventoryMovement.fromMap(delivery.toMap()).effectiveAt, yesterday);
+      final next = StockReconciler.reconcile(
+        currentStock: {'pepsi': 89},
+        allMovements: [anchor, delivery],
+        newMovementIds: {delivery.id},
+      );
+      expect(next, {'pepsi': 113});
+    });
+
+    test("a count sells that day's gap and moves today's stock", () async {
+      // The sheet shows 89 at the end of yesterday: 3 crates, 2 packs, 5.
+      final shelf = sheetDayShelf(await pepsi(), 89);
+      expect(shelf.packages.map((p) => p.packageCount), [3, 2]);
+      expect(shelf.looseStock, 5);
+      final outcome = StockSheetSales.count(shelf,
+          packages: {'crate': 3, 'pack': 0}, singles: 0);
+      expect(outcome.soldUnits, 17);
+      await ledger.commitSale(Sale(
+        id: 'yesterday-sale',
+        items: outcome.lines,
+        total: outcome.amount,
+        paymentMethod: kPaymentCash,
+        employeeId: 'till',
+        amountPaid: outcome.amount,
+        createdAt: yesterday,
+        updatedAt: DateTime.now(),
+      ));
+      await products.recordProductVariance(
+        'pepsi',
+        countedStock: 72,
+        reasonCode: stockSheetCountReason,
+        referenceId: 'yesterday-sale',
+        expectedStock: 89 - 17,
+        effectiveAt: yesterday,
+      );
+      expect((await pepsi()).stock, 72);
+
+      final row = await cells();
+      expect(row.map((c) => c.count), [89, 72, 72]);
+      expect(row[1].sold, 17);
+      expect(row[1].counted, isTrue);
+      expect(row[2].sold, 0);
+      expect(row[2].counted, isFalse);
+
+      final entry = (await history(yesterday)).single;
+      expect(entry.kind, SheetEntryKind.count);
+      expect(entry.soldUnits, 17);
+
+      // Deleting yesterday's receipt nets out on yesterday.
+      await ledger.deleteSale(entry.sale!);
+      expect((await pepsi()).stock, 89);
+      final again = await cells();
+      expect(again[1].sold, 0);
+      expect(again[2].sold, 0);
+    });
+
+    test('a count of less, kept as lost, takes the gap off today', () async {
+      await products.applyStockChanges({'pepsi': -9}, reason: 'sale');
+      // Today: 80. Yesterday ended on 89; 85 were really there.
+      await products.recordProductVariance(
+        'pepsi',
+        countedStock: 85,
+        reasonCode: stockSheetCountReason,
+        expectedStock: 89,
+        effectiveAt: yesterday,
+      );
+      final after = await pepsi();
+      expect(after.stock, 76);
+      final count =
+          (await movements()).firstWhere((m) => m.reason == 'variance_count');
+      expect(count.delta, -4);
+      expect(count.stockAfter, 76);
+      final row = await cells();
+      expect(row.map((c) => c.count), [89, 85, 76]);
+    });
+
+    test('a receipt of today is placed at its own time', () {
+      expect(
+          SaleLedgerService.sheetTimeOf(
+              Sale(
+                id: 's',
+                items: const [],
+                total: 0,
+                paymentMethod: kPaymentCash,
+                employeeId: 'till',
+                createdAt: DateTime(2026, 12, 21, 9),
+              ),
+              now: DateTime(2026, 12, 21, 23)),
+          isNull);
+      expect(
+          SaleLedgerService.sheetTimeOf(
+              Sale(
+                id: 's',
+                items: const [],
+                total: 0,
+                paymentMethod: kPaymentCash,
+                employeeId: 'till',
+                createdAt: DateTime(2026, 12, 20, 9),
+              ),
+              now: DateTime(2026, 12, 21, 1)),
+          DateTime(2026, 12, 20, 9));
     });
   });
 }

@@ -16,6 +16,7 @@ import 'package:alex/utils/money_format.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:intl/intl.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
@@ -137,6 +138,125 @@ void main() {
     await tester.tap(find.text('Cancel'));
     await tester.pumpAndSettle();
     expect(find.text('Edit Soap'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('an earlier day is picked, then counted, sold or delivered',
+      (tester) async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    await tester.binding.setSurfaceSize(const Size(420, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final yesterday = DateTime(now.year, now.month, now.day - 1, 12);
+    // Soap: 4 delivered today, and 6 recorded today for yesterday.
+    final movements = [
+      InventoryMovement(
+        id: 'm1',
+        productId: 'p1',
+        productName: 'Soap',
+        delta: 4,
+        stockBefore: 26,
+        stockAfter: 30,
+        reason: stockSheetDeliveryReason,
+        createdAt: now,
+      ),
+      InventoryMovement(
+        id: 'm2',
+        productId: 'p1',
+        productName: 'Soap',
+        delta: 6,
+        stockBefore: 30,
+        stockAfter: 36,
+        reason: stockSheetDeliveryReason,
+        createdAt: now,
+        effectiveAt: yesterday,
+      ),
+    ];
+    final soap = Product(
+      id: 'p1',
+      name: 'Soap',
+      price: 2,
+      stock: 36,
+      createdAt: DateTime(2020),
+    );
+    final built = StockSheet.build(
+      products: [soap],
+      movements: movements,
+      now: now,
+    );
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          stockSheetProvider.overrideWith((ref) async => built),
+          inventoryMovementsProvider.overrideWith((ref) async => movements),
+          salesProvider.overrideWith((ref) async => <Sale>[]),
+        ],
+        child: MaterialApp(
+            theme: AppTheme.lightTheme, home: const StockSheetPage()),
+      ),
+    );
+    await tester.pump();
+
+    // Yesterday ended on 32, with the 6 it got; today 36.
+    final cell = find.byKey(const ValueKey('day|p1|5'));
+    expect(
+        find.descendant(of: cell, matching: find.text('32')), findsOneWidget);
+    expect(
+        find.descendant(of: cell, matching: find.text('+6')), findsOneWidget);
+
+    // The first tap picks the product and the day.
+    await tester.tap(cell);
+    await tester.pump();
+    final day = DateFormat('MMM d').format(yesterday);
+    expect(
+        tester
+            .widget<Text>(find.byKey(const ValueKey('stock-sheet-bar-stock')))
+            .data,
+        '$day: 32');
+    // Its entries are yesterday's: the delivery, not today's.
+    await tester.tap(find.byKey(const ValueKey('stock-sheet-history')));
+    await tester.pumpAndSettle();
+    expect(find.text('Delivery +6'), findsOneWidget);
+    expect(find.text('Delivery +4'), findsNothing);
+    expect(find.text('Soap · ${DateFormat('EEE, MMM d').format(yesterday)}'),
+        findsOneWidget);
+    await tester.tapAt(const Offset(10, 10));
+    await tester.pumpAndSettle();
+
+    // Sold starts from what was there at the end of that day.
+    await tester.tap(find.byKey(const ValueKey('stock-sheet-sell')));
+    await tester.pumpAndSettle();
+    expect(
+        tester
+            .widget<Text>(find.byKey(const ValueKey('stock-entry-in-stock')))
+            .data,
+        '${DateFormat('EEE, MMM d').format(yesterday)}: 32');
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+
+    // A second tap on the picked day opens its count.
+    await tester.tap(cell);
+    await tester.pumpAndSettle();
+    final modes = tester.widget<SegmentedButton<StockEntryMode>>(
+        find.byKey(const ValueKey('stock-entry-mode')));
+    expect(modes.selected, {StockEntryMode.count});
+    expect(
+        tester
+            .widget<TextField>(find.byKey(const ValueKey('stock-entry-value')))
+            .controller!
+            .text,
+        '32');
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+
+    // Today's cell goes back to today.
+    await tester.tap(find.byKey(const ValueKey('today|p1')));
+    await tester.pump();
+    expect(
+        tester
+            .widget<Text>(find.byKey(const ValueKey('stock-sheet-bar-stock')))
+            .data,
+        '36');
+    expect(find.text('Today 1'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
