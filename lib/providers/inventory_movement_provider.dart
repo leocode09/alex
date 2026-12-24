@@ -32,7 +32,7 @@ final productInventoryMovementsProvider = FutureProvider.autoDispose
 });
 
 /// Every variance (stock count) movement in the log, newest first (no
-/// count limit; the Daily Stock Sheet logs one per counted cell).
+/// count limit; an in-store stock invoice logs one per product).
 final allInventoryVariancesProvider =
     FutureProvider<List<InventoryMovement>>((ref) async {
   final movements = await ref.watch(inventoryMovementsProvider.future);

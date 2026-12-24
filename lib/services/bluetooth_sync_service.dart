@@ -1140,7 +1140,8 @@ class BluetoothSyncService extends ChangeNotifier {
       d.stores.length +
       d.inventoryMovements.length +
       d.customerCreditEntries.length +
-      d.customerPayments.length;
+      d.customerPayments.length +
+      d.stockInvoices.length;
 }
 
 class _BtPeer {

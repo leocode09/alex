@@ -318,34 +318,6 @@ class ProductNotifier extends StateNotifier<AsyncValue<void>> {
     }
   }
 
-  Future<bool> recordStockCorrection(
-    String productId, {
-    required int delta,
-    required String reason,
-    required String referenceId,
-    String? note,
-    DateTime? effectiveAt,
-  }) async {
-    state = const AsyncValue.loading();
-    try {
-      await repository.recordStockCorrection(
-        productId,
-        delta: delta,
-        reason: reason,
-        referenceId: referenceId,
-        note: note,
-        effectiveAt: effectiveAt,
-      );
-      state = const AsyncValue.data(null);
-      _invalidateProductCaches(productId: productId);
-      DataSyncTriggers.trigger(reason: 'product_stock_corrected');
-      return true;
-    } catch (e, stack) {
-      state = AsyncValue.error(e, stack);
-      return false;
-    }
-  }
-
   Future<bool> barcodeExists(String barcode, {String? excludeId}) async {
     try {
       return await repository.barcodeExists(barcode, excludeId: excludeId);

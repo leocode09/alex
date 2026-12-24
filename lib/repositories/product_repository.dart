@@ -585,55 +585,79 @@ class ProductRepository {
         }
       });
 
-  /// Records a correction of an earlier movement (an undo or an edit on
-  /// the stock sheet): a stock change of [delta] with [reason] and
-  /// [referenceId], or, when [delta] is zero, a movement without a change
-  /// that still marks the earlier one as corrected.
-  Future<void> recordStockCorrection(
-    String productId, {
-    required int delta,
-    required String reason,
+  /// Records a count of several products at once (an in-store stock
+  /// invoice): each one's stock becomes the counted units, whole packages
+  /// in their sealed counts and the rest loose, with one count movement
+  /// per product, in one write. Returns the stock change per product.
+  Future<Map<String, int>> recordStockCounts(
+    Map<String, ({int units, Map<String, int> packages})> counts, {
     required String referenceId,
     String? note,
-
-    /// Where the stock sheet places the correction: the corrected entry's
-    /// own day, when it was recorded for an earlier day.
-    DateTime? effectiveAt,
   }) =>
       _locked(() async {
-        if (delta != 0) {
-          await applyStockChanges(
-            {productId: delta},
-            reason: reason,
-            referenceId: referenceId,
-            note: note,
-            effectiveAt: effectiveAt,
-          );
-          return;
-        }
-        final product = await getProductById(productId);
-        if (product == null) {
-          throw StockOperationException('Product not found: $productId');
-        }
-        final saved = await _inventoryMovementRepo.addMovement(
-          InventoryMovement(
+        final products = [...await getAllProducts()];
+        final indexById = {
+          for (final (i, p) in products.indexed) p.id: i,
+        };
+        final now = DateTime.now();
+        final changes = <String, int>{};
+        final movements = <InventoryMovement>[];
+        for (final MapEntry(key: id, value: count) in counts.entries) {
+          final index = indexById[id];
+          if (index == null) {
+            throw const StockOperationException(
+                'A product on the list no longer exists.');
+          }
+          if (count.units < 0) {
+            throw const StockOperationException(
+                'Counted stock cannot be negative.');
+          }
+          final before = products[index];
+          var after = withStock(before.copyWith(updatedAt: now), count.units);
+          var sealed = 0;
+          final packages = [
+            for (final pkg in after.packages)
+              if (pkg.id == productPackageSingleItemId ||
+                  pkg.unitsPerPackage <= 0)
+                pkg
+              else
+                pkg.copyWith(packageCount: count.packages[pkg.id] ?? 0),
+          ];
+          for (final MapEntry(key: pkgId, value: n) in count.packages.entries) {
+            for (final pkg in after.packages) {
+              if (pkg.id == pkgId) sealed += n * pkg.unitsPerPackage;
+            }
+          }
+          if (sealed <= count.units) {
+            after = after.copyWith(
+                packages: packages, looseStock: count.units - sealed);
+          }
+          products[index] = after;
+          final delta = count.units - before.stock;
+          changes[id] = delta;
+          movements.add(InventoryMovement(
             id: _uuid.v4(),
-            productId: product.id,
-            productName: product.name,
-            delta: 0,
-            stockBefore: product.stock,
-            stockAfter: product.stock,
-            reason: reason,
+            productId: before.id,
+            productName: before.name,
+            delta: delta,
+            stockBefore: before.stock,
+            stockAfter: count.units,
+            reason: '${InventoryMovement.varianceReasonPrefix}count',
             referenceId: referenceId,
             note: note,
-            unitPrice: product.price,
-            unitCost: product.costPrice,
-            effectiveAt: effectiveAt,
-          ),
-        );
-        if (!saved) {
-          throw const StockOperationException('Failed to save the correction.');
+            unitPrice: before.price,
+            unitCost: before.costPrice,
+            createdAt: now,
+          ));
         }
+        if (movements.isEmpty) return changes;
+        if (!await _saveProducts(products)) {
+          throw const StockOperationException('Failed to save the count.');
+        }
+        if (!await _inventoryMovementRepo.addMovements(movements)) {
+          debugPrint('Warning: counts were saved but not their movements.');
+        }
+        return changes;
       });
 
   /// Puts [counted] whole packages in each package of the product and the

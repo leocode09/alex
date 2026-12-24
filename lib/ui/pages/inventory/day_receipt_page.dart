@@ -1,13 +1,7 @@
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
-import 'package:share_plus/share_plus.dart';
 
-import '../../../helpers/license_gate.dart';
-import '../../../models/license_policy.dart';
-import '../../../providers/printer_provider.dart';
 import '../../../providers/receipt_provider.dart';
 import '../../../providers/sale_provider.dart';
 import '../../../services/stock_sheet_sales.dart';
@@ -15,11 +9,11 @@ import '../../../utils/date_ranges.dart';
 import '../../../utils/money_format.dart';
 import '../../design_system/app_theme_extensions.dart';
 import '../../design_system/app_tokens.dart';
-import '../../widgets/printer_picker_dialog.dart';
+import '../../widgets/receipt_actions_bar.dart';
 import '../../widgets/receipt_paper.dart';
 
 /// Everything sold on one day as one receipt, made from the day's sales
-/// (the till and the stock sheet alike), ready to share or print.
+/// (the till and the stock invoices alike), ready to share or print.
 class DayReceiptPage extends ConsumerStatefulWidget {
   const DayReceiptPage({super.key, required this.day});
 
@@ -31,7 +25,6 @@ class DayReceiptPage extends ConsumerStatefulWidget {
 
 class _DayReceiptPageState extends ConsumerState<DayReceiptPage> {
   late DateTime _day = DayRange.startOfDay(widget.day);
-  bool _printing = false;
 
   bool get _isToday => _day == DayRange.startOfDay(DateTime.now());
 
@@ -39,55 +32,6 @@ class _DayReceiptPageState extends ConsumerState<DayReceiptPage> {
         _day = DayRange.startOfDay(
             DateTime(_day.year, _day.month, _day.day + days, 12));
       });
-
-  void _message(String text) {
-    if (!mounted) return;
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(text)));
-  }
-
-  Future<void> _share(DaySales sales) async {
-    final settings = ref.read(receiptSettingsProvider);
-    final text =
-        sales.document(settings, fallbackShopName: accountShopName()).toPlainText();
-    if (kIsWeb ||
-        defaultTargetPlatform == TargetPlatform.windows ||
-        defaultTargetPlatform == TargetPlatform.linux) {
-      await Clipboard.setData(ClipboardData(text: text));
-      _message('Receipt copied');
-      return;
-    }
-    await Share.share(text,
-        subject: 'Sales ${DateFormat('d MMM y').format(_day)}');
-  }
-
-  Future<void> _print(DaySales sales) async {
-    if (!LicenseGate.isAllowed(FeatureKey.printing)) {
-      _message('Printing is not available for this shop.');
-      return;
-    }
-    final settings = ref.read(receiptSettingsProvider);
-    final printer = ref.read(printerServiceProvider);
-    setState(() => _printing = true);
-    try {
-      await printer.printDocument(sales.document(
-        settings,
-        money: MoneyFormat.current.printable,
-        fallbackShopName: accountShopName(),
-      ));
-      _message('Printed');
-    } catch (_) {
-      if (!mounted) return;
-      _message('Could not print. Check the printer.');
-      await showDialog<void>(
-        context: context,
-        builder: (_) => const PrinterDialog(),
-      );
-    } finally {
-      if (mounted) setState(() => _printing = false);
-    }
-  }
 
   @override
   Widget build(BuildContext context) {
@@ -176,41 +120,11 @@ class _DayReceiptPageState extends ConsumerState<DayReceiptPage> {
                   ),
                 ),
               ),
-              Material(
-                color: extras.panel,
-                child: SafeArea(
-                  top: false,
-                  child: Container(
-                    decoration: BoxDecoration(
-                      border: Border(
-                        top: BorderSide(
-                            color: extras.border, width: AppTokens.border),
-                      ),
-                    ),
-                    padding: const EdgeInsets.all(AppTokens.space2),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: OutlinedButton.icon(
-                            key: const ValueKey('day-receipt-share'),
-                            onPressed: () => _share(day),
-                            icon: const Icon(Icons.share_outlined, size: 18),
-                            label: const Text('Share'),
-                          ),
-                        ),
-                        const SizedBox(width: AppTokens.space2),
-                        Expanded(
-                          child: FilledButton.icon(
-                            key: const ValueKey('day-receipt-print'),
-                            onPressed: _printing ? null : () => _print(day),
-                            icon: const Icon(Icons.print_outlined, size: 18),
-                            label: const Text('Print'),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
+              ReceiptActionsBar(
+                keyPrefix: 'day-receipt',
+                subject: 'Sales ${DateFormat('d MMM y').format(_day)}',
+                document: (money) => day.document(settings,
+                    money: money, fallbackShopName: accountShopName()),
               ),
             ],
           );

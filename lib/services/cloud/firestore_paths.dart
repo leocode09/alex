@@ -40,6 +40,9 @@ class FirestorePaths {
   /// Repayment log (append-only). Covered by the generic synced-data rule
   /// under `/shops/{shopId}`; older versions never listen to it.
   static const String customerPaymentsSubcollection = 'customerPayments';
+
+  /// Stock invoices (append-only, deletions as tombstones). Same rule.
+  static const String stockInvoicesSubcollection = 'stockInvoices';
   static const String settingsSubcollection = 'settings';
 
   /// Member-only docs under /shops/{shopId}/private (e.g. `lan` holds the
@@ -71,5 +74,6 @@ class FirestorePaths {
     inventoryMovementsSubcollection,
     customerCreditEntriesSubcollection,
     customerPaymentsSubcollection,
+    stockInvoicesSubcollection,
   ];
 }

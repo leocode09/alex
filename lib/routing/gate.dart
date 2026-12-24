@@ -436,7 +436,7 @@ enum ShellTab {
 }
 
 /// Shell routes opened from the Inventory tab: the catalog, categories,
-/// the stock overview and the daily stock sheet.
+/// the stock overview and the stock invoices.
 const List<String> _inventoryTabPrefixes = [
   GatePaths.products,
   '/categories',

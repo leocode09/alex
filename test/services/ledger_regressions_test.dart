@@ -18,7 +18,6 @@ import 'package:alex/services/bonus_engine.dart';
 import 'package:alex/services/customer_ledger.dart';
 import 'package:alex/services/sale_ledger_service.dart';
 import 'package:alex/services/stock_reconciler.dart';
-import 'package:alex/services/stock_sheet.dart';
 import 'package:alex/services/sync_service.dart';
 
 import 'ledger_fixture.dart';
@@ -571,8 +570,8 @@ void main() {
 
   group('stock-3 / data-03: rollback after a failed sale write', () {
     test(
-        'logs a compensating movement, so peers, the reconciler and the '
-        'stock sheet see no sale', () async {
+        'logs a compensating movement, so peers and the '
+        'reconciler see no sale', () async {
       sales.failInsert = true;
       await expectLater(
         service.commitSale(testSale('s1',
@@ -592,13 +591,6 @@ void main() {
         newMovementIds: {for (final m in movements) m.id},
       );
       expect(peer, isEmpty);
-
-      final sheet = StockSheet.build(
-        products: await products.getAllProducts(),
-        movements: movements,
-        now: DateTime.now(),
-      );
-      expect(sheet.soldToday, 0);
     });
   });
 

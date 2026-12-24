@@ -93,11 +93,10 @@ class _ProductCatalogPageState extends ConsumerState<ProductCatalogPage> {
             style: TextStyle(fontWeight: FontWeight.w600)),
         centerTitle: false,
         actions: [
-          // Straight to the day-by-day stock counts (it used to be two
-          // screens deep: Restock Inventory → Daily Stock Sheet).
+          // Straight to what is in the store, what came in and what sold.
           IconButton(
-            icon: const Icon(Icons.table_chart_outlined),
-            tooltip: 'Daily Stock Sheet',
+            icon: const Icon(Icons.receipt_long_outlined),
+            tooltip: 'Stock Invoices',
             onPressed: () => context.push('/inventory/stock-sheet'),
           ),
           // No PIN to open: every change on that page asks for it.

@@ -8,6 +8,7 @@ import 'inventory_movement.dart';
 import 'product.dart';
 import 'sale.dart';
 import 'store.dart';
+import 'stock_invoice.dart';
 import 'shop_app_settings.dart';
 
 /// Envelope for all synced data.
@@ -30,6 +31,9 @@ class SyncData {
   /// skipped by their parser), so adding it is harmless to them.
   final List<CustomerPaymentEntry> customerPayments;
 
+  /// Stock invoices (in store, came in, sold). Older versions ignore them.
+  final List<StockInvoice> stockInvoices;
+
   final List<String> deletedProductIds;
   final List<String> deletedCategoryIds;
   final List<String> deletedCustomerIds;
@@ -38,6 +42,7 @@ class SyncData {
   final List<String> deletedStoreIds;
   final List<String> deletedCustomerCreditEntryIds;
   final List<String> deletedCustomerPaymentIds;
+  final List<String> deletedStockInvoiceIds;
   final List<String> deletedSaleIds;
 
   final ShopAppSettings? shopAppSettings;
@@ -56,6 +61,7 @@ class SyncData {
     this.inventoryMovements = const [],
     this.customerCreditEntries = const [],
     this.customerPayments = const [],
+    this.stockInvoices = const [],
     this.deletedProductIds = const [],
     this.deletedCategoryIds = const [],
     this.deletedCustomerIds = const [],
@@ -64,6 +70,7 @@ class SyncData {
     this.deletedStoreIds = const [],
     this.deletedCustomerCreditEntryIds = const [],
     this.deletedCustomerPaymentIds = const [],
+    this.deletedStockInvoiceIds = const [],
     this.deletedSaleIds = const [],
     this.shopAppSettings,
     DateTime? syncTimestamp,
@@ -84,6 +91,7 @@ class SyncData {
       'customerCreditEntries':
           customerCreditEntries.map((e) => e.toMap()).toList(),
       'customerPayments': customerPayments.map((e) => e.toMap()).toList(),
+      'stockInvoices': stockInvoices.map((e) => e.toMap()).toList(),
       'deletedProductIds': deletedProductIds,
       'deletedCategoryIds': deletedCategoryIds,
       'deletedCustomerIds': deletedCustomerIds,
@@ -92,6 +100,7 @@ class SyncData {
       'deletedStoreIds': deletedStoreIds,
       'deletedCustomerCreditEntryIds': deletedCustomerCreditEntryIds,
       'deletedCustomerPaymentIds': deletedCustomerPaymentIds,
+      'deletedStockInvoiceIds': deletedStockInvoiceIds,
       'deletedSaleIds': deletedSaleIds,
       if (shopAppSettings != null) 'shopAppSettings': shopAppSettings!.toJson(),
       'syncTimestamp': syncTimestamp.toIso8601String(),
@@ -153,6 +162,10 @@ class SyncData {
           json['customerPayments'],
           (m) => CustomerPaymentEntry.fromMap(m),
         ),
+        stockInvoices: _decodeList(
+          json['stockInvoices'],
+          (m) => StockInvoice.fromMap(m),
+        ),
         deletedProductIds: _decodeIds(json['deletedProductIds']),
         deletedCategoryIds: _decodeIds(json['deletedCategoryIds']),
         deletedCustomerIds: _decodeIds(json['deletedCustomerIds']),
@@ -163,6 +176,7 @@ class SyncData {
             _decodeIds(json['deletedCustomerCreditEntryIds']),
         deletedCustomerPaymentIds:
             _decodeIds(json['deletedCustomerPaymentIds']),
+        deletedStockInvoiceIds: _decodeIds(json['deletedStockInvoiceIds']),
         deletedSaleIds: _decodeIds(json['deletedSaleIds']),
         shopAppSettings: json['shopAppSettings'] is Map
             ? ShopAppSettings.fromJson(
@@ -191,7 +205,8 @@ class SyncData {
       stores.length +
       inventoryMovements.length +
       customerCreditEntries.length +
-      customerPayments.length;
+      customerPayments.length +
+      stockInvoices.length;
 
   /// No entity records (tombstones / shop settings may still be present).
   bool get isEmpty => totalItems == 0;
@@ -220,6 +235,8 @@ class SyncData {
           SyncRecord.of(SyncCollections.customerCreditEntries, v),
         for (final v in customerPayments)
           SyncRecord.of(SyncCollections.customerPayments, v),
+        for (final v in stockInvoices)
+          SyncRecord.of(SyncCollections.stockInvoices, v),
       ];
 
   /// Tombstoned ids keyed by collection.
@@ -233,6 +250,7 @@ class SyncData {
         SyncCollections.stores: deletedStoreIds,
         SyncCollections.customerCreditEntries: deletedCustomerCreditEntryIds,
         SyncCollections.customerPayments: deletedCustomerPaymentIds,
+        SyncCollections.stockInvoices: deletedStockInvoiceIds,
       };
 
   /// One payload holding all of [parts] (oldest first): the newest version
@@ -284,6 +302,7 @@ class SyncData {
     List<InventoryMovement>? inventoryMovements,
     List<CustomerCreditEntry>? customerCreditEntries,
     List<CustomerPaymentEntry>? customerPayments,
+    List<StockInvoice>? stockInvoices,
     List<String>? deletedProductIds,
     List<String>? deletedCategoryIds,
     List<String>? deletedCustomerIds,
@@ -292,6 +311,7 @@ class SyncData {
     List<String>? deletedStoreIds,
     List<String>? deletedCustomerCreditEntryIds,
     List<String>? deletedCustomerPaymentIds,
+    List<String>? deletedStockInvoiceIds,
     List<String>? deletedSaleIds,
     ShopAppSettings? shopAppSettings,
     DateTime? syncTimestamp,
@@ -310,6 +330,7 @@ class SyncData {
       customerCreditEntries:
           customerCreditEntries ?? this.customerCreditEntries,
       customerPayments: customerPayments ?? this.customerPayments,
+      stockInvoices: stockInvoices ?? this.stockInvoices,
       deletedProductIds: deletedProductIds ?? this.deletedProductIds,
       deletedCategoryIds: deletedCategoryIds ?? this.deletedCategoryIds,
       deletedCustomerIds: deletedCustomerIds ?? this.deletedCustomerIds,
@@ -320,6 +341,8 @@ class SyncData {
           deletedCustomerCreditEntryIds ?? this.deletedCustomerCreditEntryIds,
       deletedCustomerPaymentIds:
           deletedCustomerPaymentIds ?? this.deletedCustomerPaymentIds,
+      deletedStockInvoiceIds:
+          deletedStockInvoiceIds ?? this.deletedStockInvoiceIds,
       deletedSaleIds: deletedSaleIds ?? this.deletedSaleIds,
       shopAppSettings: shopAppSettings ?? this.shopAppSettings,
       syncTimestamp: syncTimestamp ?? this.syncTimestamp,
@@ -344,6 +367,7 @@ class SyncCollections {
   static const String inventoryMovements = 'inventoryMovements';
   static const String customerCreditEntries = 'customerCreditEntries';
   static const String customerPayments = 'customerPayments';
+  static const String stockInvoices = 'stockInvoices';
 
   static const List<String> all = <String>[
     products,
@@ -356,6 +380,7 @@ class SyncCollections {
     inventoryMovements,
     customerCreditEntries,
     customerPayments,
+    stockInvoices,
   ];
 
   /// Collections no page writes or reads any more (the old Employees and
@@ -374,6 +399,7 @@ class SyncCollections {
     inventoryMovements,
     customerCreditEntries,
     customerPayments,
+    stockInvoices,
   ];
 
   /// Immutable ledgers: written once, never edited. Versioned by createdAt.
@@ -381,6 +407,7 @@ class SyncCollections {
     inventoryMovements,
     customerCreditEntries,
     customerPayments,
+    stockInvoices,
   };
 
   /// Stable `collection/id` key used by sync bookkeeping maps and sets.
@@ -419,6 +446,7 @@ class SyncRecord {
       InventoryMovement v => (v.id, v.createdAt),
       CustomerCreditEntry v => (v.id, v.createdAt),
       CustomerPaymentEntry v => (v.id, v.createdAt),
+      StockInvoice v => (v.id, v.createdAt),
       _ => throw ArgumentError('Unsupported sync value: ${value.runtimeType}'),
     };
     return SyncRecord(
@@ -445,6 +473,7 @@ class SyncRecord {
         SyncCollections.customerCreditEntries =>
           CustomerCreditEntry.fromMap(map),
         SyncCollections.customerPayments => CustomerPaymentEntry.fromMap(map),
+        SyncCollections.stockInvoices => StockInvoice.fromMap(map),
         _ => throw ArgumentError('Unknown collection $collection'),
       };
       return of(collection, value);
@@ -464,6 +493,7 @@ class SyncRecord {
         InventoryMovement v => v.toMap(),
         CustomerCreditEntry v => v.toMap(),
         CustomerPaymentEntry v => v.toMap(),
+        StockInvoice v => v.toMap(),
         _ =>
           throw ArgumentError('Unsupported sync value: ${value.runtimeType}'),
       };
@@ -503,6 +533,7 @@ class SyncDataBuilder {
           items<CustomerCreditEntry>(SyncCollections.customerCreditEntries),
       customerPayments:
           items<CustomerPaymentEntry>(SyncCollections.customerPayments),
+      stockInvoices: items<StockInvoice>(SyncCollections.stockInvoices),
       deletedProductIds: dead(SyncCollections.products),
       deletedCategoryIds: dead(SyncCollections.categories),
       deletedCustomerIds: dead(SyncCollections.customers),
@@ -512,6 +543,7 @@ class SyncDataBuilder {
       deletedCustomerCreditEntryIds:
           dead(SyncCollections.customerCreditEntries),
       deletedCustomerPaymentIds: dead(SyncCollections.customerPayments),
+      deletedStockInvoiceIds: dead(SyncCollections.stockInvoices),
       deletedSaleIds: dead(SyncCollections.sales),
       shopAppSettings: settings,
       deviceId: deviceId,

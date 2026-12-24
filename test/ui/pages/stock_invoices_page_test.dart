@@ -1,0 +1,369 @@
+import 'package:alex/models/inventory_movement.dart';
+import 'package:alex/models/product.dart';
+import 'package:alex/models/sale.dart';
+import 'package:alex/models/stock_invoice.dart';
+import 'package:alex/providers/inventory_movement_provider.dart';
+import 'package:alex/providers/printer_provider.dart';
+import 'package:alex/providers/product_provider.dart';
+import 'package:alex/providers/sale_provider.dart';
+import 'package:alex/providers/stock_invoice_provider.dart';
+import 'package:alex/services/printer_service.dart';
+import 'package:alex/services/stock_invoice_service.dart';
+import 'package:alex/services/stock_sheet_sales.dart';
+import 'package:alex/ui/pages/inventory/day_receipt_page.dart';
+import 'package:alex/ui/pages/inventory/stock_invoice_editor_page.dart';
+import 'package:alex/ui/pages/inventory/stock_invoices_page.dart';
+import 'package:alex/ui/themes/app_theme.dart';
+import 'package:alex/utils/money_format.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+/// Records what the pages ask for, without the stores.
+class _FakeService extends StockInvoiceService {
+  _FakeService() : super(syncTrigger: (_) {});
+
+  StockCountPlan? nextPlan;
+  final List<(String, Map<String, StockQuantity>)> saved = [];
+  final List<String> deleted = [];
+
+  StockInvoice _made(StockInvoiceKind kind) => StockInvoice(
+      id: 'made', kind: kind, lines: const [], createdAt: DateTime.now());
+
+  @override
+  Future<StockCountPlan> planCount(
+          Map<String, StockQuantity> quantities) async =>
+      nextPlan!;
+
+  @override
+  Future<StockInvoice> saveInStore(Map<String, StockQuantity> quantities,
+      {required String author}) async {
+    saved.add(('in_store', quantities));
+    return _made(StockInvoiceKind.inStore);
+  }
+
+  @override
+  Future<StockInvoice> saveCameIn(Map<String, StockQuantity> quantities,
+      {required String author}) async {
+    saved.add(('came_in', quantities));
+    return _made(StockInvoiceKind.cameIn);
+  }
+
+  @override
+  Future<void> delete(StockInvoice invoice) async => deleted.add(invoice.id);
+}
+
+void main() {
+  final now = DateTime.now();
+  final soap = Product(id: 'soap', name: 'Soap', price: 2, stock: 10);
+  final beer = Product(
+    id: 'beer',
+    name: 'Beer',
+    price: 1,
+    costPrice: 0.5,
+    stock: 30,
+    looseStock: 6,
+    packages: [
+      ProductPackage(
+          id: 'crate',
+          name: 'Crate',
+          unitsPerPackage: 24,
+          packagePrice: 24,
+          packageCostPrice: 12,
+          packageCount: 1),
+    ],
+  );
+
+  StockInvoiceLine line(int units, {int before = 0, int cameIn = 0,
+          int left = 0, double? profit}) =>
+      StockInvoiceLine(
+          productId: 'soap',
+          name: 'Soap',
+          units: units,
+          singles: units,
+          amount: units * 2.0,
+          before: before,
+          cameIn: cameIn,
+          left: left,
+          profit: profit);
+
+  // Yesterday: 10 in store. Today: 5 came in, 8 left, so 7 sold.
+  final yesterday = DateTime(now.year, now.month, now.day - 1, 9);
+  final history = [
+    StockInvoice(
+        id: 'sold-b',
+        kind: StockInvoiceKind.sold,
+        countId: 'b',
+        saleId: 'x',
+        since: yesterday,
+        createdAt: now,
+        lines: [line(7, before: 10, cameIn: 5, left: 8, profit: 3.5)]),
+    StockInvoice(
+        id: 'b',
+        kind: StockInvoiceKind.inStore,
+        createdAt: now,
+        lines: [line(8)]),
+    StockInvoice(
+        id: 'c',
+        kind: StockInvoiceKind.cameIn,
+        createdAt: now.subtract(const Duration(milliseconds: 5)),
+        lines: [line(5)]),
+    StockInvoice(
+        id: 'a',
+        kind: StockInvoiceKind.inStore,
+        createdAt: yesterday,
+        lines: [line(10)]),
+  ];
+
+  late _FakeService service;
+
+  setUp(() {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    MoneyFormat.current = MoneyFormat.defaults;
+    service = _FakeService();
+  });
+
+  Future<void> pump(
+    WidgetTester tester, {
+    List<StockInvoice> invoices = const [],
+    ThemeData? theme,
+    Size size = const Size(420, 900),
+    double keyboard = 0,
+    Widget home = const StockInvoicesPage(),
+    PrinterService? printer,
+    List<Sale> sales = const [],
+  }) async {
+    tester.view.physicalSize = size;
+    tester.view.devicePixelRatio = 1;
+    tester.view.viewInsets = FakeViewPadding(bottom: keyboard);
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(ProviderScope(
+      overrides: [
+        stockInvoicesProvider.overrideWith((ref) async => invoices),
+        stockInvoiceServiceProvider.overrideWithValue(service),
+        productsProvider.overrideWith((ref) async => [soap, beer]),
+        salesProvider.overrideWith((ref) async => sales),
+        inventoryMovementsProvider
+            .overrideWith((ref) async => <InventoryMovement>[]),
+        if (printer != null) printerServiceProvider.overrideWithValue(printer),
+      ],
+      child: MaterialApp(theme: theme ?? AppTheme.lightTheme, home: home),
+    ));
+    await tester.pumpAndSettle();
+  }
+
+  Finder key(String k) => find.byKey(ValueKey(k));
+
+  for (final theme in [AppTheme.lightTheme, AppTheme.darkTheme]) {
+    testWidgets('the list, by day (${theme.brightness.name})', (tester) async {
+      await pump(tester,
+          invoices: history, theme: theme, size: const Size(360, 640));
+      expect(find.text('Today'), findsOneWidget);
+      expect(find.text('Yesterday'), findsOneWidget);
+      expect(find.text('Sold'), findsOneWidget);
+      expect(find.text(r'$14.00'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets('an empty list says how to start', (tester) async {
+    await pump(tester);
+    expect(find.textContaining('Start with In store'), findsOneWidget);
+    expect(key('stock-new-in-store'), findsOneWidget);
+    expect(key('stock-new-came-in'), findsOneWidget);
+  });
+
+  testWidgets('the sold invoice: sum, total, profit, print', (tester) async {
+    final printed = <String>[];
+    final printer = PrinterService()
+      ..debugDocumentPrintOverride =
+          (document) async => printed.add(document.toPlainText());
+    addTearDown(() => printer.debugDocumentPrintOverride = null);
+    await pump(tester, invoices: history, printer: printer);
+    await tester.tap(key('stock-invoice-sold-b'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('10 + 5 - 8 = 7'), findsOneWidget);
+    expect(find.text(r'Profit $3.50'), findsOneWidget);
+    await tester.tap(key('stock-invoice-print'));
+    await tester.pumpAndSettle();
+    expect(printed.single, contains('SOLD'));
+    expect(printed.single.toLowerCase(), isNot(contains('profit')));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('only the newest can be changed; deleting asks first',
+      (tester) async {
+    await pump(tester, invoices: history);
+    await tester.tap(key('stock-invoice-c'));
+    await tester.pumpAndSettle();
+    expect(key('stock-invoice-edit'), findsNothing);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+
+    await tester.tap(key('stock-invoice-b'));
+    await tester.pumpAndSettle();
+    await tester.tap(key('stock-invoice-delete'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Its Sold invoice'), findsOneWidget);
+    expect(service.deleted, isEmpty);
+    await tester.tap(key('stock-invoice-delete-confirm'));
+    await tester.pumpAndSettle();
+    expect(service.deleted, ['b']);
+    expect(find.text('Yesterday'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('came in: type, see the total, save', (tester) async {
+    await pump(tester);
+    await tester.tap(key('stock-new-came-in'));
+    await tester.pumpAndSettle();
+    await tester.enterText(key('stock-qty-soap-value'), '5');
+    await tester.enterText(key('stock-qty-beer-pkg-crate'), '2');
+    await tester.pump();
+    expect(find.text('2 products'), findsOneWidget);
+    expect(find.text(r'$58.00'), findsOneWidget);
+    await tester.tap(key('stock-editor-save'));
+    await tester.pumpAndSettle();
+    final (kind, q) = service.saved.single;
+    expect(kind, 'came_in');
+    expect(q['soap']!.singles, 5);
+    expect(q['beer']!.packages, {'crate': 2});
+    // Saved: the draft is gone.
+    expect(
+        (await SharedPreferences.getInstance())
+            .getKeys()
+            .where((k) => k.contains('draft')),
+        isEmpty);
+    expect(find.byType(StockInvoiceEditorPage), findsNothing);
+  });
+
+  testWidgets('a count shows what sold and what was left empty first',
+      (tester) async {
+    service.nextPlan = StockCountPlan(
+        lines: const [],
+        saleItems: const [],
+        soldLines: [line(7)],
+        counts: const {},
+        missing: const ['Beer'],
+        since: yesterday);
+    await pump(tester, invoices: history);
+    await tester.tap(key('stock-new-in-store'));
+    await tester.pumpAndSettle();
+    // The last count, to compare with.
+    expect(find.text('Before 8'), findsOneWidget);
+    await tester.enterText(key('stock-qty-soap-value'), '0');
+    await tester.pump();
+    await tester.tap(key('stock-editor-save'));
+    await tester.pumpAndSettle();
+    expect(find.text(r'Sold $14.00'), findsOneWidget);
+    expect(find.textContaining('Beer'), findsWidgets);
+    await tester.tap(find.text('Back'));
+    await tester.pumpAndSettle();
+    expect(service.saved, isEmpty);
+    await tester.tap(key('stock-editor-save'));
+    await tester.pumpAndSettle();
+    await tester.tap(key('stock-count-confirm'));
+    await tester.pumpAndSettle();
+    expect(service.saved.single.$2['soap']!.singles, 0);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('leaving keeps what was typed; Clear empties it',
+      (tester) async {
+    await pump(tester);
+    await tester.tap(key('stock-new-in-store'));
+    await tester.pumpAndSettle();
+    await tester.enterText(key('stock-qty-soap-value'), '12');
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    await tester.tap(key('stock-new-in-store'));
+    await tester.pumpAndSettle();
+    expect(find.text('12'), findsOneWidget);
+    expect(find.text('1 product'), findsOneWidget);
+    await tester.tap(key('stock-editor-clear'));
+    await tester.pumpAndSettle();
+    expect(find.text('12'), findsNothing);
+    expect(find.text('0 products'), findsOneWidget);
+    await tester.tap(key('stock-editor-save'));
+    await tester.pump();
+    expect(service.saved, isEmpty);
+    await tester.pump(const Duration(seconds: 5));
+  });
+
+  testWidgets('search keeps what is typed in hidden rows', (tester) async {
+    await pump(tester,
+        home: const StockInvoiceEditorPage(kind: StockInvoiceKind.cameIn),
+        size: const Size(360, 640),
+        keyboard: 300);
+    expect(tester.takeException(), isNull);
+    await tester.enterText(key('stock-qty-soap-value'), '3');
+    await tester.enterText(
+        find.descendant(
+            of: key('stock-editor-search'), matching: find.byType(TextField)),
+        'beer');
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(find.text('Soap'), findsNothing);
+    expect(find.text('Beer'), findsOneWidget);
+    expect(find.text('1 product'), findsOneWidget);
+    await tester.tap(key('stock-editor-save'));
+    await tester.pumpAndSettle();
+    expect(service.saved.single.$2.keys, ['soap']);
+  });
+
+  testWidgets('editing starts from the invoice and replaces it',
+      (tester) async {
+    await pump(tester, invoices: history.sublist(2));
+    await tester.tap(key('stock-invoice-c'));
+    await tester.pumpAndSettle();
+    await tester.tap(key('stock-invoice-edit'));
+    await tester.pumpAndSettle();
+    expect(find.text('5'), findsOneWidget);
+    await tester.enterText(key('stock-qty-soap-value'), '6');
+    await tester.pump();
+    await tester.tap(key('stock-editor-save'));
+    await tester.pumpAndSettle();
+    expect(service.deleted, ['c']);
+    expect(service.saved.single.$2['soap']!.singles, 6);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets("the day's receipt lists what was sold, to share or print",
+      (tester) async {
+    Sale sale(String id, List<SaleItem> items) => Sale(
+          id: id,
+          items: items,
+          total: items.fold(0.0, (s, i) => s + i.subtotal),
+          paymentMethod: kPaymentCash,
+          employeeId: 'till',
+          createdAt: now,
+        );
+    final printed = <String>[];
+    final printer = PrinterService()
+      ..debugDocumentPrintOverride =
+          (document) async => printed.add(document.toPlainText());
+    addTearDown(() => printer.debugDocumentPrintOverride = null);
+    await pump(tester, printer: printer, sales: [
+      sale('a', [StockSheetSales.line(beer, sheetSinglePackage, 3)]),
+      sale('b', [
+        StockSheetSales.line(beer, beer.packages.single, 1),
+        StockSheetSales.line(beer, sheetSinglePackage, 2),
+      ]),
+    ]);
+    await tester.tap(key('stock-day-receipt'));
+    await tester.pumpAndSettle();
+    expect(find.byType(DayReceiptPage), findsOneWidget);
+    expect(find.text('2. Beer (Single)'), findsOneWidget);
+    expect(find.text(r'5 x $1.00'), findsOneWidget);
+    expect(find.text('1. Beer (Crate)'), findsOneWidget);
+    expect(find.text(r'$14.50'), findsOneWidget);
+    await tester.tap(key('day-receipt-print'));
+    await tester.pumpAndSettle();
+    expect(printed.single, contains('DAY SALES'));
+    expect(printed.single, contains(r'$29.00'));
+    await tester.tap(find.byTooltip('Day before'));
+    await tester.pumpAndSettle();
+    expect(find.text('Nothing sold'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+}

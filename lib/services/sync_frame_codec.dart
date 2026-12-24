@@ -35,6 +35,7 @@ class SyncFrameCodec {
     'inventoryMovements',
     'customerCreditEntries',
     'customerPayments',
+    'stockInvoices',
   ];
   static const Set<String> _perPartKeys = <String>{
     'deviceId',

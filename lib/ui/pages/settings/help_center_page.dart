@@ -33,9 +33,9 @@ const List<_Faq> _faqs = [
   _Faq(
     'How is stock counted?',
     'Each product keeps its stock as loose units plus full packages. Sales '
-        'take stock off automatically. Deliveries, counts and corrections '
-        'are recorded on the Daily Stock Sheet or from the product, and '
-        'every change is kept in the stock history.',
+        'take stock off automatically. In Inventory, tap Stock Invoices: '
+        'write what is in the store, then what comes in. When you count '
+        'the store again, the Sold invoice is made for you.',
   ),
   _Faq(
     'How do phones of the same shop share data?',

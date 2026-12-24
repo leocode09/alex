@@ -14,7 +14,7 @@ List<ProductPackage> sheetPackages(Product product) => [
           pkg,
     ];
 
-/// [product] as the stock sheet counts it: loose units that make whole
+/// [product] as a stock invoice counts it: loose units that make whole
 /// packages are taken as sealed packages (biggest first, one step per
 /// package), since packages are the default. Stock is unchanged; the same
 /// product when nothing folds.
@@ -99,7 +99,7 @@ class SheetOutcome {
   bool get sold => lines.isNotEmpty;
 }
 
-/// Sale lines and their maths for the daily stock sheet: a count turned
+/// Sale lines and their maths for stock invoices: a count turned
 /// into what was sold, or what was sold turned into what is left.
 class StockSheetSales {
   const StockSheetSales._();

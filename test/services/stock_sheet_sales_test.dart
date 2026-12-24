@@ -10,7 +10,6 @@ import 'package:alex/repositories/product_repository.dart';
 import 'package:alex/repositories/sale_repository.dart';
 import 'package:alex/services/receipt_document.dart';
 import 'package:alex/services/sale_ledger_service.dart';
-import 'package:alex/services/stock_sheet.dart';
 import 'package:alex/services/stock_sheet_sales.dart';
 import 'package:alex/utils/money_format.dart';
 
@@ -221,7 +220,7 @@ void main() {
       await products.recordProductVariance(
         'pepsi',
         countedStock: outcome.stockAfter,
-        reasonCode: stockSheetCountReason,
+        reasonCode: 'count',
         countedPackages: {'crate': 1, 'pack': 4},
       );
 

@@ -24,7 +24,7 @@ import 'package:alex/providers/customer_provider.dart';
 import 'package:alex/providers/inventory_movement_provider.dart';
 import 'package:alex/providers/product_provider.dart';
 import 'package:alex/providers/sale_provider.dart';
-import 'package:alex/providers/stock_sheet_provider.dart';
+import 'package:alex/providers/stock_invoice_provider.dart';
 import 'package:alex/repositories/customer_credit_repository.dart';
 import 'package:alex/repositories/customer_repository.dart';
 import 'package:alex/repositories/inventory_movement_repository.dart';
@@ -33,7 +33,6 @@ import 'package:alex/repositories/sale_repository.dart';
 import 'package:alex/services/bonus_engine.dart';
 import 'package:alex/services/receipt_print_service.dart';
 import 'package:alex/services/sale_ledger_service.dart';
-import 'package:alex/services/stock_sheet.dart';
 import 'package:alex/services/sync_event_bus.dart';
 import 'package:alex/services/sync_service.dart';
 
@@ -184,7 +183,7 @@ void main() {
         cold.read(salesProvider.future),
         cold.read(customersProvider.future),
         cold.read(customerSummariesProvider.future),
-        cold.read(stockSheetProvider.future),
+        cold.read(stockPositionsProvider.future),
         cold.read(inventoryVarianceStatsProvider.future),
       ]);
     });
@@ -197,7 +196,7 @@ void main() {
           SaleRepository().repairPaymentRows(deviceId: 'me'),
       'customer summaries': (c) => c.read(customerSummariesProvider.future),
       'stock sheet + variance stats': (c) => Future.wait<Object?>([
-            c.read(stockSheetProvider.future),
+            c.read(stockPositionsProvider.future),
             c.read(inventoryVarianceStatsProvider.future),
           ]),
     };
@@ -224,12 +223,12 @@ void main() {
       container.listen(salesProvider, (_, __) {}),
       container.listen(customersProvider, (_, __) {}),
       container.listen(customerSummariesProvider, (_, __) {}),
-      container.listen(stockSheetProvider, (_, __) {}),
+      container.listen(stockPositionsProvider, (_, __) {}),
       container.listen(inventoryVarianceStatsProvider, (_, __) {}),
       container.listen(inventoryLowStockItemsProvider, (_, __) {}),
     ];
     await measure('derived: stock sheet, summaries, stats', () async {
-      await container.read(stockSheetProvider.future);
+      await container.read(stockPositionsProvider.future);
       await container.read(customerSummariesProvider.future);
       await container.read(inventoryVarianceStatsProvider.future);
     });
@@ -270,7 +269,7 @@ void main() {
       await container.read(salesProvider.future);
       await container.read(customersProvider.future);
       await container.read(customerSummariesProvider.future);
-      await container.read(stockSheetProvider.future);
+      await container.read(stockPositionsProvider.future);
     });
 
     for (final entry in <String, ProviderOrFamily>{
@@ -286,17 +285,12 @@ void main() {
         await container.read(salesProvider.future);
         await container.read(customersProvider.future);
         await container.read(customerSummariesProvider.future);
-        await container.read(stockSheetProvider.future);
+        await container.read(stockPositionsProvider.future);
         await container.read(inventoryVarianceStatsProvider.future);
       });
     }
 
-    final allProducts = await ProductRepository().getAllProducts();
     final allMovements = await InventoryMovementRepository().getAllMovements();
-    await measure('StockSheet.build alone (7 days)', () async {
-      StockSheet.build(
-          products: allProducts, movements: allMovements, now: DateTime.now());
-    });
     await measure('4000 x toLocal + DateTime(y,m,d)', () async {
       for (final m in allMovements) {
         final l = m.createdAt.toLocal();

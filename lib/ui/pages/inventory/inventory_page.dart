@@ -58,7 +58,7 @@ class InventoryPage extends ConsumerWidget {
 
     return Scaffold(
       // Not "Inventory": that is the catalog tab this page is opened from
-      // (which also carries the Daily Stock Sheet shortcut).
+      // (which also carries the Stock Invoices shortcut).
       appBar: AppBar(
         title: const Text('Restock & Variance',
             style: TextStyle(fontWeight: FontWeight.w600)),
@@ -184,8 +184,8 @@ class _Content extends ConsumerWidget {
         const SizedBox(height: AppTokens.space4),
         const _SectionTitle('Actions'),
         _ActionTile(
-          title: 'Daily Stock Sheet',
-          icon: Icons.table_chart_outlined,
+          title: 'Stock Invoices',
+          icon: Icons.receipt_long_outlined,
           onTap: () => context.push('/inventory/stock-sheet'),
         ),
         const SizedBox(height: AppTokens.space1),
