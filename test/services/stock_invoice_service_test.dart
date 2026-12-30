@@ -358,6 +358,172 @@ void main() {
     expect(SyncData.fromJson(legacy).stockInvoices, isEmpty);
   });
 
+  test('an edited price shows on what is in store and came in, not on sold',
+      () async {
+    await count({'soap': _n(10)});
+    await receive({'soap': _n(5)});
+    await count({'soap': _n(8)});
+    final soap = (await products.getProductById('soap'))!;
+    await products.updateProduct(soap.copyWith(price: 3));
+    final shown = StockInvoiceService.atCurrentPrices(
+        await invoices.getAll(), await products.getAllProducts());
+    expect(shown.map((i) => (i.kind.code, i.total)), [
+      ('sold', 14.0),
+      ('in_store', 24.0),
+      ('came_in', 15.0),
+      ('in_store', 30.0),
+    ]);
+  });
+
+  test('a package price edit shows; a removed package is fitted by units',
+      () async {
+    Product beer({required String pkgId, double price = 5.3, int size = 12}) =>
+        Product(id: 'beer', name: 'Beer', price: 0.5, stock: 0, packages: [
+          ProductPackage(
+              id: pkgId,
+              name: 'case',
+              unitsPerPackage: size,
+              packagePrice: price),
+        ]);
+    final line = StockInvoiceService.lineOf(beer(pkgId: 'a'),
+        const StockQuantity(packages: {'a': 65}));
+    expect(line.amount, closeTo(344.5, 1e-9));
+    final invoice = StockInvoice(
+        id: 'i',
+        kind: StockInvoiceKind.inStore,
+        lines: [line],
+        createdAt: DateTime.now());
+    double totalWith(Product p) =>
+        StockInvoiceService.atCurrentPrices([invoice], [p]).single.total;
+    expect(totalWith(beer(pkgId: 'a', price: 5.5)), closeTo(357.5, 1e-9));
+    expect(totalWith(beer(pkgId: 'b', price: 5.5)), closeTo(357.5, 1e-9));
+
+    // The same 780 units in cases of 24: 32 and 12 loose.
+    final q = StockInvoiceService.quantityOf(line, beer(pkgId: 'b', size: 24));
+    expect(q.packages, {'b': 32});
+    expect(q.singles, 12);
+    // The product is gone: the invoice keeps its amount.
+    expect(StockInvoiceService.atCurrentPrices([invoice], []).single.total,
+        closeTo(344.5, 1e-9));
+  });
+
+  group('record-only lists', () {
+    // As copied from paper: list- ids, no link between them, and stocks
+    // that are far too high.
+    StockInvoiceLine onList(String id, int units, double price) =>
+        StockInvoiceLine(
+            productId: 'list-$id',
+            name: id == 'soap' ? 'Soap' : 'Rice',
+            units: units,
+            singles: units,
+            amount: units * price);
+    final day1 = DateTime(2026, 12, 28, 17, 55);
+    final day2 = DateTime(2026, 12, 29, 17, 55);
+
+    setUp(() async {
+      await products.updateStock('soap', 1000000000);
+      for (final i in [
+        StockInvoice(
+            id: 'a',
+            kind: StockInvoiceKind.inStore,
+            createdAt: day1,
+            lines: [onList('soap', 20, 2)]),
+        StockInvoice(
+            id: 'c',
+            kind: StockInvoiceKind.cameIn,
+            createdAt: day2.subtract(const Duration(minutes: 3)),
+            lines: [onList('soap', 10, 2), onList('rice', 5, 5)]),
+        StockInvoice(
+            id: 'b',
+            kind: StockInvoiceKind.inStore,
+            createdAt: day2,
+            lines: [onList('soap', 12, 2)]),
+        // Rice was not on the last list: all of it sold.
+        StockInvoice(
+            id: 's',
+            kind: StockInvoiceKind.sold,
+            createdAt: day2,
+            lines: const [
+              StockInvoiceLine(
+                  productId: 'soap',
+                  name: 'Soap',
+                  units: 18,
+                  amount: 36,
+                  before: 20,
+                  cameIn: 10,
+                  left: 12),
+              StockInvoiceLine(
+                  productId: 'rice',
+                  name: 'Rice',
+                  units: 5,
+                  amount: 25,
+                  cameIn: 5),
+            ]),
+      ]) {
+        await invoices.insert(i);
+      }
+    });
+
+    Future<StockInvoice> byId(String id) async =>
+        (await invoices.getAll()).firstWhere((i) => i.id == id);
+    Future<StockInvoice> soldNow() async => (await invoices.getAll())
+        .singleWhere((i) => i.kind == StockInvoiceKind.sold);
+
+    test('editing the count redoes its Sold list, never stock or sales',
+        () async {
+      final movements =
+          (await InventoryMovementRepository().getAllMovements()).length;
+      final made = await service.replaceList(
+          await byId('b'), {'soap': _n(15)}, author: 'Alex');
+      expect(made.createdAt, day2);
+      expect(made.lines.single.productId, 'list-soap');
+      final sold = await soldNow();
+      expect(sold.countId, made.id);
+      expect({for (final l in sold.lines) l.productId: l.units},
+          {'soap': 15, 'rice': 5});
+      expect(sold.total, 15 * 2 + 25);
+      expect(await stockOf('soap'), 1000000000);
+      expect(await sales.getAllSales(), isEmpty);
+      expect(await InventoryMovementRepository().getAllMovements(),
+          hasLength(movements));
+      expect(await invoices.getAll(), hasLength(4));
+
+      // And again, now linked by id.
+      await service.replaceList(made, {'soap': _n(30)}, author: 'Alex');
+      expect((await soldNow()).lines.single.productId, 'rice');
+    });
+
+    test('editing what came in, or the count before, changes what sold',
+        () async {
+      await service.replaceList(
+          await byId('c'), {'soap': _n(4), 'rice': _n(5)}, author: 'Alex');
+      Future<StockInvoiceLine> soapSold() async => (await soldNow())
+          .lines
+          .firstWhere((l) => l.productId == 'soap');
+      expect((await soapSold()).units, 20 + 4 - 12);
+      await service.replaceList(await byId('a'), {'soap': _n(30)},
+          author: 'Alex');
+      final soap = await soapSold();
+      expect((soap.before, soap.cameIn, soap.left, soap.units), (30, 4, 12, 22));
+      expect(await stockOf('soap'), 1000000000);
+    });
+
+    test('deleting the count takes only its Sold list', () async {
+      final all = await invoices.getAll();
+      expect(all.where((i) => StockInvoiceService.canChange(i, all)).length, 3);
+      await service.delete(await byId('b'));
+      expect((await invoices.getAll()).map((i) => i.id), ['c', 'a']);
+      expect(await stockOf('soap'), 1000000000);
+    });
+
+    test('the next real count starts fresh: no false sale', () async {
+      final made = await count({'soap': _n(9)});
+      expect(made.kind, StockInvoiceKind.inStore);
+      expect(await sales.getAllSales(), isEmpty);
+      expect(await stockOf('soap'), 9);
+    });
+  });
+
   test('two hundred products are counted in one go', () async {
     await products.replaceAllProducts([
       for (var i = 0; i < 200; i++) testProduct('p$i', stock: 11111111),

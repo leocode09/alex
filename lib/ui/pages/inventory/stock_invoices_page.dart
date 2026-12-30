@@ -54,7 +54,7 @@ class StockInvoicesPage extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     ref.watch(moneyFormatProvider);
-    final invoicesAsync = ref.watch(stockInvoicesProvider);
+    final invoicesAsync = ref.watch(pricedStockInvoicesProvider);
     final extras = context.appExtras;
 
     return Scaffold(
@@ -213,7 +213,10 @@ class _StockInvoicePageState extends ConsumerState<StockInvoicePage> {
       context: context,
       builder: (context) => AlertDialog(
         title: Text('Delete ${invoice.kind.label}?'),
-        content: Text(hasSold
+        content: Text(invoice.isListOnly
+            ? 'It is only a record: the stock and the sales do not change.'
+                '${hasSold ? ' Its Sold invoice is deleted too.' : ''}'
+            : hasSold
             ? 'Its Sold invoice and that sale are deleted too. '
                 'The stock goes back to what it was.'
             : 'The stock goes back to what it was.'),
@@ -232,7 +235,8 @@ class _StockInvoicePageState extends ConsumerState<StockInvoicePage> {
     );
     if (confirmed != true || !mounted) return;
     if (!await StockInvoiceAccess.ensure(context,
-            sells: hasSold, changesSale: hasSold) ||
+            sells: hasSold && !invoice.isListOnly,
+            changesSale: hasSold && !invoice.isListOnly) ||
         !mounted) {
       return;
     }
@@ -259,7 +263,8 @@ class _StockInvoicePageState extends ConsumerState<StockInvoicePage> {
     ref.watch(moneyFormatProvider);
     final settings = ref.watch(receiptSettingsProvider);
     final invoices =
-        ref.watch(stockInvoicesProvider).valueOrNull ?? const <StockInvoice>[];
+        ref.watch(pricedStockInvoicesProvider).valueOrNull ??
+            const <StockInvoice>[];
     StockInvoice? invoice;
     for (final i in invoices) {
       if (i.id == widget.invoiceId) invoice = i;
@@ -273,11 +278,12 @@ class _StockInvoicePageState extends ConsumerState<StockInvoicePage> {
     final shown = invoice;
     // Changing a sold invoice means changing the count that made it.
     final source = shown.kind == StockInvoiceKind.sold
-        ? invoices.where((i) => i.id == shown.countId).firstOrNull
+        ? StockInvoiceService.countOf(shown, invoices)
         : shown;
-    final canChange = source != null &&
-        StockInvoiceService.changeable(invoices)?.id == source.id;
-    final hasSold = invoices.any((i) => i.countId == source?.id);
+    final canChange =
+        source != null && StockInvoiceService.canChange(source, invoices);
+    final hasSold =
+        source != null && StockInvoiceService.soldOf(source, invoices) != null;
     final profit = shown.kind == StockInvoiceKind.sold ? shown.profit : null;
     final extras = context.appExtras;
 

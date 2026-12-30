@@ -46,6 +46,13 @@ class _StockInvoiceEditorPageState
   /// being changed).
   final Map<String, StockQuantity> _initial = {};
 
+  /// Products filled in when the page opened: listed first, so what is
+  /// being changed is on screen and not somewhere down a long list.
+  final Set<String> _first = {};
+
+  /// Products of the invoice being changed that no longer exist.
+  final List<String> _gone = [];
+
   /// Bumped on every keystroke: the bottom bar listens, not the page.
   final ValueNotifier<int> _typed = ValueNotifier<int>(0);
 
@@ -74,9 +81,20 @@ class _StockInvoiceEditorPageState
   Future<void> _load() async {
     final editing = _editing;
     if (editing != null) {
-      for (final line in editing.lines) {
-        _initial[line.productId] =
-            StockQuantity(packages: line.packages, singles: line.singles);
+      try {
+        final products = await ref.read(productsProvider.future);
+        final find = StockInvoiceService.finder(products);
+        for (final line in editing.lines) {
+          final product = find(line);
+          if (product == null) {
+            _gone.add(line.name);
+          } else {
+            _initial[product.id] =
+                StockInvoiceService.quantityOf(line, product);
+          }
+        }
+      } catch (_) {
+        // The page shows why the products could not be read.
       }
     } else {
       try {
@@ -99,6 +117,7 @@ class _StockInvoiceEditorPageState
         _initial.clear();
       }
     }
+    _first.addAll(_initial.keys);
     if (mounted) setState(() => _ready = true);
   }
 
@@ -256,18 +275,23 @@ class _StockInvoiceEditorPageState
         if (!mounted || !await _confirm(plan) || !mounted) return;
         sells = plan.saleItems.isNotEmpty;
       }
+      // A record-only invoice changes neither the stock nor the sales.
+      final list = editing != null && editing.isListOnly;
       if (!await StockInvoiceAccess.ensure(context,
-              sells: sells, changesSale: editing != null && _isCount) ||
+              sells: sells && !list,
+              changesSale: editing != null && _isCount && !list) ||
           !mounted) {
         return;
       }
       await IdentityLabel.initialize();
       final author = IdentityLabel.current;
-      if (editing != null) {
+      if (editing != null && !list) {
         await service.delete(editing);
         removed = true;
       }
-      final made = _isCount
+      final made = list
+          ? await service.replaceList(editing, entries, author: author)
+          : _isCount
           ? await service.saveInStore(entries, author: author)
           : await service.saveCameIn(entries, author: author);
       _draftTimer?.cancel();
@@ -339,7 +363,11 @@ class _StockInvoiceEditorPageState
       for (final p in products)
         if (_query.isEmpty || productMatchesQuery(p, _query)) p,
     ]..sort((a, b) {
-        // Products already on invoices first, then by name.
+        // Filled in on opening first, then products already on invoices,
+        // then by name.
+        final filled =
+            (_first.contains(b.id) ? 1 : 0) - (_first.contains(a.id) ? 1 : 0);
+        if (filled != 0) return filled;
         final known = (positions.containsKey(b.id) ? 1 : 0) -
             (positions.containsKey(a.id) ? 1 : 0);
         return known != 0 ? known : StockInvoiceService.byName(a, b);
@@ -358,6 +386,17 @@ class _StockInvoiceEditorPageState
             onChanged: (q) => setState(() => _query = q.trim()),
           ),
         ),
+        if (_gone.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(
+                AppTokens.space3, 0, AppTokens.space3, AppTokens.space2),
+            child: Text(
+              'No longer in Inventory, left out when you save: '
+              '${_gone.join(', ')}',
+              key: const ValueKey('stock-editor-gone'),
+              style: TextStyle(fontSize: 13, color: extras.danger),
+            ),
+          ),
         Expanded(
           child: shown.isEmpty
               ? Center(

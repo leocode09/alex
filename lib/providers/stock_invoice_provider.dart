@@ -27,6 +27,15 @@ final stockInvoicesProvider = FutureProvider<List<StockInvoice>>((ref) async {
   return ref.watch(stockInvoiceRepositoryProvider).getAll();
 });
 
+/// [stockInvoicesProvider] at today's selling prices
+/// ([StockInvoiceService.atCurrentPrices]): what the pages show.
+final pricedStockInvoicesProvider =
+    FutureProvider<List<StockInvoice>>((ref) async {
+  final invoices = await ref.watch(stockInvoicesProvider.future);
+  final products = await ref.watch(productsProvider.future);
+  return StockInvoiceService.atCurrentPrices(invoices, products);
+});
+
 /// Where each product stands since it was last counted.
 final stockPositionsProvider =
     FutureProvider.autoDispose<Map<String, StockPosition>>((ref) async {

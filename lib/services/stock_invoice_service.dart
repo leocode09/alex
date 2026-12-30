@@ -361,6 +361,76 @@ class StockInvoiceService {
     );
   }
 
+  /// Finds the product of an invoice line among [products]: by id, else
+  /// the only one with the same name (a product deleted and added again
+  /// has a new id).
+  static Product? Function(StockInvoiceLine line) finder(
+      List<Product> products) {
+    final byId = {for (final p in products) p.id: p};
+    final named = <String, Product?>{};
+    for (final p in products) {
+      final name = p.name.trim().toLowerCase();
+      named[name] = named.containsKey(name) ? null : p;
+    }
+    return (line) =>
+        byId[line.realProductId] ?? named[line.name.trim().toLowerCase()];
+  }
+
+  /// What [line] holds, in the packages [product] has today: as it was
+  /// typed, or worked out from its units when a package was removed or
+  /// changed size since.
+  static StockQuantity quantityOf(StockInvoiceLine line, Product product) {
+    final pkgs = {for (final pkg in sheetPackages(product)) pkg.id: pkg};
+    var units = line.singles;
+    var known = true;
+    line.packages.forEach((id, n) {
+      final pkg = pkgs[id];
+      if (pkg == null) {
+        known = false;
+      } else {
+        units += n * pkg.unitsPerPackage;
+      }
+    });
+    if (known && units == line.units) {
+      return StockQuantity(packages: line.packages, singles: line.singles);
+    }
+    final fitted = sheetDayShelf(product, line.units);
+    return StockQuantity(
+        packages: _sealed(fitted), singles: fitted.looseStock);
+  }
+
+  /// [invoices] at today's selling prices: what is in the store and what
+  /// came in is worth what it sells for now, so an edited price shows at
+  /// once. A sold invoice keeps the prices it was sold at.
+  static List<StockInvoice> atCurrentPrices(
+      List<StockInvoice> invoices, List<Product> products) {
+    final find = finder(products);
+    return [
+      for (final invoice in invoices)
+        if (invoice.kind == StockInvoiceKind.sold)
+          invoice
+        else
+          StockInvoice(
+            id: invoice.id,
+            kind: invoice.kind,
+            createdAt: invoice.createdAt,
+            author: invoice.author,
+            countId: invoice.countId,
+            saleId: invoice.saleId,
+            since: invoice.since,
+            lines: [
+              for (final line in invoice.lines)
+                switch (find(line)) {
+                  null => line,
+                  final product => line.copyWith(
+                      amount: lineOf(product, quantityOf(line, product))
+                          .amount),
+                },
+            ],
+          ),
+    ];
+  }
+
   static int byName(Product a, Product b) =>
       a.name.toLowerCase().compareTo(b.name.toLowerCase());
 
@@ -508,15 +578,244 @@ class StockInvoiceService {
   /// made. Earlier ones are already part of what sold after them.
   static StockInvoice? changeable(List<StockInvoice> newestFirst) {
     for (final invoice in newestFirst) {
-      if (invoice.kind != StockInvoiceKind.sold) return invoice;
+      if (invoice.kind != StockInvoiceKind.sold && !invoice.isListOnly) {
+        return invoice;
+      }
     }
     return null;
   }
 
-  /// Deletes [invoice] (it must be the [changeable] one) with everything
-  /// it did: the sold invoice and its receipt, and the stock change.
+  /// Whether [invoice] can be edited or deleted: the [changeable] one, and
+  /// any record-only one (nothing else depends on it but its Sold list).
+  static bool canChange(StockInvoice invoice, List<StockInvoice> all) =>
+      invoice.isListOnly || changeable(all)?.id == invoice.id;
+
+  /// The in-store invoice a sold one belongs to. Sold lists copied from
+  /// paper carry no link: they have the time of their count.
+  static StockInvoice? countOf(StockInvoice sold, List<StockInvoice> all) {
+    for (final i in all) {
+      if (i.kind != StockInvoiceKind.inStore) continue;
+      if (sold.countId == null
+          ? i.isListOnly &&
+              sold.saleId == null &&
+              i.createdAt.isAtSameMomentAs(sold.createdAt)
+          : i.id == sold.countId) {
+        return i;
+      }
+    }
+    return null;
+  }
+
+  static StockInvoice? soldOf(StockInvoice count, List<StockInvoice> all) {
+    for (final i in all) {
+      if (i.kind == StockInvoiceKind.sold && countOf(i, all)?.id == count.id) {
+        return i;
+      }
+    }
+    return null;
+  }
+
+  /// Replaces the record-only [old] with [quantities], at the same time of
+  /// the same day, and works its Sold list out again. Never touches the
+  /// stock or the sales.
+  Future<StockInvoice> replaceList(
+    StockInvoice old,
+    Map<String, StockQuantity> quantities, {
+    required String author,
+  }) =>
+      _locked('stock_invoice_edited', () async {
+        final products = await _products.getAllProducts();
+        final lines = <StockInvoiceLine>[];
+        for (final product in [...products]..sort(byName)) {
+          final quantity = quantities[product.id];
+          if (quantity == null) continue;
+          final line = lineOf(product, quantity);
+          if (line.units == 0 && old.kind == StockInvoiceKind.cameIn) continue;
+          lines.add(line.copyWith(
+              productId: '${StockInvoiceLine.listPrefix}${product.id}'));
+        }
+        if (lines.isEmpty) {
+          throw const StockInvoiceException('Enter at least one product.');
+        }
+        final made = StockInvoice(
+          id: _uuid.v4(),
+          kind: old.kind,
+          lines: lines,
+          createdAt: old.createdAt,
+          author: author,
+        );
+        await _swapList(old, made, products);
+        return made;
+      });
+
+  /// Puts [made] (null: nothing) in the place of the record-only [old],
+  /// with the Sold lists that depend on it.
+  Future<void> _swapList(
+      StockInvoice old, StockInvoice? made, List<Product> products) async {
+    final before = await _invoices.getAll();
+    if (!before.any((i) => i.id == old.id)) {
+      throw const StockInvoiceException('This invoice was changed meanwhile.');
+    }
+    final after = [
+      for (final i in before)
+        if (i.id != old.id) i,
+      if (made != null) made,
+    ]..sort(StockInvoiceRepository.newestFirst);
+
+    // Its own Sold list, and the one of the next count.
+    final add = <StockInvoice>[if (made != null) made];
+    final remove = <String>[old.id];
+    for (final sold in before) {
+      if (sold.kind != StockInvoiceKind.sold) continue;
+      final count = countOf(sold, before);
+      if (count == null || !count.isListOnly) continue;
+      final own = count.id == old.id;
+      if (own && made == null) {
+        remove.add(sold.id);
+        continue;
+      }
+      if (!own && count.createdAt.isBefore(old.createdAt)) continue;
+      final again =
+          _listSold(sold, count, own ? made! : count, after, products);
+      if (again == null) continue;
+      add.add(again);
+      remove.add(sold.id);
+    }
+
+    final saved = <String>[];
+    for (final invoice in add) {
+      if (!await _invoices.insert(invoice)) {
+        for (final id in saved) {
+          await _invoices.delete(id);
+        }
+        throw const StockInvoiceException('The invoice could not be saved.');
+      }
+      saved.add(invoice.id);
+    }
+    for (final id in remove) {
+      if (!await _invoices.delete(id)) {
+        throw const StockInvoiceException(
+            'The change was saved, but the old invoice is still listed.');
+      }
+    }
+  }
+
+  /// [sold] worked out again for [count] (which was [oldCount]) from the
+  /// record-only lists in [all]: before + came in - left. Null when there
+  /// is no earlier count to start from, or nothing changes.
+  static StockInvoice? _listSold(
+    StockInvoice sold,
+    StockInvoice oldCount,
+    StockInvoice count,
+    List<StockInvoice> all,
+    List<Product> products,
+  ) {
+    StockInvoice? start;
+    for (final i in all) {
+      if (i.kind == StockInvoiceKind.inStore &&
+          i.isListOnly &&
+          i.createdAt.isBefore(count.createdAt)) {
+        start = i;
+        break;
+      }
+    }
+    if (start == null) {
+      // Nothing to work it out from: it only follows its count.
+      return oldCount.id == count.id
+          ? null
+          : StockInvoice(
+              id: 'sold-${_uuid.v4()}',
+              kind: StockInvoiceKind.sold,
+              lines: sold.lines,
+              createdAt: count.createdAt,
+              author: sold.author,
+              countId: count.id,
+              since: sold.since,
+            );
+    }
+    Map<String, int> unitsOf(Iterable<StockInvoice> from) {
+      final units = <String, int>{};
+      for (final line in from.expand((i) => i.lines)) {
+        units[line.realProductId] =
+            (units[line.realProductId] ?? 0) + line.units;
+      }
+      return units;
+    }
+
+    final before = unitsOf([start]);
+    final cameIn = unitsOf(all.where((i) =>
+        i.kind == StockInvoiceKind.cameIn &&
+        i.isListOnly &&
+        !i.createdAt.isBefore(start!.createdAt) &&
+        !i.createdAt.isAfter(count.createdAt)));
+    final left = unitsOf([count]);
+    final wasListed = {for (final l in oldCount.lines) l.realProductId};
+    final oldLines = {for (final l in sold.lines) l.realProductId: l};
+    final byId = {for (final p in products) p.id: p};
+
+    final lines = <StockInvoiceLine>[];
+    var changed = oldCount.id != count.id;
+    for (final id in {...oldLines.keys, ...before.keys, ...cameIn.keys}) {
+      final old = oldLines[id];
+      // Left out of the count: sold out if the list already said so,
+      // otherwise not counted.
+      final listed = left.containsKey(id);
+      final soldOut = !listed && old != null && !wasListed.contains(id);
+      if (!listed && !soldOut) {
+        changed = changed || old != null;
+        continue;
+      }
+      final b = before[id] ?? 0;
+      final c = cameIn[id] ?? 0;
+      final l = left[id] ?? 0;
+      if (old != null && old.before == b && old.cameIn == c && old.left == l) {
+        lines.add(old);
+        continue;
+      }
+      final units = b + c - l;
+      final product = byId[id];
+      if (units <= 0 || product == null) {
+        changed = changed || old != null;
+        continue;
+      }
+      changed = true;
+      final shelf = sheetDayShelf(product, units);
+      final priced = SheetOutcome(
+        lines: StockSheetSales.soldLines(product,
+            packages: _sealed(shelf), singles: shelf.looseStock),
+        stockAfter: l,
+      );
+      lines.add(StockInvoiceLine(
+        productId: id,
+        name: product.name,
+        units: units,
+        amount: priced.amount,
+        text: textOf(shelf),
+        before: b,
+        cameIn: c,
+        left: l,
+        profit: priced.profit,
+      ));
+    }
+    if (!changed) return null;
+    return StockInvoice(
+      id: 'sold-${_uuid.v4()}',
+      kind: StockInvoiceKind.sold,
+      lines: lines..sort((a, b) => b.amount.compareTo(a.amount)),
+      createdAt: count.createdAt,
+      author: count.author,
+      countId: count.id,
+      since: start.createdAt,
+    );
+  }
+
+  /// Deletes [invoice] ([canChange] must allow it) with everything it did: the sold invoice and its receipt, and the stock change.
   Future<void> delete(StockInvoice invoice) {
     return _locked('stock_invoice_deleted', () async {
+      if (invoice.isListOnly) {
+        await _swapList(invoice, null, await _products.getAllProducts());
+        return;
+      }
       final all = await _invoices.getAll();
       if (changeable(all)?.id != invoice.id) {
         throw const StockInvoiceException(

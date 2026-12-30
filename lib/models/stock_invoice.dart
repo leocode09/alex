@@ -38,6 +38,17 @@ class StockInvoiceLine {
   });
 
   final String productId;
+
+  /// Starts the [productId] of a line kept for the record only: a paper
+  /// list copied into the shop. It never counts, moves or sells stock, so
+  /// the app must not take it for a count of that product.
+  static const String listPrefix = 'list-';
+
+  bool get isListOnly => productId.startsWith(listPrefix);
+
+  /// The product this line is about, record-only or not.
+  String get realProductId =>
+      isListOnly ? productId.substring(listPrefix.length) : productId;
   final String name;
 
   /// Units in the store, that came in, or that sold.
@@ -74,6 +85,22 @@ class StockInvoiceLine {
   int get other => left - (before + cameIn - units);
 
   String get quantityText => text ?? '$units';
+
+  StockInvoiceLine copyWith({String? productId, double? amount}) =>
+      StockInvoiceLine(
+        productId: productId ?? this.productId,
+        name: name,
+        units: units,
+        amount: amount ?? this.amount,
+        text: text,
+        packages: packages,
+        singles: singles,
+        before: before,
+        cameIn: cameIn,
+        left: left,
+        change: change,
+        profit: profit,
+      );
 
   Map<String, dynamic> toMap() => {
         'productId': productId,
@@ -148,6 +175,13 @@ class StockInvoice {
 
   /// Sold invoices: when the store was last counted.
   final DateTime? since;
+
+  /// An in-store or came-in invoice kept for the record only (see
+  /// [StockInvoiceLine.listPrefix]).
+  bool get isListOnly =>
+      kind != StockInvoiceKind.sold &&
+      lines.isNotEmpty &&
+      lines.every((l) => l.isListOnly);
 
   double get total => lines.fold(0.0, (sum, l) => sum + l.amount);
   int get units => lines.fold(0, (sum, l) => sum + l.units);

@@ -27,6 +27,7 @@ class _FakeService extends StockInvoiceService {
   StockCountPlan? nextPlan;
   final List<(String, Map<String, StockQuantity>)> saved = [];
   final List<String> deleted = [];
+  final List<(String, Map<String, StockQuantity>)> lists = [];
 
   StockInvoice _made(StockInvoiceKind kind) => StockInvoice(
       id: 'made', kind: kind, lines: const [], createdAt: DateTime.now());
@@ -48,6 +49,14 @@ class _FakeService extends StockInvoiceService {
       {required String author}) async {
     saved.add(('came_in', quantities));
     return _made(StockInvoiceKind.cameIn);
+  }
+
+  @override
+  Future<StockInvoice> replaceList(
+      StockInvoice old, Map<String, StockQuantity> quantities,
+      {required String author}) async {
+    lists.add((old.id, quantities));
+    return _made(old.kind);
   }
 
   @override
@@ -133,6 +142,7 @@ void main() {
     Widget home = const StockInvoicesPage(),
     PrinterService? printer,
     List<Sale> sales = const [],
+    List<Product>? products,
   }) async {
     tester.view.physicalSize = size;
     tester.view.devicePixelRatio = 1;
@@ -142,7 +152,7 @@ void main() {
       overrides: [
         stockInvoicesProvider.overrideWith((ref) async => invoices),
         stockInvoiceServiceProvider.overrideWithValue(service),
-        productsProvider.overrideWith((ref) async => [soap, beer]),
+        productsProvider.overrideWith((ref) async => products ?? [soap, beer]),
         salesProvider.overrideWith((ref) async => sales),
         inventoryMovementsProvider
             .overrideWith((ref) async => <InventoryMovement>[]),
@@ -325,6 +335,69 @@ void main() {
     await tester.pumpAndSettle();
     expect(service.deleted, ['c']);
     expect(service.saved.single.$2['soap']!.singles, 6);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a record-only list opens filled in, first in a long list',
+      (tester) async {
+    // Beer was deleted and added again: a new id, and a new crate id.
+    final again = Product(
+        id: 'beer2',
+        name: 'Zebra Beer',
+        price: 1,
+        stock: 0,
+        packages: [
+          ProductPackage(
+              id: 'new',
+              name: 'Crate',
+              unitsPerPackage: 24,
+              packagePrice: 30),
+        ]);
+    final list = StockInvoice(
+        id: 'l',
+        kind: StockInvoiceKind.inStore,
+        createdAt: now,
+        lines: const [
+          StockInvoiceLine(
+              productId: 'list-beer1',
+              name: 'ZEBRA BEER',
+              units: 54,
+              text: '2 Crate + 6',
+              packages: {'old': 2},
+              singles: 6,
+              amount: 1),
+          StockInvoiceLine(
+              productId: 'list-gone', name: 'Old Soda', units: 3, amount: 1),
+        ]);
+    await pump(tester, invoices: [
+      list
+    ], products: [
+      for (var i = 0; i < 100; i++)
+        Product(id: 'p$i', name: 'Item $i', price: 1, stock: 0),
+      again,
+    ]);
+    // Two crates at 30 and 6 at 1, plus the line of the product that is gone.
+    expect(find.text(r'$67.00'), findsOneWidget);
+    await tester.tap(key('stock-invoice-l'));
+    await tester.pumpAndSettle();
+    await tester.tap(key('stock-invoice-edit'));
+    await tester.pumpAndSettle();
+    String box(String k) =>
+        tester.widget<TextField>(key(k)).controller!.text;
+    expect(box('stock-qty-beer2-pkg-new'), '2');
+    expect(box('stock-qty-beer2-value'), '6');
+    expect(find.textContaining('Old Soda'), findsOneWidget);
+    await tester.enterText(key('stock-qty-beer2-pkg-new'), '3');
+    await tester.pump();
+    await tester.tap(key('stock-editor-save'));
+    await tester.pumpAndSettle();
+    expect(service.deleted, isEmpty);
+    expect(service.saved, isEmpty);
+    final (id, q) = service.lists.single;
+    expect(id, 'l');
+    expect(q.keys, ['beer2']);
+    expect(q['beer2']!.packages, {'new': 3});
+    expect(q['beer2']!.singles, 6);
     expect(tester.takeException(), isNull);
   });
 
