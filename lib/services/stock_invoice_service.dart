@@ -30,13 +30,16 @@ class StockQuantity {
   final int singles;
 }
 
-/// Where a product stood before a count: the last in-store invoice listing
-/// it, or its stock just before the first came-in invoice listing it.
+/// Where a product stood before a count, from the invoices alone: what the
+/// last in-store invoice says (nothing, when it does not list it) and what
+/// happened since. Never [Product.stock]: shops type made-up "unlimited"
+/// stocks, and what is above the count would be booked as sold.
 class StockPosition {
   const StockPosition({
     required this.before,
     required this.since,
     this.cameIn = 0,
+    this.lost = 0,
     this.soldUnits = 0,
     this.soldAmount = 0,
     this.soldProfit = 0,
@@ -48,10 +51,19 @@ class StockPosition {
   /// Units that arrived since.
   final int cameIn;
 
+  /// Units written off since (damage, theft...).
+  final int lost;
+
   /// What the till sold since.
   final int soldUnits;
   final double soldAmount;
   final double? soldProfit;
+
+  /// What should be in the store now.
+  int get expected {
+    final units = before + cameIn - lost - soldUnits;
+    return units < 0 ? 0 : units;
+  }
 }
 
 /// What saving an in-store invoice will do.
@@ -61,7 +73,7 @@ class StockCountPlan {
     required this.saleItems,
     required this.soldLines,
     required this.counts,
-    required this.missing,
+    required this.soldOut,
     required this.since,
   });
 
@@ -77,10 +89,11 @@ class StockCountPlan {
   /// What each product's stock becomes.
   final Map<String, ({int units, Map<String, int> packages})> counts;
 
-  /// Products of earlier invoices left out of this one: their stock stays.
-  final List<String> missing;
+  /// Products that should still be there but were left empty: an in-store
+  /// invoice lists all there is, so they are all sold.
+  final List<String> soldOut;
 
-  /// When the sold period starts (the oldest count it goes back to).
+  /// When the sold period starts: the last in-store invoice.
   final DateTime? since;
 
   double get soldTotal => soldLines.fold(0.0, (sum, l) => sum + l.amount);
@@ -104,8 +117,8 @@ class StockInvoiceException implements Exception {
 ///
 /// Everything lands in the records the rest of the app reads. What is gone
 /// that the till did not ring up is booked as one cash sale (till sales
-/// already lowered the expected stock, so nothing is sold twice), the
-/// count and the goods are stock movements.
+/// are taken off first, so nothing is sold twice), the count and the goods
+/// are stock movements.
 class StockInvoiceService {
   StockInvoiceService({
     ProductRepository? products,
@@ -146,48 +159,46 @@ class StockInvoiceService {
 
   // ======================= MATHS =======================
 
-  /// Where each product of [invoices] stands (see [StockPosition]).
+  /// Where each product stands (see [StockPosition]); empty before the
+  /// first in-store invoice.
   static Map<String, StockPosition> positions({
     required List<StockInvoice> invoices,
+    required List<Product> products,
     required List<InventoryMovement> movements,
     required List<Sale> sales,
   }) {
     final newest = [...invoices]..sort(StockInvoiceRepository.newestFirst);
-    final start = <String, (int, DateTime)>{};
-    for (final invoice in newest) {
-      if (invoice.kind != StockInvoiceKind.inStore) continue;
-      for (final line in invoice.lines) {
-        start.putIfAbsent(line.productId, () => (line.units, invoice.createdAt));
-      }
-    }
-    // Never counted, but received through an invoice: from the first one.
-    for (final invoice in newest.reversed) {
-      if (invoice.kind != StockInvoiceKind.cameIn) continue;
-      for (final line in invoice.lines) {
-        start.putIfAbsent(
-            line.productId, () => (line.before, invoice.createdAt));
-      }
-    }
-    if (start.isEmpty) return const {};
+    final last = newest
+        .where((i) => i.kind == StockInvoiceKind.inStore)
+        .firstOrNull;
+    if (last == null) return const {};
+    final since = last.createdAt;
+    final find = finder(products);
+    String idOf(StockInvoiceLine line) => find(line)?.id ?? line.realProductId;
+    void add(Map<String, int> to, String id, int units) =>
+        to[id] = (to[id] ?? 0) + units;
 
-    // Goods from the movement log (it also has the restocks made on other
-    // pages); from the invoices once the log no longer goes back that far.
-    final logStart = InventoryMovementRepository.historyStart(movements);
-    final fromLog = <String, int>{};
-    for (final m in movements) {
-      final at = start[m.productId]?.$2;
-      if (at == null || !stockArrivalReasons.contains(m.reason)) continue;
-      if (m.createdAt.isBefore(at)) continue;
-      fromLog[m.productId] = (fromLog[m.productId] ?? 0) + m.delta;
+    final before = <String, int>{};
+    for (final line in last.lines) {
+      add(before, idOf(line), line.units);
     }
-    final fromInvoices = <String, int>{};
+    final cameIn = <String, int>{};
     for (final invoice in newest) {
       if (invoice.kind != StockInvoiceKind.cameIn) continue;
+      if (invoice.createdAt.isBefore(since)) continue;
       for (final line in invoice.lines) {
-        final at = start[line.productId]!.$2;
-        if (invoice.createdAt.isBefore(at)) continue;
-        fromInvoices[line.productId] =
-            (fromInvoices[line.productId] ?? 0) + line.units;
+        add(cameIn, idOf(line), line.units);
+      }
+    }
+    // Stock added on other pages, and write-offs. A movement with a
+    // reference belongs to an invoice (or undoes one that is gone).
+    final lost = <String, int>{};
+    for (final m in movements) {
+      if (m.createdAt.isBefore(since) || m.referenceId != null) continue;
+      if (stockArrivalReasons.contains(m.reason)) {
+        add(cameIn, m.productId, m.delta);
+      } else if (m.isVariance && m.varianceCode != 'count' && m.delta < 0) {
+        add(lost, m.productId, -m.delta);
       }
     }
 
@@ -201,12 +212,12 @@ class StockInvoiceService {
     final amounts = <String, double>{};
     final profits = <String, double?>{};
     for (final sale in sales) {
-      if (counted.contains(sale.id)) continue;
+      if (counted.contains(sale.id) || !sale.createdAt.isAfter(since)) {
+        continue;
+      }
       for (final item in sale.items) {
         final id = item.productId;
-        final at = start[id]?.$2;
-        if (at == null || !sale.createdAt.isAfter(at)) continue;
-        units[id] = (units[id] ?? 0) + item.baseUnitsSold;
+        add(units, id, item.baseUnitsSold);
         amounts[id] = (amounts[id] ?? 0) + item.subtotal;
         final have = profits.containsKey(id) ? profits[id] : 0.0;
         final p = item.profit;
@@ -215,14 +226,12 @@ class StockInvoiceService {
     }
 
     return {
-      for (final MapEntry(key: id, value: (before, at)) in start.entries)
+      for (final id in {...before.keys, ...cameIn.keys, ...units.keys})
         id: StockPosition(
-          before: before,
-          since: at,
-          cameIn: (logStart != null && logStart.isAfter(at)
-                  ? fromInvoices[id]
-                  : fromLog[id]) ??
-              0,
+          before: before[id] ?? 0,
+          since: since,
+          cameIn: cameIn[id] ?? 0,
+          lost: lost[id] ?? 0,
           soldUnits: units[id] ?? 0,
           soldAmount: amounts[id] ?? 0,
           soldProfit: profits.containsKey(id) ? profits[id] : 0,
@@ -299,17 +308,21 @@ class StockInvoiceService {
     final saleItems = <SaleItem>[];
     final soldLines = <StockInvoiceLine>[];
     final counts = <String, ({int units, Map<String, int> packages})>{};
-    final missing = <String>[];
+    final soldOut = <String>[];
     DateTime? since;
 
     final sorted = [...products]..sort(byName);
     for (final product in sorted) {
-      final quantity = quantities[product.id];
+      final typed = quantities[product.id];
       final position = positions[product.id];
-      if (quantity == null) {
-        if (position != null) missing.add(product.name);
-        continue;
+      if (typed == null) {
+        // Never on an invoice: not part of this.
+        if (position == null || position.before + position.cameIn <= 0) {
+          continue;
+        }
+        if (position.expected > 0) soldOut.add(product.name);
       }
+      final quantity = typed ?? const StockQuantity();
       final counted = shelf(product, quantity);
       final packages = _sealed(counted);
       counts[product.id] = (units: counted.stock, packages: packages);
@@ -317,7 +330,7 @@ class StockInvoiceService {
       // A first count only says what is there: nothing was sold.
       final outcome = position == null
           ? null
-          : StockSheetSales.count(sheetShelf(product),
+          : StockSheetSales.count(sheetDayShelf(product, position.expected),
               packages: packages, singles: counted.looseStock);
       final gone = outcome?.lines ?? const <SaleItem>[];
       saleItems.addAll(gone);
@@ -356,7 +369,7 @@ class StockInvoiceService {
       saleItems: saleItems,
       soldLines: soldLines,
       counts: counts,
-      missing: missing,
+      soldOut: soldOut,
       since: since,
     );
   }
@@ -436,18 +449,32 @@ class StockInvoiceService {
 
   // ======================= WRITES =======================
 
-  /// [plan] against what is stored now.
+  /// [plan] against what is stored now, as if [replacing] (the count being
+  /// edited), its sold invoice and its receipt were already gone.
   Future<StockCountPlan> planCount(
-          Map<String, StockQuantity> quantities) async =>
-      plan(
-        products: await _products.getAllProducts(),
-        quantities: quantities,
-        positions: positions(
-          invoices: await _invoices.getAll(),
-          movements: await _movements.getAllMovements(),
-          sales: await _sales.getAllSales(),
-        ),
-      );
+    Map<String, StockQuantity> quantities, {
+    StockInvoice? replacing,
+  }) async {
+    final products = await _products.getAllProducts();
+    final all = await _invoices.getAll();
+    final sold = replacing == null ? null : soldOf(replacing, all);
+    return plan(
+      products: products,
+      quantities: quantities,
+      positions: positions(
+        invoices: [
+          for (final i in all)
+            if (i.id != replacing?.id && i.id != sold?.id) i,
+        ],
+        products: products,
+        movements: await _movements.getAllMovements(),
+        sales: [
+          for (final sale in await _sales.getAllSales())
+            if (sale.id != sold?.saleId) sale,
+        ],
+      ),
+    );
+  }
 
   /// Saves an in-store invoice, and the sold invoice when something sold
   /// since the last one. Returns the invoice to show: the sold one, or the
@@ -463,12 +490,39 @@ class StockInvoiceService {
     // must not be counted as missing too.
     return _locked('stock_invoice_created', () async {
       final plan = await planCount(quantities);
-      if (plan.lines.length != quantities.length) {
+      if (!quantities.keys.every(plan.counts.containsKey)) {
         throw const StockInvoiceException(
             'A product on the list no longer exists.');
       }
       final now = DateTime.now();
       final id = _uuid.v4();
+      final byId = {for (final p in await _products.getAllProducts()) p.id: p};
+
+      // The sale takes its units off the stock, so the stock must first be
+      // what the invoices say (it can be anything: never counted, made up).
+      final gone = SaleLedgerService.baseUnitsByProduct(plan.saleItems);
+      final corrected = {
+        for (final MapEntry(key: productId, value: units) in gone.entries)
+          if (byId[productId] case final product?
+              when product.stock != plan.counts[productId]!.units + units)
+            productId: (
+              units: plan.counts[productId]!.units + units,
+              packages: _sealed(sheetDayShelf(
+                  product, plan.counts[productId]!.units + units)),
+            ),
+      };
+      final changes = <String, int>{};
+      Future<void> record(
+          Map<String, ({int units, Map<String, int> packages})> counts) async {
+        final made = await _products.recordStockCounts(
+          counts,
+          referenceId: id,
+          note: 'Stock invoice: in store',
+        );
+        made.forEach((productId, change) =>
+            changes[productId] = (changes[productId] ?? 0) + change);
+      }
+
       Sale? sale;
       if (plan.saleItems.isNotEmpty) {
         final total = plan.saleItems.fold(0.0, (sum, l) => sum + l.subtotal);
@@ -481,16 +535,15 @@ class StockInvoiceService {
           amountPaid: total,
           createdAt: now,
         );
-        await _ledger.commitSale(sale);
       }
-      var counted = false;
+      var booked = false;
       try {
-        await _products.recordStockCounts(
-          plan.counts,
-          referenceId: id,
-          note: 'Stock invoice: in store',
-        );
-        counted = true;
+        if (corrected.isNotEmpty) await record(corrected);
+        if (sale != null) {
+          await _ledger.commitSale(sale);
+          booked = true;
+        }
+        await record(plan.counts);
         final invoice = StockInvoice(
           id: id,
           kind: StockInvoiceKind.inStore,
@@ -519,8 +572,8 @@ class StockInvoiceService {
         return sold ?? invoice;
       } catch (_) {
         // Nothing half done: take the sale and the count back.
-        if (sale != null) await _ledger.deleteSale(sale);
-        if (counted) await _undoCount(id, plan.lines);
+        if (booked) await _ledger.deleteSale(sale!);
+        await _undoCount(id, changes);
         rethrow;
       }
     });
@@ -834,7 +887,8 @@ class StockInvoiceService {
 
       if (sale != null) await _ledger.deleteSale(sale);
       if (invoice.kind == StockInvoiceKind.inStore) {
-        await _undoCount(invoice.id, invoice.lines);
+        await _undoCount(invoice.id,
+            {for (final l in invoice.lines) l.productId: l.change});
       } else {
         await _undoCameIn(invoice);
       }
@@ -866,8 +920,8 @@ class StockInvoiceService {
     }
   }
 
-  Future<void> _undoCount(String id, List<StockInvoiceLine> lines) =>
-      _takeBack({for (final l in lines) l.productId: -l.change},
+  Future<void> _undoCount(String id, Map<String, int> changes) =>
+      _takeBack({for (final e in changes.entries) e.key: -e.value},
           // Not a count: a plain change after the one it undoes.
           reason: 'undo_count',
           referenceId: id,

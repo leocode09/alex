@@ -41,6 +41,7 @@ final stockPositionsProvider =
     FutureProvider.autoDispose<Map<String, StockPosition>>((ref) async {
   return StockInvoiceService.positions(
     invoices: await ref.watch(stockInvoicesProvider.future),
+    products: await ref.watch(productsProvider.future),
     movements: await ref.watch(inventoryMovementsProvider.future),
     sales: await ref.watch(salesProvider.future),
   );

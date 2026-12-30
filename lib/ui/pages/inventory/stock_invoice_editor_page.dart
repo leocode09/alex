@@ -210,10 +210,10 @@ class _StockInvoiceEditorPageState
 
   /// Says what the count will do before it does it.
   Future<bool> _confirm(StockCountPlan plan) async {
-    if (plan.soldLines.isEmpty && plan.missing.isEmpty) return true;
+    if (plan.soldLines.isEmpty && plan.soldOut.isEmpty) return true;
     final sold = plan.soldLines.length;
-    final missing = plan.missing.length;
-    final names = plan.missing.take(5).join(', ');
+    final empty = plan.soldOut.length;
+    final names = plan.soldOut.take(8).join(', ');
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
@@ -227,15 +227,14 @@ class _StockInvoiceEditorPageState
             if (sold > 0)
               Text('$sold product${sold == 1 ? '' : 's'} sold since the '
                   'last count. The Sold invoice is made now.'),
-            if (sold > 0 && missing > 0)
+            if (sold > 0 && empty > 0)
               const SizedBox(height: AppTokens.space2),
-            if (missing > 0)
+            if (empty > 0)
               Text(
-                '$missing product${missing == 1 ? ' was' : 's were'} left '
-                'empty and stay${missing == 1 ? 's' : ''} as before: '
-                '$names${missing > 5 ? '…' : '.'}\n'
-                'Type 0 if there is none left.',
-                key: const ValueKey('stock-count-missing'),
+                'Left empty, so counted as all sold: '
+                '$names${empty > 8 ? '…' : ''}.\n'
+                'If some are left, go back and type how many.',
+                key: const ValueKey('stock-count-sold-out'),
               ),
           ],
         ),
@@ -268,17 +267,16 @@ class _StockInvoiceEditorPageState
     final editing = _editing;
     var removed = false;
     try {
-      // Changing a count redoes its sale, so both are asked for.
-      var sells = editing != null && _isCount;
-      if (editing == null && _isCount) {
-        final plan = await service.planCount(entries);
+      // A record-only invoice changes neither the stock nor the sales.
+      final list = editing != null && editing.isListOnly;
+      var sells = false;
+      if (_isCount && !list) {
+        final plan = await service.planCount(entries, replacing: editing);
         if (!mounted || !await _confirm(plan) || !mounted) return;
         sells = plan.saleItems.isNotEmpty;
       }
-      // A record-only invoice changes neither the stock nor the sales.
-      final list = editing != null && editing.isListOnly;
       if (!await StockInvoiceAccess.ensure(context,
-              sells: sells && !list,
+              sells: sells,
               changesSale: editing != null && _isCount && !list) ||
           !mounted) {
         return;

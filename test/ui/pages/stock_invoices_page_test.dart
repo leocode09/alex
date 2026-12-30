@@ -34,7 +34,9 @@ class _FakeService extends StockInvoiceService {
 
   @override
   Future<StockCountPlan> planCount(
-          Map<String, StockQuantity> quantities) async =>
+    Map<String, StockQuantity> quantities, {
+    StockInvoice? replacing,
+  }) async =>
       nextPlan!;
 
   @override
@@ -255,7 +257,7 @@ void main() {
         saleItems: const [],
         soldLines: [line(7)],
         counts: const {},
-        missing: const ['Beer'],
+        soldOut: const ['Beer'],
         since: yesterday);
     await pump(tester, invoices: history);
     await tester.tap(key('stock-new-in-store'));
@@ -267,7 +269,8 @@ void main() {
     await tester.tap(key('stock-editor-save'));
     await tester.pumpAndSettle();
     expect(find.text(r'Sold $14.00'), findsOneWidget);
-    expect(find.textContaining('Beer'), findsWidgets);
+    expect(find.textContaining('Left empty, so counted as all sold: Beer'),
+        findsOneWidget);
     await tester.tap(find.text('Back'));
     await tester.pumpAndSettle();
     expect(service.saved, isEmpty);

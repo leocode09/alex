@@ -171,16 +171,29 @@ void main() {
     expect(await sales.getAllSales(), hasLength(1));
   });
 
-  test('a product left empty stays, and is counted from its last count',
-      () async {
+  test('a product left empty is sold out, and named first', () async {
     await count({'soap': _n(10), 'rice': _n(6)});
     final plan = await service.planCount({'soap': _n(9)});
-    expect(plan.missing, ['Rice']);
-    await count({'soap': _n(9)});
-    expect(await stockOf('rice'), 6);
-    final sold = await count({'rice': _n(1)});
-    expect(sold.lines.single.before, 6);
-    expect(sold.lines.single.units, 5);
+    expect(plan.soldOut, ['Rice']);
+    final sold = await count({'soap': _n(9)});
+    expect({for (final l in sold.lines) l.productId: l.units},
+        {'soap': 1, 'rice': 6});
+    expect(sold.total, 2 + 30);
+    expect(await stockOf('rice'), 0);
+
+    // Gone once: the next count does not sell it again.
+    expect((await service.planCount({'soap': _n(9)})).soldOut, isEmpty);
+    final next = await count({'soap': _n(9)});
+    expect(next.kind, StockInvoiceKind.inStore);
+    expect(next.lines.single.productId, 'soap');
+  });
+
+  test('a product never on an invoice is left alone when empty', () async {
+    await count({'rice': _n(6)});
+    final plan = await service.planCount({'rice': _n(6)});
+    expect(plan.soldOut, isEmpty);
+    await count({'rice': _n(6)});
+    expect(await stockOf('soap'), 99);
   });
 
   test('zero left sells everything; more than expected sells nothing',
@@ -192,13 +205,213 @@ void main() {
     expect(await stockOf('rice'), 5);
   });
 
-  test('received before it was ever counted: what is gone was sold', () async {
+  test('received after the first count, never listed before', () async {
+    await count({'soap': _n(10)});
     await receive({'rice': _n(6)});
-    final sold = await count({'rice': _n(2)});
-    expect(sold.lines.single.before, 0);
-    expect(sold.lines.single.cameIn, 6);
-    expect(sold.lines.single.units, 4);
+    final sold = await count({'soap': _n(10), 'rice': _n(2)});
+    final line = sold.lines.single;
+    expect((line.before, line.cameIn, line.left, line.units), (0, 6, 2, 4));
     expect(sold.total, 20);
+  });
+
+  test('stock added on another page came in too; undone goods did not',
+      () async {
+    final early = await receive({'soap': _n(50)});
+    await service.delete(early);
+    await count({'soap': _n(10)});
+    await products.applyStockChanges({'soap': 4}, reason: 'restock');
+    final sold = await count({'soap': _n(8)});
+    expect(sold.lines.single.cameIn, 4);
+    expect(sold.lines.single.units, 6);
+  });
+
+  test('a made-up stock never reaches the sold invoice', () async {
+    await count({'soap': _n(10)});
+    await later();
+    await products.updateStock('soap', 36000000000);
+    final sold = await count({'soap': _n(4)});
+    expect(sold.lines.single.units, 6);
+    expect(sold.total, 12);
+    expect((await sales.getAllSales()).single.total, 12);
+    expect(await stockOf('soap'), 4);
+    // Undone, the stock is what it was.
+    await service.delete((await invoices.getAll())
+        .firstWhere((i) => i.id == sold.countId));
+    expect(await stockOf('soap'), 36000000000);
+  });
+
+  group('Alex 2, 30 December 2026', () {
+    const ids = {
+      'wildcat': ('cass', 12, 5.5, 0.5, 35999995867),
+      'DAMP ZM': ('case', 12, 5.5, 0.5, 261585),
+      'PET440ML': ('case', 12, 6.5, 0.0, 8397744),
+      'CITRO': ('box', 6, 5.25, 0.0, 2998764),
+      'FRUTER': ('case', 12, 5.0, 0.0, 1199676),
+      'CASCAD': ('CASE', 20, 9.5, 0.5, 380),
+      'PEPSI': ('case', 12, 5.0, 0.0, 0),
+      'PFUKO WHIT': ('cass', 12, 6.0, 0.0, 11999856),
+    };
+    StockQuantity q(int packages, [int singles = 0]) =>
+        StockQuantity(packages: {'p': packages}, singles: singles);
+    final counted = {
+      'wildcat': q(98, 3),
+      'DAMP ZM': q(136, 6),
+      'PET440ML': q(49),
+      'CITRO': q(3),
+      'PEPSI': q(10),
+    };
+
+    setUp(() async {
+      await products.replaceAllProducts([
+        for (final MapEntry(key: name, value: (pkg, size, price, unit, stock))
+            in ids.entries)
+          Product(
+              id: name,
+              name: name,
+              price: unit,
+              stock: stock,
+              looseStock: stock,
+              packages: [
+                ProductPackage(
+                    id: 'p',
+                    name: pkg,
+                    unitsPerPackage: size,
+                    packagePrice: price),
+              ]),
+      ]);
+      // The paper receipt of 29 December, kept for the record.
+      await invoices.insert(StockInvoice(
+        id: 'paper',
+        kind: StockInvoiceKind.inStore,
+        createdAt: DateTime(2026, 12, 29, 17, 55),
+        lines: [
+          for (final (name, units) in [
+            ('wildcat', 1623),
+            ('PET440ML', 612),
+            ('DAMP ZM', 780),
+            ('CASCAD', 220),
+            ('CITRO', 78),
+            ('FRUTER', 12),
+          ])
+            StockInvoiceLine(
+                productId: 'list-$name', name: name, units: units, amount: 0),
+        ],
+      ));
+    });
+
+    test('sold 635.50, not 119792.50', () async {
+      await receive({'DAMP ZM': q(100), 'PEPSI': q(30)});
+      final plan = await service.planCount(counted);
+      expect(plan.soldOut, ['CASCAD', 'FRUTER']);
+      final sold = await count(counted);
+      expect({for (final l in sold.lines) l.name: l.amount}, {
+        'wildcat': 37 * 5.5,
+        'DAMP ZM': 28 * 5.5 + 6 * 0.5,
+        'CASCAD': 11 * 9.5,
+        'PEPSI': 100.0,
+        'CITRO': 10 * 5.25,
+        'PET440ML': 13.0,
+        'FRUTER': 5.0,
+      });
+      expect(sold.total, closeTo(635.5, 1e-9));
+      expect((await sales.getAllSales()).single.total, closeTo(635.5, 1e-9));
+      expect(await stockOf('DAMP ZM'), 1638);
+      expect(await stockOf('CASCAD'), 0);
+      expect(await stockOf('PFUKO WHIT'), 11999856);
+    });
+
+    test('the wrong receipt already saved is put right by edit and save',
+        () async {
+      await receive({'DAMP ZM': q(100), 'PEPSI': q(30)});
+      // As 1.1.9 saved it: the false sale, then the count.
+      final now = DateTime.now();
+      Product p(String id) => Product(
+          id: id,
+          name: id,
+          price: ids[id]!.$4,
+          packages: [
+            ProductPackage(
+                id: 'p',
+                name: 'case',
+                unitsPerPackage: 12,
+                packagePrice: ids[id]!.$3),
+          ],
+          stock: 0);
+      final wrong = Sale(
+        id: 'wrong',
+        items: [
+          ...StockSheetSales.soldLines(p('DAMP ZM'),
+              packages: {'p': 21762}, singles: 3),
+          ...StockSheetSales.soldLines(p('PEPSI'), packages: {'p': 20}),
+        ],
+        total: 119792.5,
+        paymentMethod: kPaymentCash,
+        employeeId: 'Alex shop',
+        createdAt: now,
+      );
+      await SaleLedgerService(
+        productRepository: products,
+        saleRepository: sales,
+        syncTrigger: (_) {},
+      ).commitSale(wrong);
+      final units = {
+        'CITRO': 18,
+        'DAMP ZM': 1638,
+        'PEPSI': 120,
+        'PET440ML': 588,
+        'wildcat': 1179,
+      };
+      final changes = await products.recordStockCounts({
+        for (final e in units.entries)
+          e.key: (units: e.value, packages: const <String, int>{}),
+      }, referenceId: 'old');
+      final old = StockInvoice(
+          id: 'old',
+          kind: StockInvoiceKind.inStore,
+          createdAt: now,
+          lines: [
+            for (final e in units.entries)
+              StockInvoiceLine(
+                  productId: e.key,
+                  name: e.key,
+                  units: e.value,
+                  amount: 0,
+                  singles: e.value,
+                  change: changes[e.key]!),
+          ]);
+      await invoices.insert(old);
+      await invoices.insert(StockInvoice(
+          id: 'sold-old',
+          kind: StockInvoiceKind.sold,
+          createdAt: now,
+          countId: 'old',
+          saleId: 'wrong',
+          lines: const [
+            StockInvoiceLine(
+                productId: 'DAMP ZM',
+                name: 'DAMP ZM',
+                units: 261147,
+                amount: 119692.5),
+          ]));
+
+      final plan = await service.planCount(counted, replacing: old);
+      expect(plan.soldTotal, closeTo(635.5, 1e-9));
+      await service.delete(old);
+      final sold = await count(counted);
+      expect(sold.total, closeTo(635.5, 1e-9));
+      expect((await sales.getAllSales()).single.total, closeTo(635.5, 1e-9));
+      expect(await stockOf('wildcat'), 1179);
+
+      // Another phone, at the made-up stocks, ends at the counted ones.
+      final movements = await InventoryMovementRepository().getAllMovements();
+      expect(
+          StockReconciler.reconcile(
+            currentStock: {for (final e in ids.entries) e.key: e.value.$5},
+            allMovements: movements,
+            newMovementIds: {for (final m in movements) m.id},
+          ),
+          {...units, 'CASCAD': 0, 'FRUTER': 0});
+    });
   });
 
   test('packages are counted, priced and shown as packages', () async {
@@ -247,7 +460,8 @@ void main() {
     expect(await stockOf('rice'), 3);
     expect(await sales.getAllSales(), isEmpty);
     expect(await invoices.getAll(), hasLength(1));
-    expect((await invoices.getDeletedIds()).toSet(), {made.id, sold.id});
+    // Other tests' tombstones are kept too, so only these two are checked.
+    expect(await invoices.getDeletedIds(), containsAll([made.id, sold.id]));
 
     // Counted again, it is as if the first try never happened.
     final again = await count({'soap': _n(7), 'rice': _n(3)});
@@ -516,10 +730,13 @@ void main() {
       expect(await stockOf('soap'), 1000000000);
     });
 
-    test('the next real count starts fresh: no false sale', () async {
+    test('the next real count goes on from the list, not from the stock',
+        () async {
       final made = await count({'soap': _n(9)});
-      expect(made.kind, StockInvoiceKind.inStore);
-      expect(await sales.getAllSales(), isEmpty);
+      expect(made.kind, StockInvoiceKind.sold);
+      expect(made.lines.single.units, 3);
+      expect(made.total, 6);
+      expect((await sales.getAllSales()).single.total, 6);
       expect(await stockOf('soap'), 9);
     });
   });
