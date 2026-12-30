@@ -5,11 +5,15 @@ import 'pin_state.dart';
 
 /// [preferences] over the built-in defaults: every PIN key at its default
 /// and every part of the app shown, unless [preferences] says otherwise.
+/// A key with [PinFeature.inherits] and no choice of its own follows those.
 /// Keys unknown to this version are kept.
 Map<String, bool> completePinPreferences(Map<String, bool> preferences) {
   return Map<String, bool>.unmodifiable(<String, bool>{
     ...PinFeatures.defaults,
     for (final key in PinFeatures.defaults.keys) PinState.visibleKey(key): true,
+    for (final feature in PinFeatures.byKey.values)
+      if (feature.inherits.any((key) => preferences[key] ?? false))
+        feature.key: true,
     ...preferences,
   });
 }

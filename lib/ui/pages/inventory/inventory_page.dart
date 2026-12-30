@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:go_router/go_router.dart';
 import 'package:intl/intl.dart';
 import '../../../models/inventory_movement.dart';
 import '../../../models/product.dart';
@@ -15,6 +14,7 @@ import '../../design_system/widgets/app_panel.dart';
 import '../../design_system/widgets/app_stat_tile.dart';
 import 'widgets/package_quantity.dart';
 import 'widgets/stock_adjust_dialogs.dart';
+import 'widgets/stock_invoice_access.dart';
 
 /// Restock & Variance: stock alerts, bulk restock and physical counts.
 /// Opened from the Inventory (catalog) tab; every change asks the
@@ -58,7 +58,7 @@ class InventoryPage extends ConsumerWidget {
 
     return Scaffold(
       // Not "Inventory": that is the catalog tab this page is opened from
-      // (which also carries the Stock Invoices shortcut).
+      // (which also carries the stock receipts shortcut).
       appBar: AppBar(
         title: const Text('Restock & Variance',
             style: TextStyle(fontWeight: FontWeight.w600)),
@@ -183,12 +183,16 @@ class _Content extends ConsumerWidget {
           ),
         const SizedBox(height: AppTokens.space4),
         const _SectionTitle('Actions'),
-        _ActionTile(
-          title: 'Stock Invoices',
-          icon: Icons.receipt_long_outlined,
-          onTap: () => context.push('/inventory/stock-sheet'),
+        StockReceiptsEntry(
+          child: Padding(
+            padding: const EdgeInsets.only(bottom: AppTokens.space1),
+            child: _ActionTile(
+              title: 'Stock receipts',
+              icon: Icons.receipt_long_outlined,
+              onTap: () => StockInvoiceAccess.open(context),
+            ),
+          ),
         ),
-        const SizedBox(height: AppTokens.space1),
         _ActionTile(
           title: 'Restock Low Stock',
           icon: Icons.add_shopping_cart_outlined,

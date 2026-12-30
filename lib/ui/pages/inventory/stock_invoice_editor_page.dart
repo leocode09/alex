@@ -275,9 +275,9 @@ class _StockInvoiceEditorPageState
         if (!mounted || !await _confirm(plan) || !mounted) return;
         sells = plan.saleItems.isNotEmpty;
       }
-      if (!await StockInvoiceAccess.ensure(context,
-              sells: sells,
-              changesSale: editing != null && _isCount && !list) ||
+      // The PIN was asked when this page was opened.
+      if (!await StockInvoiceAccess.ensureLicensed(context,
+              sales: sells || (editing != null && _isCount && !list)) ||
           !mounted) {
         return;
       }

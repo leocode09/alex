@@ -14,6 +14,7 @@ import '../../../helpers/pin_protection.dart';
 import '../../../services/pin_service.dart';
 import '../../../services/product_popularity.dart';
 import '../../../utils/money_format.dart';
+import '../inventory/widgets/stock_invoice_access.dart';
 
 class ProductCatalogPage extends ConsumerStatefulWidget {
   const ProductCatalogPage({super.key});
@@ -94,10 +95,12 @@ class _ProductCatalogPageState extends ConsumerState<ProductCatalogPage> {
         centerTitle: false,
         actions: [
           // Straight to what is in the store, what came in and what sold.
-          IconButton(
-            icon: const Icon(Icons.receipt_long_outlined),
-            tooltip: 'Stock Invoices',
-            onPressed: () => context.push('/inventory/stock-sheet'),
+          StockReceiptsEntry(
+            child: IconButton(
+              icon: const Icon(Icons.receipt_long_outlined),
+              tooltip: 'Stock receipts',
+              onPressed: () => StockInvoiceAccess.open(context),
+            ),
           ),
           // No PIN to open: every change on that page asks for it.
           IconButton(

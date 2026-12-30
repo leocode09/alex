@@ -498,6 +498,27 @@ void main() {
     );
   });
 
+  test('stock receipts hide alone, or with Inventory', () {
+    const stock = [
+      'viewStockReceipts',
+      'countStock',
+      'receiveStock',
+      'editStockReceipt',
+      'deleteStockReceipt',
+      'viewDaySales',
+    ];
+    PinState pin(List<String> hidden) => PinState(
+        loaded: true,
+        isPinSet: true,
+        preferences: _prefs(hidden: {for (final k in hidden) k: true}));
+    expect(isRouteAvailable('/inventory/stock-sheet', pin(const [])), isTrue);
+    expect(isRouteAvailable('/inventory/stock-sheet', pin(stock)), isFalse);
+    expect(isRouteAvailable('/inventory', pin(stock)), isTrue);
+    expect(isRouteAvailable('/products', pin(stock)), isTrue);
+    expect(
+        isRouteAvailable('/inventory/stock-sheet', pin(_allProducts)), isFalse);
+  });
+
   test('everything hidden falls back without looping', () {
     final allHidden = <String, bool>{
       for (final k in [

@@ -102,6 +102,7 @@ class GatePaths {
   static const String reports = '/reports';
   static const String settings = '/settings';
   static const String about = '/about';
+  static const String stockReceipts = '/inventory/stock-sheet';
 }
 
 /// The router redirect: a pure, synchronous function of [s] and the
@@ -302,6 +303,8 @@ List<String> _groupKeys(String key) =>
 
 final List<String> _salesFeatureKeys = _groupKeys(PinKeys.createSale);
 final List<String> _productFeatureKeys = _groupKeys(PinKeys.addProduct);
+final List<String> _stockReceiptKeys =
+    _groupKeys(PinKeys.viewStockReceipts);
 final List<String> _categoryFeatureKeys = _groupKeys(PinKeys.viewCategories);
 final List<String> _customerFeatureKeys = _groupKeys(PinKeys.viewCustomers);
 final List<String> _reportFeatureKeys = _groupKeys(PinKeys.reports);
@@ -351,6 +354,11 @@ bool _isHiddenByPreferences(String path, PinState pin) {
     return !_anyVisible(pin, _reportFeatureKeys);
   }
   // Settings is never hidden: it holds Security, Log Out and Updates.
+  if (_under(path, GatePaths.stockReceipts)) {
+    // Part of Inventory: hidden with it, or alone.
+    return !_anyVisible(pin, _productFeatureKeys) ||
+        !_anyVisible(pin, _stockReceiptKeys);
+  }
   if (_under(path, '/inventory')) {
     return !_anyVisible(pin, _productFeatureKeys);
   }

@@ -77,6 +77,50 @@ void main() {
     },
   );
 
+  group('stock receipts (1.2.1)', () {
+    const stock = [
+      PinKeys.countStock,
+      PinKeys.receiveStock,
+      PinKeys.editStockReceipt,
+      PinKeys.deleteStockReceipt,
+    ];
+
+    test('settings from before keep what they locked', () {
+      final locked = completePinPreferences({PinKeys.adjustStock: true});
+      for (final key in stock) {
+        expect(locked[key], isTrue, reason: key);
+      }
+      expect(locked[PinKeys.viewStockReceipts], isFalse);
+      expect(locked[PinKeys.viewDaySales], isFalse);
+
+      final deletes = completePinPreferences({PinKeys.deleteReceipt: true});
+      expect(deletes[PinKeys.deleteStockReceipt], isTrue);
+      expect(deletes[PinKeys.editStockReceipt], isTrue);
+      expect(deletes[PinKeys.receiveStock], isFalse);
+      expect(
+          completePinPreferences(
+              {PinKeys.viewSalesHistory: true})[PinKeys.viewDaySales],
+          isTrue);
+    });
+
+    test('nothing locked before, nothing locked now', () {
+      final open = completePinPreferences(const {});
+      for (final key in [...stock, PinKeys.viewDaySales]) {
+        expect(open[key], isFalse, reason: key);
+        expect(open[PinState.visibleKey(key)], isTrue, reason: key);
+      }
+    });
+
+    test("the owner's own choice wins over the old one", () {
+      final chosen = completePinPreferences({
+        PinKeys.adjustStock: true,
+        PinKeys.receiveStock: false,
+      });
+      expect(chosen[PinKeys.receiveStock], isFalse);
+      expect(chosen[PinKeys.countStock], isTrue);
+    });
+  });
+
   group('staff phones', () {
     test('follow the staff settings when they have none of their own',
         () async {

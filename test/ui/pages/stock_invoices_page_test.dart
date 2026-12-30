@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:alex/models/inventory_movement.dart';
 import 'package:alex/models/product.dart';
 import 'package:alex/models/sale.dart';
@@ -7,17 +9,22 @@ import 'package:alex/providers/printer_provider.dart';
 import 'package:alex/providers/product_provider.dart';
 import 'package:alex/providers/sale_provider.dart';
 import 'package:alex/providers/stock_invoice_provider.dart';
+import 'package:alex/routing/gate.dart';
+import 'package:alex/services/pin_service.dart';
 import 'package:alex/services/printer_service.dart';
 import 'package:alex/services/stock_invoice_service.dart';
 import 'package:alex/services/stock_sheet_sales.dart';
 import 'package:alex/ui/pages/inventory/day_receipt_page.dart';
 import 'package:alex/ui/pages/inventory/stock_invoice_editor_page.dart';
+import 'package:alex/ui/pages/auth/pin_entry_page.dart';
 import 'package:alex/ui/pages/inventory/stock_invoices_page.dart';
+import 'package:alex/ui/pages/inventory/widgets/stock_invoice_access.dart';
 import 'package:alex/ui/themes/app_theme.dart';
 import 'package:alex/utils/money_format.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:go_router/go_router.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// Records what the pages ask for, without the stores.
@@ -441,5 +448,129 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Nothing sold'), findsOneWidget);
     expect(tester.takeException(), isNull);
+  });
+
+  group('PIN preferences', () {
+    Future<void> lock(List<String> keys, {bool hidden = false}) async {
+      SharedPreferences.setMockInitialValues(<String, Object>{
+        'user_pin': '1234',
+        'pin_is_set': true,
+        'pin_preferences': jsonEncode({
+          for (final k in keys) hidden ? PinState.visibleKey(k) : k: !hidden,
+        }),
+      });
+      PinService.instance.resetForTest();
+      await PinService.instance.load();
+    }
+
+    tearDown(() => PinService.instance.resetForTest());
+
+    /// Taps [button] and says whether the PIN was asked; leaves it asked.
+    Future<bool> asks(WidgetTester tester, String button) async {
+      await tester.tap(key(button));
+      await tester.pumpAndSettle();
+      return find.byType(PinEntryPage).evaluate().isNotEmpty;
+    }
+
+    Future<void> cancel(WidgetTester tester) async {
+      tester.state<NavigatorState>(find.byType(Navigator).first).pop(false);
+      await tester.pumpAndSettle();
+    }
+
+    const buttons = {
+      PinKeys.countStock: 'stock-new-in-store',
+      PinKeys.receiveStock: 'stock-new-came-in',
+      PinKeys.viewDaySales: 'stock-day-receipt',
+    };
+    for (final locked in buttons.keys) {
+      testWidgets('$locked asks for itself alone, and cancel stops it',
+          (tester) async {
+        await lock([locked]);
+        await pump(tester, invoices: history);
+        for (final MapEntry(key: pinKey, value: button) in buttons.entries) {
+          expect(await asks(tester, button), pinKey == locked,
+              reason: button);
+          if (pinKey == locked) {
+            await cancel(tester);
+            expect(find.byType(StockInvoiceEditorPage), findsNothing);
+            expect(find.byType(DayReceiptPage), findsNothing);
+          } else {
+            await tester.pageBack();
+            await tester.pumpAndSettle();
+          }
+        }
+        expect(tester.takeException(), isNull);
+      });
+    }
+
+    testWidgets('editing asks before the editor opens', (tester) async {
+      await lock([PinKeys.editStockReceipt]);
+      await pump(tester,
+          invoices: history, home: const StockInvoicePage(invoiceId: 'b'));
+      expect(await asks(tester, 'stock-invoice-edit'), isTrue);
+      await cancel(tester);
+      expect(find.byType(StockInvoiceEditorPage), findsNothing);
+
+      // Deleting has its own switch.
+      expect(await asks(tester, 'stock-invoice-delete'), isFalse);
+      await tester.tap(key('stock-invoice-delete-confirm'));
+      await tester.pumpAndSettle();
+      expect(service.deleted, ['b']);
+    });
+
+    testWidgets('deleting asks, and cancel deletes nothing', (tester) async {
+      await lock([PinKeys.deleteStockReceipt]);
+      await pump(tester,
+          invoices: history, home: const StockInvoicePage(invoiceId: 'b'));
+      await tester.tap(key('stock-invoice-delete'));
+      await tester.pumpAndSettle();
+      expect(await asks(tester, 'stock-invoice-delete-confirm'), isTrue);
+      await cancel(tester);
+      expect(service.deleted, isEmpty);
+
+      expect(await asks(tester, 'stock-invoice-edit'), isFalse);
+      expect(find.byType(StockInvoiceEditorPage), findsOneWidget);
+    });
+
+    testWidgets('the way in asks, and disappears when hidden', (tester) async {
+      final router = GoRouter(routes: [
+        GoRoute(
+          path: '/',
+          builder: (_, __) => Scaffold(
+            body: StockReceiptsEntry(
+              child: Builder(
+                builder: (context) => TextButton(
+                  key: const ValueKey('way-in'),
+                  onPressed: () => StockInvoiceAccess.open(context),
+                  child: const Text('Stock receipts'),
+                ),
+              ),
+            ),
+          ),
+        ),
+        GoRoute(
+            path: GatePaths.stockReceipts,
+            builder: (_, __) => const Text('opened')),
+      ]);
+      addTearDown(router.dispose);
+      await lock([PinKeys.viewStockReceipts]);
+      await tester.pumpWidget(MaterialApp.router(routerConfig: router));
+      await tester.pumpAndSettle();
+      expect(await asks(tester, 'way-in'), isTrue);
+      await cancel(tester);
+      expect(find.text('opened'), findsNothing);
+
+      await lock(const []);
+      await tester.pumpAndSettle();
+      expect(await asks(tester, 'way-in'), isFalse);
+      expect(find.text('opened'), findsOneWidget);
+      router.pop();
+
+      await lock(
+          PinFeatures.groupOf(PinKeys.viewStockReceipts).keys.toList(),
+          hidden: true);
+      await tester.pumpAndSettle();
+      expect(key('way-in'), findsNothing);
+    });
   });
 }

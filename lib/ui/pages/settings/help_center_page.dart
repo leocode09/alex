@@ -33,7 +33,7 @@ const List<_Faq> _faqs = [
   _Faq(
     'How is stock counted?',
     'Each product keeps its stock as loose units plus full packages. Sales '
-        'take stock off automatically. In Inventory, tap Stock Invoices: '
+        'take stock off automatically. In Inventory, tap Stock receipts: '
         'write what is in the store, then what comes in. When you count '
         'the store again, the Sold invoice is made for you.',
   ),

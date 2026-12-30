@@ -5,6 +5,7 @@ import 'package:intl/intl.dart';
 import '../../../models/stock_invoice.dart';
 import '../../../providers/receipt_provider.dart';
 import '../../../providers/stock_invoice_provider.dart';
+import '../../../services/pin_service.dart';
 import '../../../services/stock_invoice_service.dart';
 import '../../../utils/money_format.dart';
 import '../../design_system/app_theme_extensions.dart';
@@ -43,12 +44,27 @@ class StockInvoicesPage extends ConsumerWidget {
   /// count).
   static Future<void> _create(
       BuildContext context, StockInvoiceKind kind) async {
+    final key = kind == StockInvoiceKind.inStore
+        ? PinKeys.countStock
+        : PinKeys.receiveStock;
+    if (!await StockInvoiceAccess.start(context, key) || !context.mounted) {
+      return;
+    }
     final navigator = Navigator.of(context);
     final made = await navigator.push<StockInvoice>(MaterialPageRoute(
         builder: (_) => StockInvoiceEditorPage(kind: kind)));
     if (made == null || made.kind != StockInvoiceKind.sold) return;
     await navigator.push<void>(MaterialPageRoute(
         builder: (_) => StockInvoicePage(invoiceId: made.id)));
+  }
+
+  static Future<void> _daySales(BuildContext context) async {
+    if (!await StockInvoiceAccess.askPin(context, PinKeys.viewDaySales) ||
+        !context.mounted) {
+      return;
+    }
+    await Navigator.of(context).push(MaterialPageRoute<void>(
+        builder: (_) => DayReceiptPage(day: DateTime.now())));
   }
 
   @override
@@ -67,8 +83,7 @@ class StockInvoicesPage extends ConsumerWidget {
             key: const ValueKey('stock-day-receipt'),
             tooltip: "Today's sales",
             icon: const Icon(Icons.receipt_long_outlined),
-            onPressed: () => Navigator.of(context).push(MaterialPageRoute<void>(
-                builder: (_) => DayReceiptPage(day: DateTime.now()))),
+            onPressed: () => _daySales(context),
           ),
         ],
       ),
@@ -198,6 +213,10 @@ class _StockInvoicePageState extends ConsumerState<StockInvoicePage> {
   bool _busy = false;
 
   Future<void> _edit(StockInvoice invoice) async {
+    if (!await StockInvoiceAccess.start(context, PinKeys.editStockReceipt) ||
+        !mounted) {
+      return;
+    }
     final navigator = Navigator.of(context);
     final made = await navigator.push<StockInvoice>(MaterialPageRoute(
         builder: (_) =>
@@ -234,9 +253,11 @@ class _StockInvoicePageState extends ConsumerState<StockInvoicePage> {
       ),
     );
     if (confirmed != true || !mounted) return;
-    if (!await StockInvoiceAccess.ensure(context,
-            sells: hasSold && !invoice.isListOnly,
-            changesSale: hasSold && !invoice.isListOnly) ||
+    if (!await StockInvoiceAccess.ensureLicensed(context,
+            sales: hasSold && !invoice.isListOnly) ||
+        !mounted ||
+        !await StockInvoiceAccess.askPin(
+            context, PinKeys.deleteStockReceipt) ||
         !mounted) {
       return;
     }

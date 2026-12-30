@@ -57,6 +57,7 @@ void main() {
   Future<void> tapText(WidgetTester tester, String text) async {
     final f = find.widgetWithText(SwitchListTile, text);
     await tester.ensureVisible(f);
+    await tester.pumpAndSettle();
     await tester.tap(f);
     await tester.pumpAndSettle();
   }
@@ -86,6 +87,27 @@ void main() {
       isFalse,
     );
     expect(service.current.isFeatureVisible(PinKeys.reports), isTrue);
+  });
+
+  testWidgets('the owner decides each stock receipt action for staff',
+      (tester) async {
+    await pumpPage(tester);
+    await tapText(tester, 'Edit stock receipts');
+    await tapText(tester, 'Add Came in');
+    await save(tester);
+
+    final staff = service.layout.staffDefault;
+    expect(staff[PinKeys.editStockReceipt], isTrue);
+    expect(staff[PinKeys.receiveStock], isTrue);
+    for (final key in [
+      PinKeys.viewStockReceipts,
+      PinKeys.countStock,
+      PinKeys.deleteStockReceipt,
+      PinKeys.viewDaySales,
+    ]) {
+      expect(staff[key], isFalse, reason: key);
+    }
+    expect(service.current.preferences[PinKeys.editStockReceipt], isFalse);
   });
 
   testWidgets('lists the shop phones and gives one its own settings',

@@ -24,6 +24,13 @@ abstract final class PinKeys {
   static const adjustStock = 'adjustStock';
   static const scanBarcode = 'scanBarcode';
 
+  static const viewStockReceipts = 'viewStockReceipts';
+  static const countStock = 'countStock';
+  static const receiveStock = 'receiveStock';
+  static const editStockReceipt = 'editStockReceipt';
+  static const deleteStockReceipt = 'deleteStockReceipt';
+  static const viewDaySales = 'viewDaySales';
+
   static const viewCategories = 'viewCategories';
   static const addCategory = 'addCategory';
   static const editCategory = 'editCategory';
@@ -53,6 +60,7 @@ class PinFeature {
     this.subtitle, {
     this.defaultRequired = false,
     this.forcedBy,
+    this.inherits = const [],
   });
 
   final String key;
@@ -63,6 +71,11 @@ class PinFeature {
   /// The license feature whose admin "Force PIN" flag also requires the
   /// PIN for this action, if any.
   final FeatureKey? forcedBy;
+
+  /// Keys that guarded this action before it had its own (1.2.1). While the
+  /// owner has not chosen for it, it needs the PIN when any of them does,
+  /// so an update never opens what was locked.
+  final List<String> inherits;
 }
 
 /// A group of PIN-guarded actions, shown together in the editor.
@@ -165,8 +178,41 @@ abstract final class PinFeatures {
             'Open a product to see its cost and history',
             forcedBy: FeatureKey.inventoryEdit),
         PinFeature(PinKeys.adjustStock, 'Adjust stock',
-            'Record deliveries, counts and stock corrections',
+            'Add, set or correct stock on the product pages',
             forcedBy: FeatureKey.inventoryEdit),
+      ],
+    ),
+    PinFeatureGroup(
+      title: 'Stock receipts',
+      icon: Icons.receipt_long_outlined,
+      hideLabel: 'Show stock receipts',
+      features: [
+        PinFeature(PinKeys.viewStockReceipts, 'Open stock receipts',
+            'See, share and print what is in store, came in and sold'),
+        PinFeature(PinKeys.countStock, 'Add In store',
+            'Count what is left, which makes the Sold receipt',
+            forcedBy: FeatureKey.inventoryEdit,
+            inherits: [PinKeys.adjustStock, PinKeys.createSale]),
+        PinFeature(PinKeys.receiveStock, 'Add Came in',
+            'Write the goods that arrived',
+            forcedBy: FeatureKey.inventoryEdit,
+            inherits: [PinKeys.adjustStock]),
+        PinFeature(PinKeys.editStockReceipt, 'Edit stock receipts',
+            'Change the numbers of the newest receipt',
+            forcedBy: FeatureKey.inventoryEdit,
+            inherits: [
+              PinKeys.adjustStock,
+              PinKeys.createSale,
+              PinKeys.deleteReceipt,
+            ]),
+        PinFeature(PinKeys.deleteStockReceipt, 'Delete stock receipts',
+            'Delete the newest receipt, with the sale it made',
+            forcedBy: FeatureKey.inventoryEdit,
+            inherits: [PinKeys.adjustStock, PinKeys.deleteReceipt]),
+        PinFeature(PinKeys.viewDaySales, "Today's sales",
+            'See what each day sold, with its total and profit',
+            forcedBy: FeatureKey.sales,
+            inherits: [PinKeys.viewSalesHistory]),
       ],
     ),
     PinFeatureGroup(

@@ -380,7 +380,7 @@ final routerProvider = Provider<GoRouter>((ref) {
             builder: (context, state) => const InventoryPage(),
           ),
           _animatedRoute(
-            path: '/inventory/stock-sheet',
+            path: GatePaths.stockReceipts,
             builder: (context, state) => const StockInvoicesPage(),
           ),
 
