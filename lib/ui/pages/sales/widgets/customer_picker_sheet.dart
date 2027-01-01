@@ -10,6 +10,7 @@ import '../../../design_system/app_tokens.dart';
 import '../../../design_system/widgets/app_panel.dart';
 import '../../../design_system/widgets/app_search_field.dart';
 import '../../customers/widgets/customer_editor_sheet.dart';
+import '../../../../utils/search_match.dart';
 
 /// Bottom sheet for selecting an existing customer or creating a new one.
 /// Returns the chosen [Customer], or null if cancelled.
@@ -176,10 +177,14 @@ class _CustomerPickerSheetState extends ConsumerState<_CustomerPickerSheet> {
 
   List<Customer> _filter(List<Customer> customers) {
     if (_query.isEmpty) return customers;
-    return customers.where((c) {
-      return c.name.toLowerCase().contains(_query) ||
-          (c.phone?.toLowerCase().contains(_query) ?? false) ||
-          (c.email?.toLowerCase().contains(_query) ?? false);
-    }).toList();
+    final ranks = {
+      for (final c in customers)
+        c: searchRank(_query, names: [c.name], codes: [c.phone, c.email]),
+    };
+    return [
+      for (final rank in const [0, 1, 2])
+        for (final c in customers)
+          if (ranks[c] == rank) c,
+    ];
   }
 }

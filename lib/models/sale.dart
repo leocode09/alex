@@ -275,6 +275,19 @@ class SaleItem {
     this.costPrice,
   }) : subtotal = quantity * (price - (discount ?? 0));
 
+  /// This line at another [price]; quantity, discount and cost stay.
+  SaleItem withPrice(double price) => SaleItem(
+        productId: productId,
+        productName: productName,
+        quantity: quantity,
+        price: price,
+        discount: discount,
+        packageId: packageId,
+        packageName: packageName,
+        unitsPerPackage: unitsPerPackage,
+        costPrice: costPrice,
+      );
+
   /// Base units consumed for stock deduction. When sold by package: quantity * unitsPerPackage; otherwise quantity.
   int get baseUnitsSold =>
       unitsPerPackage != null ? quantity * unitsPerPackage! : quantity;

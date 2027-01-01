@@ -10,6 +10,7 @@ import '../../design_system/widgets/app_panel.dart';
 import 'admin_heuristics.dart';
 import 'widgets/admin_list_body.dart';
 import 'widgets/admin_status_badge.dart';
+import '../../../utils/search_match.dart';
 
 enum _ShopFilter { all, pending, active, expiring, expired, disabled, rejected }
 
@@ -69,7 +70,11 @@ class _AdminShopsPageState extends State<AdminShopsPage> {
         data['ownerPhone'],
         data['businessPhone'],
       ].whereType<String>().join(' ').toLowerCase();
-      if (!haystack.contains(_query)) return false;
+      final names = [data['name'], data['ownerName']];
+      if (!haystack.contains(_query) &&
+          !names.whereType<String>().any((n) => lettersInOrder(_query, n))) {
+        return false;
+      }
     }
     final approval = AdminHeuristics.shopApproval(data);
     final license = AdminHeuristics.shopLicense(data);

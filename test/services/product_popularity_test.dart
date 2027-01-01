@@ -93,6 +93,13 @@ void main() {
     ]);
   });
 
+  test('a name that only holds the letters goes last, best seller or not', () {
+    final p = ProductPopularity.fromMovements([sold('ab', daysAgo: 1)],
+        now: now);
+    expect(names(p.sort([arabica, product('rb', 'RB Cola')], 'rb')),
+        ['RB Cola', 'Arabica coffee']);
+  });
+
   test('equal popularity: a name starting with the search comes first', () {
     final p = ProductPopularity.empty;
     final caramel = product('ca', 'Caramel bar', addedDaysAgo: 1);

@@ -87,6 +87,13 @@ void main() {
           ['c']);
     });
 
+    test('letters in order match only when nothing contains the query', () {
+      int count(String q) => SaleFilter(query: q).apply(sales, products).length;
+      expect(count('cola'), greaterThan(0));
+      expect(count('cla'), count('cola'));
+      expect(count('zqx'), 0);
+    });
+
     test('query matches products and customers, case-insensitive', () {
       expect(
           const SaleFilter(query: 'COLA')

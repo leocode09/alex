@@ -75,9 +75,11 @@ class ReceiptItemView extends StatelessWidget {
                   child: Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      Text(line.detail!,
-                          style:
-                              receiptMono.copyWith(color: AppTokens.mutedText)),
+                      Flexible(
+                        child: Text(line.detail!,
+                            style: receiptMono.copyWith(
+                                color: AppTokens.mutedText)),
+                      ),
                       amount,
                     ],
                   ),

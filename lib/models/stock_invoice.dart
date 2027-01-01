@@ -86,7 +86,8 @@ class StockInvoiceLine {
 
   String get quantityText => text ?? '$units';
 
-  StockInvoiceLine copyWith({String? productId, double? amount}) =>
+  StockInvoiceLine copyWith(
+          {String? productId, double? amount, double? profit}) =>
       StockInvoiceLine(
         productId: productId ?? this.productId,
         name: name,
@@ -99,7 +100,7 @@ class StockInvoiceLine {
         cameIn: cameIn,
         left: left,
         change: change,
-        profit: profit,
+        profit: profit ?? this.profit,
       );
 
   Map<String, dynamic> toMap() => {

@@ -34,6 +34,7 @@ class _FakeService extends StockInvoiceService {
   StockCountPlan? nextPlan;
   final List<(String, Map<String, StockQuantity>)> saved = [];
   final List<String> deleted = [];
+  int repriced = 0;
   final List<(String, Map<String, StockQuantity>)> lists = [];
 
   StockInvoice _made(StockInvoiceKind kind) => StockInvoice(
@@ -66,6 +67,13 @@ class _FakeService extends StockInvoiceService {
       {required String author}) async {
     lists.add((old.id, quantities));
     return _made(old.kind);
+  }
+
+  @override
+  Future<StockInvoice> repriceSold(
+      {({Product before, Product after})? edited}) async {
+    repriced++;
+    return _made(StockInvoiceKind.sold);
   }
 
   @override
@@ -208,6 +216,140 @@ void main() {
     await tester.pumpAndSettle();
     expect(printed.single, contains('SOLD'));
     expect(printed.single.toLowerCase(), isNot(contains('profit')));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('editing a sold invoice opens with what sold', (tester) async {
+    StockInvoiceLine crates(int n, {int units = 0}) => StockInvoiceLine(
+        productId: 'beer',
+        name: 'Beer',
+        units: n * 24 + units,
+        packages: units == 0 && n > 0 ? {'crate': n} : const {},
+        amount: n * 24.0);
+    final list = [
+      StockInvoice(
+          id: 'sold-z',
+          kind: StockInvoiceKind.sold,
+          countId: 'z',
+          saleId: 'x',
+          createdAt: now,
+          lines: [
+            StockInvoiceLine(
+                productId: 'beer', name: 'Beer', units: 125, amount: 125),
+            line(10, before: 10),
+          ]),
+      StockInvoice(
+          id: 'z',
+          kind: StockInvoiceKind.inStore,
+          createdAt: now,
+          // Soap sold out.
+          lines: [crates(2), line(0)]),
+      StockInvoice(
+          id: 'y',
+          kind: StockInvoiceKind.inStore,
+          createdAt: yesterday,
+          lines: [crates(7, units: 5), line(10)]),
+    ];
+    service.nextPlan = StockCountPlan(
+        lines: const [],
+        saleItems: const [],
+        soldLines: [line(7)],
+        counts: const {},
+        soldOut: const [],
+        since: yesterday);
+    String text(String k) =>
+        tester.widget<TextField>(key(k)).controller!.text;
+
+    await pump(tester, invoices: list, size: const Size(360, 700));
+    await tester.tap(key('stock-invoice-sold-z'));
+    await tester.pumpAndSettle();
+    await tester.tap(key('stock-invoice-edit'));
+    await tester.pumpAndSettle();
+    expect(text('stock-qty-beer-pkg-crate'), '5');
+    expect(text('stock-qty-beer-value'), '5');
+    expect(text('stock-qty-soap-value'), '10');
+    expect(find.text('There were 173, 48 left'), findsOneWidget);
+
+    await tester.enterText(key('stock-qty-beer-pkg-crate'), '4');
+    await tester.enterText(key('stock-qty-soap-value'), '7');
+    await tester.pump();
+    expect(find.text('There were 10, 3 left'), findsOneWidget);
+    await tester.tap(key('stock-editor-save'));
+    await tester.pumpAndSettle();
+    await tester.tap(key('stock-count-confirm'));
+    await tester.pumpAndSettle();
+    expect(service.deleted, ['z']);
+    final (kind, q) = service.saved.single;
+    expect(kind, 'in_store');
+    expect(q['beer']!.packages, {'crate': 3});
+    expect(q['beer']!.singles, 0);
+    expect(q['soap']!.singles, 3);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('editing a count shows 0 for a package product sold out',
+      (tester) async {
+    final list = [
+      StockInvoice(
+          id: 'z',
+          kind: StockInvoiceKind.inStore,
+          createdAt: now,
+          lines: const [
+            StockInvoiceLine(
+                productId: 'beer', name: 'Beer', units: 0, amount: 0),
+          ]),
+    ];
+    await pump(tester, invoices: list);
+    await tester.tap(key('stock-invoice-z'));
+    await tester.pumpAndSettle();
+    await tester.tap(key('stock-invoice-edit'));
+    await tester.pumpAndSettle();
+    expect(
+        tester
+            .widget<TextField>(key('stock-qty-beer-pkg-crate'))
+            .controller!
+            .text,
+        '0');
+    expect(find.text('1 product'), findsOneWidget);
+  });
+
+  testWidgets('a changed price can go on the newest sold invoice',
+      (tester) async {
+    final sale = Sale(
+      id: 'x',
+      items: [
+        SaleItem(productId: 'soap', productName: 'Soap', quantity: 7, price: 2),
+      ],
+      total: 14,
+      paymentMethod: kPaymentCash,
+      employeeId: 'Alex',
+    );
+    await pump(tester, invoices: history, sales: [sale]);
+    await tester.tap(key('stock-invoice-sold-b'));
+    await tester.pumpAndSettle();
+    expect(key('stock-invoice-reprice'), findsNothing);
+
+    await tester.pumpWidget(const SizedBox());
+    await pump(tester,
+        invoices: history,
+        sales: [sale],
+        size: const Size(360, 640),
+        products: [soap.copyWith(price: 1.5), beer]);
+    await tester.tap(key('stock-invoice-sold-b'));
+    await tester.pumpAndSettle();
+    expect(find.text(r"At today's prices: $10.50"), findsOneWidget);
+    await tester.tap(key('stock-invoice-reprice'));
+    await tester.pumpAndSettle();
+    expect(find.text(r'Soap: $2.00 → $1.50'), findsOneWidget);
+    expect(find.textContaining(r'$14.00 → $10.50'), findsOneWidget);
+    await tester.tap(key('stock-reprice-keep'));
+    await tester.pumpAndSettle();
+    expect(service.repriced, 0);
+    await tester.tap(key('stock-invoice-reprice'));
+    await tester.pumpAndSettle();
+    await tester.tap(key('stock-reprice-confirm'));
+    await tester.pumpAndSettle();
+    expect(service.repriced, 1);
     expect(tester.takeException(), isNull);
   });
 

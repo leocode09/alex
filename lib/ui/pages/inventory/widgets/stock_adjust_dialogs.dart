@@ -503,9 +503,11 @@ class _ProductPickerSheetState extends State<_ProductPickerSheet> {
 
   void _onQuery(String query) {
     setState(() {
+      // As typed first, then by letters; each still by name.
       _visible = [
-        for (final p in _sorted)
-          if (productMatchesQuery(p, query)) p,
+        for (final rank in const [0, 1, 2])
+          for (final p in _sorted)
+            if (productSearchRank(p, query) == rank) p,
       ];
     });
   }

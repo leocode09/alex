@@ -17,6 +17,7 @@ import '../../../providers/receipt_provider.dart';
 import '../../../utils/money_format.dart';
 import 'widgets/customer_editor_sheet.dart';
 import 'widgets/customer_repayment_dialog.dart';
+import '../../../utils/search_match.dart';
 
 enum _CustomerFilter { all, hasDue, hasCredit, active30 }
 
@@ -247,13 +248,14 @@ class _CustomersPageState extends ConsumerState<CustomersPage> {
 
   List<CustomerSummary> _compute(List<CustomerSummary> input) {
     final cutoff = DateTime.now().subtract(const Duration(days: 30));
+    final ranks = <String, int>{};
     final filtered = input.where((s) {
       if (_query.isNotEmpty) {
         final c = s.customer;
-        final matches = c.name.toLowerCase().contains(_query) ||
-            (c.phone?.toLowerCase().contains(_query) ?? false) ||
-            (c.email?.toLowerCase().contains(_query) ?? false);
-        if (!matches) return false;
+        final rank =
+            searchRank(_query, names: [c.name], codes: [c.phone, c.email]);
+        if (rank == null) return false;
+        ranks[c.id] = rank;
       }
       switch (_filter) {
         case _CustomerFilter.all:
@@ -275,6 +277,11 @@ class _CustomersPageState extends ConsumerState<CustomersPage> {
     }
 
     filtered.sort((a, b) {
+      if (_query.isNotEmpty) {
+        final byRank =
+            ranks[a.customer.id]!.compareTo(ranks[b.customer.id]!);
+        if (byRank != 0) return byRank;
+      }
       switch (_sort) {
         case _CustomerSort.name:
           return a.customer.name

@@ -15,6 +15,8 @@ import '../../../services/pin_service.dart';
 import '../../../utils/money_format.dart';
 import '../../design_system/app_theme_extensions.dart';
 import '../../design_system/app_tokens.dart';
+import '../inventory/widgets/stock_invoice_access.dart';
+import '../inventory/widgets/stock_repricing.dart';
 
 /// Dropdown value of the "New category…" item (never saved).
 const String _newCategoryValue = '\u0000new-category';
@@ -248,9 +250,18 @@ class _AddEditProductPageState extends ConsumerState<AddEditProductPage> {
             : 'The product could not be added. Try again.');
         return;
       }
+      // A new price goes on the last Sold receipt too.
+      final repriced =
+          original != null && await repriceAfterEdit(ref, original, product);
+      if (!mounted) return;
+      if (repriced) refreshStock(ref);
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(isEditing ? 'Product updated' : 'Product added'),
+          content: Text(repriced
+              ? 'Product and Sold receipt updated'
+              : isEditing
+                  ? 'Product updated'
+                  : 'Product added'),
         ),
       );
       context.pop();

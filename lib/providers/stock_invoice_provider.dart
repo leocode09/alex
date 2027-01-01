@@ -36,11 +36,32 @@ final pricedStockInvoicesProvider =
   return StockInvoiceService.atCurrentPrices(invoices, products);
 });
 
+/// The newest sold invoice at today's prices; null when they are the same
+/// ([StockInvoiceService.repricing]).
+final stockRepricingProvider =
+    FutureProvider.autoDispose<StockRepricing?>((ref) async {
+  return StockInvoiceService.repricing(
+    invoices: await ref.watch(stockInvoicesProvider.future),
+    sales: await ref.watch(salesProvider.future),
+    products: await ref.watch(productsProvider.future),
+  );
+});
+
 /// Where each product stands since it was last counted.
 final stockPositionsProvider =
-    FutureProvider.autoDispose<Map<String, StockPosition>>((ref) async {
+    FutureProvider.autoDispose<Map<String, StockPosition>>((ref) =>
+        ref.watch(stockPositionsWithoutProvider(null).future));
+
+/// [stockPositionsProvider] as if the in-store invoice with this id (the
+/// one being edited) had not been made.
+final stockPositionsWithoutProvider = FutureProvider.autoDispose
+    .family<Map<String, StockPosition>, String?>((ref, editingId) async {
+  final invoices = await ref.watch(stockInvoicesProvider.future);
   return StockInvoiceService.positions(
-    invoices: await ref.watch(stockInvoicesProvider.future),
+    invoices: invoices,
+    replacing: editingId == null
+        ? null
+        : invoices.where((i) => i.id == editingId).firstOrNull,
     products: await ref.watch(productsProvider.future),
     movements: await ref.watch(inventoryMovementsProvider.future),
     sales: await ref.watch(salesProvider.future),

@@ -18,6 +18,7 @@ import '../../../services/report_metrics.dart';
 import '../../../services/report_period.dart';
 import '../../../services/report_query.dart';
 import '../../../services/retention/local_retention_service.dart';
+import '../../../utils/search_match.dart';
 
 // ---------------------------------------------------------------------------
 // Page state: period, search and chips (one object, lives while the Reports
@@ -409,13 +410,14 @@ final salesReportProvider =
   final stats =
       ReportMetrics.productStats(sales, itemFilter: itemFilter).values;
   final allExpenses = expensesAsync.valueOrNull ?? const <Expense>[];
-  final expenses = [
-    for (final e in allExpenses)
-      if (ReportPeriod.contains(period.range, e.createdAt) &&
-          reportQueryMatches(
-              saleFilter.query, [e.title, e.note, e.amount.toStringAsFixed(2)]))
-        e,
-  ]..sort((a, b) => b.createdAt.compareTo(a.createdAt));
+  final expenses = searchOrLetters(
+    allExpenses
+        .where((e) => ReportPeriod.contains(period.range, e.createdAt)),
+    query,
+    exact: (e) => reportQueryMatches(
+        query, [e.title, e.note, e.amount.toStringAsFixed(2)]),
+    names: (e) => [e.title],
+  )..sort((a, b) => b.createdAt.compareTo(a.createdAt));
 
   final collected = ReportMetrics.collected(
     sales: const [],
@@ -522,10 +524,12 @@ final staffReportProvider =
     FutureProvider.autoDispose<StaffReport>((ref) async {
   final period = await ref.watch(reportSalesProvider.future);
   final query = ref.watch(reportFiltersProvider.select((f) => f.query));
-  final sales = [
-    for (final s in period.sales)
-      if (reportQueryMatches(query, [s.employeeId])) s,
-  ];
+  final sales = searchOrLetters(
+    period.sales,
+    query,
+    exact: (s) => reportQueryMatches(query, [s.employeeId]),
+    names: (s) => [s.employeeId],
+  );
   final rows = [
     for (final e in ReportMetrics.staff(sales).entries)
       (employeeId: e.key, orders: e.value.orders, netSales: e.value.netSales),

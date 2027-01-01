@@ -16,6 +16,7 @@ import '../../widgets/receipt_paper.dart';
 import 'day_receipt_page.dart';
 import 'stock_invoice_editor_page.dart';
 import 'widgets/stock_invoice_access.dart';
+import 'widgets/stock_repricing.dart';
 
 IconData _iconOf(StockInvoiceKind kind) => switch (kind) {
       StockInvoiceKind.inStore => Icons.storefront_outlined,
@@ -212,7 +213,8 @@ class StockInvoicePage extends ConsumerStatefulWidget {
 class _StockInvoicePageState extends ConsumerState<StockInvoicePage> {
   bool _busy = false;
 
-  Future<void> _edit(StockInvoice invoice) async {
+  /// Edits [invoice]; [sold]: what sold since it, when that is what is open.
+  Future<void> _edit(StockInvoice invoice, {StockInvoice? sold}) async {
     if (!await StockInvoiceAccess.start(context, PinKeys.editStockReceipt) ||
         !mounted) {
       return;
@@ -220,8 +222,21 @@ class _StockInvoicePageState extends ConsumerState<StockInvoicePage> {
     final navigator = Navigator.of(context);
     final made = await navigator.push<StockInvoice>(MaterialPageRoute(
         builder: (_) =>
-            StockInvoiceEditorPage(kind: invoice.kind, editing: invoice)));
+            StockInvoiceEditorPage(
+                kind: invoice.kind, editing: invoice, sold: sold)));
     if (made == null || !mounted) return;
+    // A changed invoice is a new one.
+    await navigator.pushReplacement<void, void>(MaterialPageRoute(
+        builder: (_) => StockInvoicePage(invoiceId: made.id)));
+  }
+
+  Future<void> _reprice(StockRepricing found) async {
+    setState(() => _busy = true);
+    final navigator = Navigator.of(context);
+    final made = await offerStockRepricing(context, ref, found);
+    if (!mounted) return;
+    setState(() => _busy = false);
+    if (made == null) return;
     // A changed invoice is a new one.
     await navigator.pushReplacement<void, void>(MaterialPageRoute(
         builder: (_) => StockInvoicePage(invoiceId: made.id)));
@@ -307,6 +322,9 @@ class _StockInvoicePageState extends ConsumerState<StockInvoicePage> {
         source != null && StockInvoiceService.soldOf(source, invoices) != null;
     final profit = shown.kind == StockInvoiceKind.sold ? shown.profit : null;
     final extras = context.appExtras;
+    final repricing = shown.kind == StockInvoiceKind.sold
+        ? ref.watch(stockRepricingProvider).valueOrNull
+        : null;
 
     return Scaffold(
       appBar: AppBar(
@@ -319,7 +337,12 @@ class _StockInvoicePageState extends ConsumerState<StockInvoicePage> {
               key: const ValueKey('stock-invoice-edit'),
               tooltip: 'Edit',
               icon: const Icon(Icons.edit_outlined),
-              onPressed: _busy ? null : () => _edit(source),
+              onPressed: _busy
+                  ? null
+                  : () => _edit(source,
+                      sold: shown.kind == StockInvoiceKind.sold
+                          ? shown
+                          : null),
             ),
             IconButton(
               key: const ValueKey('stock-invoice-delete'),
@@ -345,6 +368,26 @@ class _StockInvoicePageState extends ConsumerState<StockInvoicePage> {
                 style: TextStyle(
                   fontWeight: FontWeight.w600,
                   color: profit < 0 ? extras.danger : extras.success,
+                ),
+              ),
+            ),
+          if (repricing != null && repricing.invoice.id == shown.id)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(
+                  AppTokens.space3, AppTokens.space2, AppTokens.space3, 0),
+              child: AppPanel(
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text("At today's prices: "
+                          '${formatMoney(repricing.total)}'),
+                    ),
+                    TextButton(
+                      key: const ValueKey('stock-invoice-reprice'),
+                      onPressed: _busy ? null : () => _reprice(repricing),
+                      child: const Text('Use new prices'),
+                    ),
+                  ],
                 ),
               ),
             ),

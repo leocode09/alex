@@ -1,10 +1,14 @@
 import 'package:alex/models/category.dart';
 import 'package:alex/models/product.dart';
+import 'package:alex/models/sale.dart';
+import 'package:alex/models/stock_invoice.dart';
 import 'package:alex/providers/category_provider.dart';
 import 'package:alex/providers/product_provider.dart';
+import 'package:alex/providers/stock_invoice_provider.dart';
 import 'package:alex/repositories/category_repository.dart';
 import 'package:alex/repositories/product_repository.dart';
 import 'package:alex/services/pin_service.dart';
+import 'package:alex/services/stock_invoice_service.dart';
 import 'package:alex/ui/pages/products/add_edit_product_page.dart';
 import 'package:alex/ui/themes/app_theme.dart';
 import 'package:flutter/material.dart';
@@ -39,6 +43,48 @@ class _RecordingProductRepository extends ProductRepository {
     saved = product;
     keptStock = keepStock;
     return 1;
+  }
+}
+
+/// A last Sold receipt that sold the soap at the price before the edit.
+class _RepricingService extends StockInvoiceService {
+  _RepricingService() : super(syncTrigger: (_) {});
+
+  final List<(double, double)> asked = [];
+  int repriced = 0;
+
+  @override
+  Future<StockRepricing?> findRepricing(
+      {({Product before, Product after})? edited}) async {
+    asked.add((edited!.before.price, edited.after.price));
+    if (edited.before.price == edited.after.price) return null;
+    final sale = Sale(
+        id: 's',
+        items: const [],
+        total: 0,
+        paymentMethod: kPaymentCash,
+        employeeId: 'Alex');
+    return StockRepricing(
+        invoice: StockInvoice(
+            id: 'i',
+            kind: StockInvoiceKind.sold,
+            lines: const [],
+            createdAt: DateTime(2026)),
+        sale: sale,
+        items: const [],
+        lines: const [],
+        changes: const []);
+  }
+
+  @override
+  Future<StockInvoice> repriceSold(
+      {({Product before, Product after})? edited}) async {
+    repriced++;
+    return StockInvoice(
+        id: 'made',
+        kind: StockInvoiceKind.sold,
+        lines: const [],
+        createdAt: DateTime(2026));
   }
 }
 
@@ -88,6 +134,7 @@ Future<ProviderContainer> _openForm(
   WidgetTester tester,
   _RecordingProductRepository repo, {
   bool categoriesStuck = false,
+  StockInvoiceService? receipts,
 }) async {
   // Storage work runs for real (outside the test's fake clock).
   await tester.runAsync(() async {
@@ -101,6 +148,8 @@ Future<ProviderContainer> _openForm(
   final container = ProviderContainer(
     overrides: [
       productRepositoryProvider.overrideWithValue(repo),
+      if (receipts != null)
+        stockInvoiceServiceProvider.overrideWithValue(receipts),
       if (categoriesStuck)
         categoriesListProvider
             .overrideWith((ref) => _StuckCategoriesNotifier(ref)),
@@ -170,6 +219,19 @@ void main() {
     PinService.instance.resetForTest();
   });
   tearDown(() => PinService.instance.resetForTest());
+
+  testWidgets('a new price goes on the last Sold receipt without asking',
+      (tester) async {
+    final receipts = _RepricingService();
+    await _openForm(tester, _RecordingProductRepository(), receipts: receipts);
+    await tester.enterText(find.widgetWithText(TextFormField, '2.5'), '2.25');
+    await _save(tester);
+    expect(receipts.asked, [(2.5, 2.25)]);
+    expect(receipts.repriced, 1);
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(find.text('Open form'), findsOneWidget);
+    expect(find.text('Product and Sold receipt updated'), findsOneWidget);
+  });
 
   testWidgets('saving an edit keeps SKU, description and creation date',
       (tester) async {

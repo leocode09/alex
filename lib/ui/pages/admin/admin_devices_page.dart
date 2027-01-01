@@ -8,6 +8,7 @@ import '../../design_system/widgets/app_panel.dart';
 import 'admin_heuristics.dart';
 import 'widgets/admin_list_body.dart';
 import 'widgets/admin_status_badge.dart';
+import '../../../utils/search_match.dart';
 
 enum _DeviceFilter { all, active, inactive, blocked }
 
@@ -68,7 +69,11 @@ class _AdminDevicesPageState extends State<AdminDevicesPage> {
         data['platform'],
         data['appVersion'],
       ].whereType<String>().join(' ').toLowerCase();
-      if (!haystack.contains(_query)) return false;
+      final names = [data['deviceName'], data['shopName'], data['model']];
+      if (!haystack.contains(_query) &&
+          !names.whereType<String>().any((n) => lettersInOrder(_query, n))) {
+        return false;
+      }
     }
     final blocked = data['blocked'] == true;
     final seen = AdminHeuristics.lastSeen(data);

@@ -3,6 +3,7 @@ import 'package:flutter/material.dart' show DateTimeRange;
 import '../models/inventory_movement.dart';
 import '../models/product.dart';
 import '../models/sale.dart';
+import '../utils/search_match.dart';
 import 'report_period.dart';
 
 /// Case-insensitive "contains" over [haystacks]; an empty [query] matches.
@@ -49,19 +50,27 @@ class SaleFilter {
   List<Sale> apply(List<Sale> sales, Map<String, Product> productById) {
     if (isEmpty) return sales;
     final lineFilter = itemFilter(productById);
-    return sales.where((sale) {
+    final chosen = sales.where((sale) {
       if (payment != null && paymentOf(sale) != payment) return false;
       if (lineFilter != null && !sale.items.any(lineFilter)) return false;
-      if (query.trim().isEmpty) return true;
-      return reportQueryMatches(query, [
+      return true;
+    });
+    return searchOrLetters(
+      chosen,
+      query,
+      exact: (sale) => reportQueryMatches(query, [
         sale.id,
         sale.paymentMethod,
         sale.employeeId,
         sale.customerNameSnapshot,
         sale.total.toStringAsFixed(2),
         for (final item in sale.items) ...[item.productName, item.productId],
-      ]);
-    }).toList();
+      ]),
+      names: (sale) => [
+        sale.customerNameSnapshot,
+        for (final item in sale.items) item.productName,
+      ],
+    );
   }
 
   /// Chip options: payment methods and categories present in [sales],
@@ -105,7 +114,7 @@ class ProductFilter {
   final String query;
 
   List<Product> apply(List<Product> products) {
-    return products.where((p) {
+    final chosen = products.where((p) {
       if (category != null && SaleFilter.categoryOf(p) != category) {
         return false;
       }
@@ -119,15 +128,21 @@ class ProductFilter {
           if (!StockLevels.isOut(p.stock)) return false;
           break;
       }
-      return reportQueryMatches(query, [
+      return true;
+    });
+    return searchOrLetters(
+      chosen,
+      query,
+      exact: (p) => reportQueryMatches(query, [
         p.name,
         p.category,
         p.barcode,
         p.sku,
         p.description,
         p.supplier,
-      ]);
-    }).toList();
+      ]),
+      names: (p) => [p.name],
+    );
   }
 }
 
@@ -196,17 +211,18 @@ class VarianceFilter {
                 ).apply(products))
                   p.id,
               };
-    return [
-      for (final m in variances)
-        if ((productIds == null || productIds.contains(m.productId)) &&
-            (reason == null || m.reason == reason) &&
-            reportQueryMatches(query, [
-              m.productName,
-              InventoryMovement.reasonLabel(m.reason),
-              m.reason,
-            ]))
-          m,
-    ];
+    return searchOrLetters(
+      variances.where((m) =>
+          (productIds == null || productIds.contains(m.productId)) &&
+          (reason == null || m.reason == reason)),
+      query,
+      exact: (m) => reportQueryMatches(query, [
+        m.productName,
+        InventoryMovement.reasonLabel(m.reason),
+        m.reason,
+      ]),
+      names: (m) => [m.productName],
+    );
   }
 
   /// Units moved (absolute deltas) per product, largest first. Keyed by

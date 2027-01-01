@@ -26,12 +26,17 @@ import 'widgets/stock_invoice_access.dart';
 /// made. What is typed is kept as a draft, so leaving the page (or Android
 /// closing the app in the middle of a long count) loses nothing.
 class StockInvoiceEditorPage extends ConsumerStatefulWidget {
-  const StockInvoiceEditorPage({super.key, required this.kind, this.editing});
+  const StockInvoiceEditorPage(
+      {super.key, required this.kind, this.editing, this.sold});
 
   final StockInvoiceKind kind;
 
   /// The invoice being changed; null for a new one.
   final StockInvoice? editing;
+
+  /// The sold invoice of [editing], to change what sold instead of what is
+  /// left: the boxes hold what sold, and saving works out the rest.
+  final StockInvoice? sold;
 
   @override
   ConsumerState<StockInvoiceEditorPage> createState() =>
@@ -67,6 +72,11 @@ class _StockInvoiceEditorPageState
   late StockInvoice? _editing = widget.editing;
 
   bool get _isCount => widget.kind == StockInvoiceKind.inStore;
+  bool get _isSold => widget.sold != null;
+
+  /// What sold and what is left of each product on the sold invoice being
+  /// changed, in units.
+  final Map<String, int> _there = {};
 
   /// Read once: the last save runs from dispose.
   late final String _draftKey;
@@ -84,7 +94,14 @@ class _StockInvoiceEditorPageState
       try {
         final products = await ref.read(productsProvider.future);
         final find = StockInvoiceService.finder(products);
-        for (final line in editing.lines) {
+        final sold = widget.sold;
+        for (final line in [...editing.lines, ...?sold?.lines]) {
+          final id = find(line)?.id;
+          if (sold != null && id != null) {
+            _there[id] = (_there[id] ?? 0) + line.units;
+          }
+        }
+        for (final line in (sold ?? editing).lines) {
           final product = find(line);
           if (product == null) {
             _gone.add(line.name);
@@ -168,9 +185,12 @@ class _StockInvoiceEditorPageState
             final n = initial.packages[pkg.id] ?? 0;
             if (n > 0) box.boxFor(pkg).text = '$n';
           }
-          final empty = initial.packages.values.every((n) => n == 0);
-          if (initial.singles > 0 || empty) {
+          if (initial.singles > 0) {
             box.singles.text = '${initial.singles}';
+          } else if (initial.packages.values.every((n) => n == 0)) {
+            // None: in a box that shows (packages hide the single units).
+            (box.hasPackages ? box.boxFor(box.packages.first) : box.singles)
+                .text = '0';
           }
         }
         box.addListener(_onTyped);
@@ -206,6 +226,17 @@ class _StockInvoiceEditorPageState
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(SnackBar(content: Text(text)));
+  }
+
+  /// The till's own sales cannot be typed away here.
+  void _checkSold(StockCountPlan plan) {
+    for (final line in plan.soldLines) {
+      final asked = _boxes[line.productId]?.total;
+      if (asked != null && line.units > asked) {
+        throw StockInvoiceException('${line.name}: the till already sold '
+            '${line.units}. Change that receipt in Sales.');
+      }
+    }
   }
 
   /// Says what the count will do before it does it.
@@ -256,8 +287,8 @@ class _StockInvoiceEditorPageState
 
   Future<void> _save() async {
     if (_saving) return;
-    final entries = _entries();
-    if (entries.isEmpty) {
+    final typed = _entries();
+    if (typed.isEmpty) {
       _message('Type a number next to at least one product.');
       return;
     }
@@ -270,9 +301,22 @@ class _StockInvoiceEditorPageState
       // A record-only invoice changes neither the stock nor the sales.
       final list = editing != null && editing.isListOnly;
       var sells = false;
+      // What is counted: typed, or what sold taken off what was there.
+      final sold = widget.sold;
+      final entries = sold == null
+          ? typed
+          : StockInvoiceService.leftWhenSold(
+              count: widget.editing!,
+              sold: sold,
+              typed: typed,
+              products: await ref.read(productsProvider.future),
+            );
+      if (!mounted) return;
       if (_isCount && !list) {
         final plan = await service.planCount(entries, replacing: editing);
-        if (!mounted || !await _confirm(plan) || !mounted) return;
+        if (!mounted) return;
+        if (sold != null) _checkSold(plan);
+        if (!await _confirm(plan) || !mounted) return;
         sells = plan.saleItems.isNotEmpty;
       }
       // The PIN was asked when this page was opened.
@@ -317,14 +361,20 @@ class _StockInvoiceEditorPageState
     ref.watch(moneyFormatProvider);
     final productsAsync = ref.watch(productsProvider);
     final positions = _isCount
-        ? ref.watch(stockPositionsProvider).valueOrNull ??
+        ? ref
+                .watch(stockPositionsWithoutProvider(widget.editing?.id))
+                .valueOrNull ??
             const <String, StockPosition>{}
         : const <String, StockPosition>{};
 
     return Scaffold(
       appBar: AppBar(
         title: Text(
-          _isCount ? 'In store now' : 'Came in',
+          _isSold
+              ? 'Sold'
+              : _isCount
+                  ? 'In store now'
+                  : 'Came in',
           style: const TextStyle(fontWeight: FontWeight.w600),
         ),
         centerTitle: false,
@@ -357,10 +407,19 @@ class _StockInvoiceEditorPageState
     final byId = {for (final p in products) p.id: p};
     // Deleted since the draft was typed.
     _initial.removeWhere((id, _) => !byId.containsKey(id));
+    final ranks = {
+      for (final p in products)
+        // Only what was in the store can have sold.
+        if (!_isSold || _there.containsKey(p.id))
+          p.id: productSearchRank(p, _query),
+    };
     final shown = [
       for (final p in products)
-        if (_query.isEmpty || productMatchesQuery(p, _query)) p,
+        if (ranks[p.id] != null) p,
     ]..sort((a, b) {
+        // As typed in the search first, then by letters.
+        final byRank = ranks[a.id]!.compareTo(ranks[b.id]!);
+        if (byRank != 0) return byRank;
         // Filled in on opening first, then products already on invoices,
         // then by name.
         final filled =
@@ -417,6 +476,7 @@ class _StockInvoiceEditorPageState
                       product: product,
                       box: _boxFor(product),
                       position: positions[product.id],
+                      there: _there[product.id],
                     );
                   },
                 ),
@@ -492,11 +552,15 @@ class _ProductRow extends StatelessWidget {
     required this.product,
     required this.box,
     required this.position,
+    this.there,
   });
 
   final Product product;
   final PackageQuantityController box;
   final StockPosition? position;
+
+  /// Changing what sold: the units there were to sell.
+  final int? there;
 
   @override
   Widget build(BuildContext context) {
@@ -510,7 +574,18 @@ class _ProductRow extends StatelessWidget {
             maxLines: 2,
             overflow: TextOverflow.ellipsis,
             style: const TextStyle(fontWeight: FontWeight.w600)),
-        if (position != null)
+        if (there case final there?)
+          ListenableBuilder(
+            listenable: box,
+            builder: (context, _) => Text(
+              'There were $there, ${there - box.total} left',
+              key: ValueKey('stock-left-${product.id}'),
+              style: TextStyle(
+                  fontSize: 12,
+                  color: box.total > there ? extras.danger : extras.muted),
+            ),
+          )
+        else if (position != null)
           Text(
             'Before ${position.before}'
             '${position.cameIn == 0 ? '' : ', came in ${position.cameIn}'}',

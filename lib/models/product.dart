@@ -1,3 +1,5 @@
+import '../utils/search_match.dart';
+
 /// Picker-only sentinel: single-item line uses [Product.price], not package math.
 const String productPackageSingleItemId = '__single__';
 
@@ -227,18 +229,19 @@ abstract final class StockLevels {
 }
 
 /// Whether [product] matches a free-text search: its name, barcode, SKU or
-/// category contains [query] (trimmed, case-insensitive). An empty query
-/// matches every product. Shared by the inventory catalog, the stock sheet
-/// and the sales catalog so search behaves the same everywhere.
-bool productMatchesQuery(Product product, String query) {
-  final q = query.trim().toLowerCase();
-  if (q.isEmpty) return true;
-  bool has(String? value) => value != null && value.toLowerCase().contains(q);
-  return has(product.name) ||
-      has(product.barcode) ||
-      has(product.sku) ||
-      has(product.category);
-}
+/// category contains [query] (trimmed, case-insensitive), or its name holds
+/// the letters in order ("dz" finds "DAMP ZM", see [searchRank]). An empty
+/// query matches every product. Shared by the inventory catalog, the stock
+/// receipts and the sales catalog so search behaves the same everywhere.
+bool productMatchesQuery(Product product, String query) =>
+    productSearchRank(product, query) != null;
+
+/// [searchRank] of [product]: by name, else by barcode, SKU or category.
+int? productSearchRank(Product product, String query) => searchRank(
+      query,
+      names: [product.name],
+      codes: [product.barcode, product.sku, product.category],
+    );
 
 /// How many [pkg] packs the product's total stock could make. Display
 /// figure for catalog cards: selling a pack draws on [Product.stock] (loose

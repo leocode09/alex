@@ -100,6 +100,31 @@ class StockCountPlan {
   int get soldUnits => soldLines.fold(0, (sum, l) => sum + l.units);
 }
 
+/// What today's prices make of a sold invoice and the sale it booked
+/// ([StockInvoiceService.repricing]).
+class StockRepricing {
+  const StockRepricing({
+    required this.invoice,
+    required this.sale,
+    required this.items,
+    required this.lines,
+    required this.changes,
+  });
+
+  /// The sold invoice and its sale as they are now.
+  final StockInvoice invoice;
+  final Sale sale;
+
+  /// The sale's items and the invoice's lines at the new prices.
+  final List<SaleItem> items;
+  final List<StockInvoiceLine> lines;
+
+  /// Each price that differs.
+  final List<({String name, double from, double to})> changes;
+
+  double get total => lines.fold(0.0, (sum, l) => sum + l.amount);
+}
+
 /// A stock invoice that could not be saved, changed or deleted. Nothing
 /// was recorded unless [message] says so.
 class StockInvoiceException implements Exception {
@@ -160,14 +185,20 @@ class StockInvoiceService {
   // ======================= MATHS =======================
 
   /// Where each product stands (see [StockPosition]); empty before the
-  /// first in-store invoice.
+  /// first in-store invoice. As if [replacing] (a count being edited), its
+  /// sold invoice and the sale it booked were not there.
   static Map<String, StockPosition> positions({
     required List<StockInvoice> invoices,
     required List<Product> products,
     required List<InventoryMovement> movements,
     required List<Sale> sales,
+    StockInvoice? replacing,
   }) {
-    final newest = [...invoices]..sort(StockInvoiceRepository.newestFirst);
+    final gone = replacing == null ? null : soldOf(replacing, invoices);
+    final newest = [
+      for (final i in invoices)
+        if (i.id != replacing?.id && i.id != gone?.id) i,
+    ]..sort(StockInvoiceRepository.newestFirst);
     final last = newest
         .where((i) => i.kind == StockInvoiceKind.inStore)
         .firstOrNull;
@@ -207,6 +238,7 @@ class StockInvoiceService {
     final counted = {
       for (final i in newest)
         if (i.saleId != null) i.saleId!,
+      if (gone?.saleId != null) gone!.saleId!,
     };
     final units = <String, int>{};
     final amounts = <String, double>{};
@@ -414,7 +446,8 @@ class StockInvoiceService {
 
   /// [invoices] at today's selling prices: what is in the store and what
   /// came in is worth what it sells for now, so an edited price shows at
-  /// once. A sold invoice keeps the prices it was sold at.
+  /// once. A sold invoice keeps the prices it was sold at, until someone
+  /// asks for the new ones ([repriceSold]).
   static List<StockInvoice> atCurrentPrices(
       List<StockInvoice> invoices, List<Product> products) {
     final find = finder(products);
@@ -444,6 +477,85 @@ class StockInvoiceService {
     ];
   }
 
+  /// What [item] sells for today; null when its product or package is gone
+  /// or has no price.
+  static double? _priceNow(SaleItem item, Product? product) {
+    if (product == null) return null;
+    final id = item.packageId;
+    double? price;
+    if (id == null || id == productPackageSingleItemId) {
+      price = product.price;
+    } else {
+      for (final pkg in product.packages) {
+        if (pkg.id == id && pkg.unitsPerPackage == item.unitsPerPackage) {
+          price = sellingPriceForPackage(unitPrice: product.price, pkg: pkg);
+        }
+      }
+    }
+    return price != null && price > 0 ? price : null;
+  }
+
+  /// The newest sold invoice at today's prices, or null when they are the
+  /// ones it was sold at. Only the newest: a price edit never rewrites
+  /// older days. What the till rang up itself keeps its price (those
+  /// receipts were paid), as do lists copied from paper, which booked no
+  /// sale. [edited]: only what this edit of one product changed.
+  static StockRepricing? repricing({
+    required List<StockInvoice> invoices,
+    required List<Sale> sales,
+    required List<Product> products,
+    ({Product before, Product after})? edited,
+  }) {
+    final newest = [...invoices]..sort(StockInvoiceRepository.newestFirst);
+    final invoice = newest
+        .where((i) => i.kind == StockInvoiceKind.sold)
+        .firstOrNull;
+    final saleId = invoice?.saleId;
+    if (invoice == null || saleId == null) return null;
+    final sale = sales.where((s) => s.id == saleId).firstOrNull;
+    if (sale == null) return null;
+
+    final byId = {for (final p in products) p.id: p};
+    final listed = {for (final l in invoice.lines) l.productId};
+    final added = <String, double>{};
+    final changes = <({String name, double from, double to})>[];
+    final items = <SaleItem>[];
+    for (final item in sale.items) {
+      final id = item.productId;
+      final to = _priceNow(item, byId[id]);
+      final touched = edited == null ||
+          (edited.after.id == id &&
+              _priceNow(item, edited.before) != _priceNow(item, edited.after));
+      if (to == null ||
+          !touched ||
+          !listed.contains(id) ||
+          (to - item.price).abs() < 1e-9) {
+        items.add(item);
+        continue;
+      }
+      final priced = item.withPrice(to);
+      items.add(priced);
+      added[id] = (added[id] ?? 0) + priced.subtotal - item.subtotal;
+      changes.add((name: item.productName, from: item.price, to: to));
+    }
+    if (changes.isEmpty) return null;
+    return StockRepricing(
+      invoice: invoice,
+      sale: sale,
+      items: items,
+      lines: [
+        for (final line in invoice.lines)
+          switch (added[line.productId]) {
+            null => line,
+            final more => line.copyWith(
+                amount: line.amount + more,
+                profit: line.profit == null ? null : line.profit! + more),
+          },
+      ]..sort((a, b) => b.amount.compareTo(a.amount)),
+      changes: changes,
+    );
+  }
+
   static int byName(Product a, Product b) =>
       a.name.toLowerCase().compareTo(b.name.toLowerCase());
 
@@ -457,21 +569,15 @@ class StockInvoiceService {
   }) async {
     final products = await _products.getAllProducts();
     final all = await _invoices.getAll();
-    final sold = replacing == null ? null : soldOf(replacing, all);
     return plan(
       products: products,
       quantities: quantities,
       positions: positions(
-        invoices: [
-          for (final i in all)
-            if (i.id != replacing?.id && i.id != sold?.id) i,
-        ],
+        invoices: all,
         products: products,
         movements: await _movements.getAllMovements(),
-        sales: [
-          for (final sale in await _sales.getAllSales())
-            if (sale.id != sold?.saleId) sale,
-        ],
+        sales: await _sales.getAllSales(),
+        replacing: replacing,
       ),
     );
   }
@@ -626,6 +732,117 @@ class StockInvoiceService {
       return invoice;
     });
   }
+
+  /// What is left in the store when [typed] is what sold, by product id:
+  /// [count] with the difference to [sold] taken off (or put back). Products
+  /// whose sold number did not change keep the count as it was typed, and
+  /// those left empty did not sell.
+  static Map<String, StockQuantity> leftWhenSold({
+    required StockInvoice count,
+    required StockInvoice sold,
+    required Map<String, StockQuantity> typed,
+    required List<Product> products,
+  }) {
+    final find = finder(products);
+    final byId = {for (final p in products) p.id: p};
+    final counted = <String, StockInvoiceLine>{};
+    final soldUnits = <String, int>{};
+    for (final line in count.lines) {
+      final id = find(line)?.id;
+      if (id != null) counted[id] = line;
+    }
+    for (final line in sold.lines) {
+      final id = find(line)?.id;
+      if (id != null) soldUnits[id] = line.units;
+    }
+    final left = <String, StockQuantity>{};
+    for (final id in {...counted.keys, ...soldUnits.keys, ...typed.keys}) {
+      final product = byId[id];
+      if (product == null) continue;
+      final line = counted[id];
+      final now = typed[id];
+      final units = now == null ? 0 : shelf(product, now).stock;
+      final was = soldUnits[id] ?? 0;
+      if (units == was) {
+        // Never counted here: it was sold out.
+        left[id] =
+            line == null ? const StockQuantity() : quantityOf(line, product);
+        continue;
+      }
+      final there = (line?.units ?? 0) + was;
+      if (units > there) {
+        throw StockInvoiceException(
+            '${product.name}: only $there were in the store, '
+            'so $units cannot be sold.');
+      }
+      final rest = sheetDayShelf(product, there - units);
+      left[id] =
+          StockQuantity(packages: _sealed(rest), singles: rest.looseStock);
+    }
+    return left;
+  }
+
+  /// [repricing] from what is stored now.
+  Future<StockRepricing?> findRepricing(
+      {({Product before, Product after})? edited}) async {
+    if (edited != null && !_pricesDiffer(edited.before, edited.after)) {
+      return null;
+    }
+    final invoices = await _invoices.getAll();
+    final saleId = invoices
+        .where((i) => i.kind == StockInvoiceKind.sold)
+        .firstOrNull
+        ?.saleId;
+    final sale = saleId == null ? null : await _sales.getSaleById(saleId);
+    if (sale == null) return null;
+    return repricing(
+      invoices: invoices,
+      sales: [sale],
+      products: await _products.getAllProducts(),
+      edited: edited,
+    );
+  }
+
+  static bool _pricesDiffer(Product a, Product b) {
+    Map<String, double> prices(Product p) => {
+          '': p.price,
+          for (final pkg in sheetPackages(p))
+            pkg.id: sellingPriceForPackage(unitPrice: p.price, pkg: pkg),
+        };
+    return !mapEquals(prices(a), prices(b));
+  }
+
+  /// Gives the newest sold invoice, and the sale it booked, today's prices
+  /// (see [repricing]). The stock does not change. Returns the new invoice.
+  Future<StockInvoice> repriceSold(
+          {({Product before, Product after})? edited}) =>
+      _locked('stock_invoice_edited', () async {
+        final found = await findRepricing(edited: edited);
+        if (found == null) {
+          throw const StockInvoiceException('The prices are already up to date.');
+        }
+        final old = found.invoice;
+        final made = StockInvoice(
+          id: 'sold-${_uuid.v4()}',
+          kind: old.kind,
+          lines: found.lines,
+          createdAt: old.createdAt,
+          author: old.author,
+          countId: old.countId,
+          saleId: old.saleId,
+          since: old.since,
+        );
+        await _ledger.updateSaleItems(found.sale, found.items);
+        if (!await _invoices.insert(made)) {
+          await _ledger.updateSaleItems(found.sale, found.sale.items);
+          throw const StockInvoiceException('The invoice could not be saved.');
+        }
+        if (!await _invoices.delete(old.id)) {
+          throw const StockInvoiceException(
+              'The change was saved, but the old invoice is still listed.');
+        }
+        return made;
+      });
 
   /// The invoice that can be changed or deleted: the newest one a person
   /// made. Earlier ones are already part of what sold after them.

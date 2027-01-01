@@ -316,6 +316,15 @@ void main() {
       expect(sold.total, closeTo(635.5, 1e-9));
       expect((await sales.getAllSales()).single.total, closeTo(635.5, 1e-9));
       expect(await stockOf('DAMP ZM'), 1638);
+
+      // The case goes from 5.50 to 5.25; single units keep their price.
+      final damp = (await products.getProductById('DAMP ZM'))!;
+      await products.updateProduct(damp.copyWith(packages: [
+        damp.packages.single.copyWith(packagePrice: 5.25),
+      ]));
+      expect((await service.repriceSold()).total, closeTo(628.5, 1e-9));
+      expect((await sales.getAllSales()).single.total, closeTo(628.5, 1e-9));
+      expect(await stockOf('DAMP ZM'), 1638);
       expect(await stockOf('CASCAD'), 0);
       expect(await stockOf('PFUKO WHIT'), 11999856);
     });
@@ -587,6 +596,152 @@ void main() {
       ('came_in', 15.0),
       ('in_store', 30.0),
     ]);
+  });
+
+  group('a new price on the newest sold invoice', () {
+    Future<({Product before, Product after})> price(double value) async {
+      final before = (await products.getProductById('soap'))!;
+      await products.updateProduct(before.copyWith(price: value));
+      return (before: before, after: (await products.getProductById('soap'))!);
+    }
+
+    test('goes on it and its sale, not on older ones nor on the stock',
+        () async {
+      await count({'soap': _n(20), 'rice': _n(4)});
+      final older = await count({'soap': _n(18), 'rice': _n(4)});
+      final olderSale = (await sales.getAllSales()).single;
+      await till('soap', 3, 2.5);
+      final sold = await count({'soap': _n(10), 'rice': _n(3)});
+      // 3 at the till for 2.50, 5 found gone at 2, and one rice.
+      expect(sold.total, closeTo(7.5 + 10 + 5, 1e-9));
+      expect(await service.findRepricing(), isNull);
+
+      final edited = await price(1.8);
+      final found = (await service.findRepricing(edited: edited))!;
+      expect(found.changes, [(name: 'Soap', from: 2.0, to: 1.8)]);
+      expect(found.total, closeTo(7.5 + 9 + 5, 1e-9));
+      final movements =
+          (await InventoryMovementRepository().getAllMovements()).length;
+      synced.clear();
+
+      final made = await service.repriceSold(edited: edited);
+      expect(synced, ['stock_invoice_edited']);
+      expect(made.total, closeTo(21.5, 1e-9));
+      expect(made.profit, closeTo(sold.profit! - 1, 1e-9));
+      expect((made.countId, made.saleId, made.createdAt),
+          (sold.countId, sold.saleId, sold.createdAt));
+      final sale = (await sales.getSaleById(sold.saleId!))!;
+      expect((sale.total, sale.amountPaid), (14.0, 14.0));
+      expect(sale.updatedAt.isAfter(sale.createdAt), isTrue);
+
+      // Everything else as before.
+      final all = await invoices.getAll();
+      expect(all.where((i) => i.id == sold.id), isEmpty);
+      expect(all.firstWhere((i) => i.id == older.id).toMap(), older.toMap());
+      expect((await sales.getSaleById(olderSale.id))!.total, olderSale.total);
+      expect(await stockOf('soap'), 10);
+      expect((await InventoryMovementRepository().getAllMovements()).length,
+          movements);
+      expect(await service.findRepricing(), isNull);
+
+      // Its count can still be deleted, with this sale.
+      final source = StockInvoiceService.countOf(made, all)!;
+      await service.delete(source);
+      expect(await sales.getSaleById(sold.saleId!), isNull);
+      expect((await invoices.getAll()).first.id, older.id);
+    });
+
+    test('an edit that changes no price, or another product, asks nothing',
+        () async {
+      await count({'soap': _n(20), 'rice': _n(4)});
+      await count({'soap': _n(10), 'rice': _n(4)});
+      final soap = (await products.getProductById('soap'))!;
+      expect(
+          await service.findRepricing(
+              edited: (before: soap, after: soap.copyWith(name: 'Soap 2'))),
+          isNull);
+      final rice = (await products.getProductById('rice'))!;
+      await products.updateProduct(rice.copyWith(price: 9));
+      expect(
+          await service.findRepricing(
+              edited: (before: rice, after: rice.copyWith(price: 9))),
+          isNull);
+    });
+
+    test('a failed save leaves the sale and the invoice as they were',
+        () async {
+      await count({'soap': _n(20)});
+      final sold = await count({'soap': _n(10)});
+      await price(1.5);
+      invoices.fail = true;
+      await expectLater(
+          service.repriceSold(), throwsA(isA<StockInvoiceException>()));
+      expect((await sales.getSaleById(sold.saleId!))!.total, 20);
+      expect((await invoices.getAll()).first.id, sold.id);
+    });
+  });
+
+  group('typing what sold', () {
+    Future<Map<String, StockQuantity>> left(
+        StockInvoice sold, Map<String, StockQuantity> typed) async {
+      final all = await invoices.getAll();
+      return StockInvoiceService.leftWhenSold(
+        count: StockInvoiceService.countOf(sold, all)!,
+        sold: sold,
+        typed: typed,
+        products: await products.getAllProducts(),
+      );
+    }
+
+    test('works out what is left, and saves as that count', () async {
+      await count({'soap': _n(20), 'rice': _n(4)});
+      // Rice sold out, left empty.
+      final sold = await count({'soap': _n(8)});
+      expect({for (final l in sold.lines) l.productId: l.units},
+          {'soap': 12, 'rice': 4});
+      // Nothing changed: the same count.
+      final same = await left(sold, {'soap': _n(12), 'rice': _n(4)});
+      expect(same.map((k, v) => MapEntry(k, v.singles)), {'soap': 8, 'rice': 0});
+      // 11 soap sold, and no rice.
+      final q = await left(sold, {'soap': _n(11)});
+      expect(q.map((k, v) => MapEntry(k, v.singles)), {'soap': 9, 'rice': 4});
+      await expectLater(left(sold, {'soap': _n(21)}),
+          throwsA(isA<StockInvoiceException>()));
+
+      final source =
+          StockInvoiceService.countOf(sold, await invoices.getAll())!;
+      final plan = await service.planCount(q, replacing: source);
+      expect(plan.soldTotal, 22);
+      await service.delete(source);
+      final again = await count(q);
+      expect(again.lines.single.units, 11);
+      expect((await sales.getAllSales()).single.total, 22);
+      expect((await stockOf('soap'), await stockOf('rice')), (9, 4));
+    });
+
+    test('in packages', () async {
+      await products.insertProduct(Product(
+          id: 'damp',
+          name: 'DAMP ZM',
+          price: 0.5,
+          stock: 0,
+          packages: [
+            ProductPackage(
+                id: 'case',
+                name: 'case',
+                unitsPerPackage: 12,
+                packagePrice: 5.25)
+          ]));
+      StockQuantity q(int cases, int singles) =>
+          StockQuantity(packages: {'case': cases}, singles: singles);
+      await count({'damp': q(136, 6)});
+      final sold = await count({'damp': q(4, 4)});
+      expect(sold.lines.single.text, '132 case + 2');
+      expect(sold.total, 694);
+      final l = (await left(sold, {'damp': q(130, 2)}))['damp']!;
+      expect(l.packages, {'case': 6});
+      expect(l.singles, 4);
+    });
   });
 
   test('a package price edit shows; a removed package is fitted by units',

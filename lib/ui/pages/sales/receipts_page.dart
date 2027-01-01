@@ -11,6 +11,7 @@ import '../../../services/cloud/cloud_history_service.dart';
 import '../../../services/pin_service.dart';
 import '../../../providers/receipt_provider.dart';
 import '../../../utils/money_format.dart';
+import '../../../utils/search_match.dart';
 import '../../design_system/app_theme_extensions.dart';
 import '../../design_system/app_tokens.dart';
 import '../customers/widgets/customer_repayment_dialog.dart';
@@ -428,9 +429,15 @@ class _ReceiptsTabState extends ConsumerState<ReceiptsTab> {
       return sales;
     }
 
-    return sales
-        .where((sale) => _matchesSaleQuery(sale, tokens))
-        .toList(growable: false);
+    return searchOrLetters(
+      sales,
+      trimmed,
+      exact: (sale) => _matchesSaleQuery(sale, tokens),
+      names: (sale) => [
+        sale.customerNameSnapshot,
+        for (final item in sale.items) item.productName,
+      ],
+    );
   }
 
   bool _matchesSaleQuery(Sale sale, List<String> queryTokens) {

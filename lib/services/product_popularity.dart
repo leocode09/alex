@@ -73,9 +73,17 @@ class ProductPopularity {
     return a.name.toLowerCase().compareTo(b.name.toLowerCase());
   }
 
-  /// [products] in [compare] order (a new list).
+  /// [products] in [compare] order (a new list). In a search, names that
+  /// only hold its letters go after everything that contains it.
   List<Product> sort(Iterable<Product> products, [String query = '']) {
     final q = query.trim().toLowerCase();
-    return List<Product>.of(products)..sort((a, b) => compare(a, b, q));
+    final list = List<Product>.of(products);
+    if (q.isEmpty) return list..sort(compare);
+    final ranks = {for (final p in list) p.id: productSearchRank(p, q) ?? 3};
+    return list
+      ..sort((a, b) {
+        final byRank = ranks[a.id]!.compareTo(ranks[b.id]!);
+        return byRank != 0 ? byRank : compare(a, b, q);
+      });
   }
 }
