@@ -5,7 +5,7 @@ const APK_TYPE = "application/vnd.android.package-archive";
 /**
  * R2 layout (written by scripts/publish_release.mjs):
  *   manifest.json                  OTA manifest, served at /updates/manifest.json for the newest release
- *   alex-pos.apk                   copy of the newest APK (QR / download page)
+ *   alex-pos.apk                   older copy of an APK, served at /download/ only if the newest is missing
  *   releases/<tag>/<file>          every release's files, never overwritten
  */
 export default {
@@ -25,7 +25,7 @@ export default {
 			return serveObject(request, "manifest.json", "no-cache");
 		}
 		if (path === "/download/alex-pos.apk") {
-			return serveObject(request, "alex-pos.apk", "public, max-age=300", "alex-pos.apk");
+			return serveObject(request, await newestApkKey(), "public, max-age=300", "alex-pos.apk");
 		}
 		const pinned = /^\/releases\/([A-Za-z0-9._+-]+)\/([A-Za-z0-9._+-]+)$/.exec(path);
 		if (pinned) {
@@ -40,6 +40,20 @@ export default {
 		return new Response("Not found", { status: 404 });
 	},
 } satisfies ExportedHandler;
+
+/** The APK phones update to: the release the OTA manifest names. */
+async function newestApkKey(): Promise<string> {
+	const fallback = "alex-pos.apk";
+	try {
+		const manifest = await env.RELEASES.get("manifest.json");
+		const { version } = (await manifest?.json<{ version?: unknown }>()) ?? {};
+		if (typeof version !== "string") return fallback;
+		const key = `releases/apk-v${version.replace("+", "-")}/alex-pos.apk`;
+		return (await env.RELEASES.head(key)) ? key : fallback;
+	} catch {
+		return fallback;
+	}
+}
 
 const DIAG_MAX_BYTES = 256 * 1024;
 

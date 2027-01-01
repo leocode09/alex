@@ -14,12 +14,21 @@ it("serves the OTA manifest without caching", async () => {
 	expect(await res.json()).toEqual({ version: "1.0.16+17" });
 });
 
-it("serves the latest APK as a download", async () => {
+it("serves the release the manifest names as the download", async () => {
 	const res = await SELF.fetch("https://alex.test/download/alex-pos.apk");
 	expect(res.status).toBe(200);
 	expect(res.headers.get("content-type")).toBe("application/vnd.android.package-archive");
 	expect(res.headers.get("content-disposition")).toContain("alex-pos.apk");
-	expect(await res.text()).toBe("latest-apk-bytes");
+	expect(await res.text()).toBe("pinned-apk-bytes");
+});
+
+it("falls back to the stored copy when that release is missing", async () => {
+	for (const manifest of [JSON.stringify({ version: "9.9.9+99" }), "not json"]) {
+		await env.RELEASES.put("manifest.json", manifest);
+		const res = await SELF.fetch("https://alex.test/download/alex-pos.apk");
+		expect(await res.text()).toBe("latest-apk-bytes");
+	}
+	await env.RELEASES.put("manifest.json", JSON.stringify({ version: "1.0.16+17" }));
 });
 
 it("serves pinned release files as immutable", async () => {
@@ -35,7 +44,7 @@ it("supports range requests so interrupted downloads resume", async () => {
 	});
 	expect(res.status).toBe(206);
 	expect(res.headers.get("content-range")).toBe("bytes 0-5/16");
-	expect(await res.text()).toBe("latest");
+	expect(await res.text()).toBe("pinned");
 });
 
 it("returns 404 for a missing release and rejects writes", async () => {

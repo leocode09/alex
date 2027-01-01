@@ -6,8 +6,9 @@
 //   releases/<tag>/manifest.json   pinned copy of the manifest
 //   manifest.json                  latest OTA manifest (/updates/manifest.json), uploaded after the pinned
 //                                  APK it points at, so phones never see a version whose APK isn't there
-//   alex-pos.apk                   latest APK, for /download/alex-pos.apk; last, so a slow or dropped
-//                                  second upload does not hold phones back
+//
+// /download/alex-pos.apk serves the release the manifest names, so the APK is
+// uploaded once.
 //
 // An upload that fails (slow connections drop) is tried 3 times.
 //
@@ -93,7 +94,6 @@ const JSON_TYPE = "application/json";
 put(`releases/${tag}/alex-pos.apk`, stagedApk, APK);
 put(`releases/${tag}/manifest.json`, manifest, JSON_TYPE);
 put("manifest.json", manifest, JSON_TYPE);
-put("alex-pos.apk", stagedApk, APK);
 
 if (!dryRun) {
   const live = await (await fetch(`${BASE_URL}/updates/manifest.json`, { cache: "no-store" })).json();
