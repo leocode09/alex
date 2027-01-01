@@ -4,9 +4,12 @@
 //
 //   releases/<tag>/alex-pos.apk    pinned APK (the manifest's download URL)
 //   releases/<tag>/manifest.json   pinned copy of the manifest
-//   alex-pos.apk                   latest APK, for /download/alex-pos.apk
-//   manifest.json                  latest OTA manifest (/updates/manifest.json), uploaded LAST so phones
-//                                  never see a version whose APK isn't there
+//   manifest.json                  latest OTA manifest (/updates/manifest.json), uploaded after the pinned
+//                                  APK it points at, so phones never see a version whose APK isn't there
+//   alex-pos.apk                   latest APK, for /download/alex-pos.apk; last, so a slow or dropped
+//                                  second upload does not hold phones back
+//
+// An upload that fails (slow connections drop) is tried 3 times.
 //
 // Usage (from the repo root, after `flutter build apk --release`):
 //   node scripts/publish_release.mjs [--version 1.0.17+18] [--apk <path>] [--force] [--dry-run]
@@ -72,17 +75,25 @@ const put = (key, file, contentType) => {
     "--file", file, "--content-type", contentType, "--quiet"];
   if (dryRun) cfArgs.push("--dry-run");
   // Run the project's pinned cf CLI through node (no shell, so no quoting issues).
-  execFileSync(process.execPath, [join(root, "cloudflare/node_modules/cf/bin/cf"), ...cfArgs], {
-    cwd: join(root, "cloudflare"),
-    stdio: ["ignore", "ignore", "inherit"],
-  });
+  for (let attempt = 1; ; attempt++) {
+    try {
+      execFileSync(process.execPath, [join(root, "cloudflare/node_modules/cf/bin/cf"), ...cfArgs], {
+        cwd: join(root, "cloudflare"),
+        stdio: ["ignore", "ignore", "inherit"],
+      });
+      return;
+    } catch (error) {
+      if (attempt === 3) throw error;
+      console.log(`upload of ${key} failed, trying again`);
+    }
+  }
 };
 const APK = "application/vnd.android.package-archive";
 const JSON_TYPE = "application/json";
 put(`releases/${tag}/alex-pos.apk`, stagedApk, APK);
 put(`releases/${tag}/manifest.json`, manifest, JSON_TYPE);
-put("alex-pos.apk", stagedApk, APK);
 put("manifest.json", manifest, JSON_TYPE);
+put("alex-pos.apk", stagedApk, APK);
 
 if (!dryRun) {
   const live = await (await fetch(`${BASE_URL}/updates/manifest.json`, { cache: "no-store" })).json();
